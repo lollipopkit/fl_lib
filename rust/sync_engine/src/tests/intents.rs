@@ -426,7 +426,8 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
     assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(other_b.as_str()));
 
     // Part C: Released handle H_old finishing `Err(KeyFilePersistFailed)` late AFTER replacement
-    // handle H_new already succeeded (`Ok(Some)`) MUST NOT re-insert a stale `pending_writes` entry.
+    // handle H_new already succeeded (`Ok(Some)`): its write committed, so its recovery is kept.
+    // Creation order says nothing of which landed last.
     let late_fail_started = Arc::new(tokio::sync::Notify::new());
     let release_late_fail = Arc::new(tokio::sync::Notify::new());
     struct SlowRotatePersistFailKeyFile {
@@ -509,13 +510,12 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
     }
     d.ring.of(Arc::new(RenamedKeyFile(h_new_kf)), true).await.unwrap();
 
-    // Let H_old proceed and fail watermark persistence late: MUST NOT insert stale `PendingKeyWrite` over H_new!
     hold_resume_hook.notify_one();
     late_fail_started.notified().await;
     release_late_fail.notify_one();
     assert!(h_old_task.await.unwrap().is_err());
     let other_c = fl_lkc::secret_key::SecretKey::generate().format().to_string();
-    d.ring.store_secret_key(&other_c).await.unwrap();
+    assert!(d.ring.store_secret_key(&other_c).await.is_err(), "a committed write awaiting its watermark holds the key");
 }
 
 #[tokio::test]
@@ -746,4 +746,17 @@ async fn a_released_handle_settles_nothing() {
     old.check(true, true).await.unwrap();
     assert_eq!(intents_of(&d, "account"), Some(vec![own]), "its own write's intent is the replacement's to settle");
     assert_eq!(d.secrets.pending.lock().unwrap().get("account").map(String::as_str), Some("older"));
+}
+
+#[tokio::test]
+async fn a_refusal_through_a_released_handle_leaves_the_pending_password() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let old = d.key(&file).await.unwrap();
+    d.ring.release("account");
+    let _replacement = d.key(&file).await.unwrap();
+    *d.secrets.password.lock().unwrap() = Some("other".into());
+    d.secrets.pending.lock().unwrap().insert("account".into(), "older".into());
+    assert!(matches!(old.check(true, true).await, Err(Error::PasswordMismatch(_))));
+    assert_eq!(d.secrets.pending.lock().unwrap().get("account").map(String::as_str), Some("older"), "the replacement's to settle");
 }

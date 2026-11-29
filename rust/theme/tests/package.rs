@@ -545,3 +545,28 @@ fn image_dimensions_are_held_to_their_limits() {
 }
 
 
+
+#[test]
+fn a_variant_draws_the_package_s_icons() {
+    let png = png();
+    let mut data = package("none");
+    data["schema"] = json!({"min": 3, "max": 3});
+    data["icons"] = json!({"images": {"tab.server": "icons/tab_server.png"}});
+    data["variants"] = json!({"a": {"name": "A"}, "b": {"name": "B"}});
+    let shared: &[(&str, &[u8])] = &[("icons/tab_server.png", &png)];
+    ok(&bundle(&data, shared));
+    // Its own bytes for the same icon: one key, two files.
+    let replaced: &[(&str, &[u8])] = &[("icons/tab_server.png", &png), ("variants/a/icons/tab_server.png", &png)];
+    refused(&bundle(&data, replaced), "a variant's icon file");
+}
+
+#[test]
+fn a_package_laid_out_by_value_writes_the_same_files() {
+    let png = png();
+    let mut data = package("none");
+    data["schema"] = json!({"min": 3, "max": 3});
+    data["icons"] = json!({"images": {"tab.server": "icons/tab_server.png"}});
+    data["variants"] = json!({"a": {"name": "A"}, "b": {"name": "B"}});
+    let p = ok(&bundle(&data, &[("icons/tab_server.png", &png)]));
+    assert_eq!(p.layout().unwrap(), p.clone().into_layout().unwrap());
+}

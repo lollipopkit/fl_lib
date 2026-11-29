@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fl_sync::Hlc;
@@ -164,6 +165,13 @@ pub struct LogSync<H, T, S> {
     /// with the exact same bytes so transport flushes local state without
     /// resending, then sweeps covered blobs.
     pending_snapshot: Mutex<Option<PendingSnapshot>>,
+    /// A snapshot committed and flushed whose sweep waits for a read that
+    /// goes through: until then what it covers is not known to be current.
+    pending_sweep: Mutex<Option<PendingSnapshot>>,
+    /// An accepted append asked for a snapshot none has written since: kept
+    /// past a failed checkpoint, so a retry with nothing to send still writes
+    /// one.
+    compact_due: AtomicBool,
 }
 
 fn hlc_text(h: Option<Hlc>) -> String {
@@ -177,6 +185,8 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             transport,
             unanswered: Mutex::new(None),
             pending_snapshot: Mutex::new(None),
+            pending_sweep: Mutex::new(None),
+            compact_due: AtomicBool::new(false),
         }
     }
 
@@ -190,26 +200,20 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     /// when the log cannot be read on (a batch of a newer build).
     pub async fn sync(&self) -> Result<()> {
         let run = self.core.run().await?;
-        let flushed = self.flush_pending_snapshot().await?;
+        self.flush_pending_snapshot().await?;
         let read = self.pull_in(&run).await;
-        let defer_sweep = if let Some(pending) = flushed {
-            if read.is_ok() {
-                if pending.log.is_some()
-                    && self.core.get(LOG).await? == pending.log
-                    && self.core.get_int(CURSOR).await? <= pending.seq
-                {
-                    self.core.sweep_blobs_as_of(pending.named, pending.created_at).await;
-                    false
-                } else {
-                    // Batches followed `pending.seq` or the log was recreated:
-                    // defer blob sweep until a fresh snapshot covers them.
-                    true
-                }
-            } else {
+        let pending = if read.is_ok() { self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+        let defer_sweep = match pending {
+            Some(pending)
+                if pending.log.is_some() && self.core.get(LOG).await? == pending.log && self.core.get_int(CURSOR).await? <= pending.seq =>
+            {
+                self.core.sweep_blobs_as_of(pending.named, pending.created_at).await;
                 false
             }
-        } else {
-            false
+            // Batches followed `pending.seq` or the log was recreated: the
+            // sweep waits for a fresh snapshot covering them.
+            Some(_) => true,
+            None => false,
         };
         let wrote_snapshot = self.push(&run).await?;
         if defer_sweep && !wrote_snapshot {
@@ -237,6 +241,8 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         // Sealed under what was carried before: its records are read again.
         *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.compact_due.store(false, Ordering::SeqCst);
         self.core.too_new.send_replace(false);
         Ok(())
     }
@@ -307,11 +313,11 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                     for (seq, body, signed) in batches {
                         let mut ops = self.core.decode_bound(&body, &format!("batch {seq}")).await?;
                         // An unsigned batch accepted here predates signing: a
-                        // blob it names without a digest is bound by a signed
-                        // snapshot covering it, or by nothing.
+                        // blob it names is bound by a signed snapshot covering
+                        // it, its own digest standing only where none does.
                         if !signed
                             && let Some((batch_ops, bindings)) = ops.as_mut()
-                            && !bindings.binds_all(batch_ops)
+                            && batch_ops.iter().any(|op| engine::blob_of(&op.d).is_some())
                         {
                             if covering.is_none() {
                                 // Only a store that signs verifies a snapshot's
@@ -434,7 +440,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             core.put(vec![(JOINED, log), (JOIN_LOG, None), (JOIN_SENT, None)]).await?;
         }
         let mut wrote_snapshot = false;
-        if compact {
+        if compact || self.compact_due.load(Ordering::SeqCst) {
             self.pull_in(run).await?;
             wrote_snapshot = self.write_snapshot(run).await?;
         }
@@ -511,6 +517,9 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         if (log.is_none() || log.as_deref() == Some(&appended.log)) && appended.seq == cursor + 1 {
             state.push((CURSOR, Some(appended.seq.to_string())));
         }
+        if appended.compact {
+            self.compact_due.store(true, Ordering::SeqCst);
+        }
         core.put(state).await?;
         *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(detail) = persist_err {
@@ -519,9 +528,9 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Ok(appended)
     }
 
-    async fn flush_pending_snapshot(&self) -> Result<Option<PendingSnapshot>> {
+    async fn flush_pending_snapshot(&self) -> Result<()> {
         let Some(mut pending) = self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return Ok(None);
+            return Ok(());
         };
         let (written, resolved_log) = match self
             .transport
@@ -545,7 +554,10 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         // the local cursor still being on the log this snapshot committed to.
         pending.log = resolved_log.or(pending.log);
         *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(written.then_some(pending))
+        if written {
+            *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+        }
+        Ok(())
     }
 
     /// Writes a snapshot at the cursor; whether one is there now.
@@ -563,7 +575,12 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let extra = bindings.extra_for(&ops);
         let body = core.seal.seal(&engine::encode(&ops, extra)?)?;
         let named: HashSet<String> = ops.iter().filter_map(|op| engine::blob_of(&op.d).map(str::to_string)).collect();
-        match self.transport.put_snapshot(cursor, body.clone()).await {
+        let put = self.transport.put_snapshot(cursor, body.clone()).await;
+        // One is there now, written or committed: what was asked for is done.
+        if matches!(put, Ok(_) | Err(Error::SnapshotPersistFailed { .. })) {
+            self.compact_due.store(false, Ordering::SeqCst);
+        }
+        match put {
             Ok(false) => {
                 core.host.warn(format!("Sync snapshot at {cursor}: another is there already"));
                 return Ok(true);
@@ -575,6 +592,8 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             }
             Err(e) => return Err(e),
         }
+        // What it names is newer than any sweep waiting.
+        *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
         core.sweep_blobs_as_of(named, created_at).await;
         Ok(true)
     }

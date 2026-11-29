@@ -11,12 +11,6 @@ fn snapshot_signed(versions: &Value) -> bool {
 async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct MemSessionStore;
-    impl fl_lkc::Store for MemSessionStore {
-        async fn save(&self, _: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
 
     struct SnapshotTestKeeper {
         saved: Mutex<String>,
@@ -195,12 +189,6 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
 async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct MemSessionStore;
-    impl fl_lkc::Store for MemSessionStore {
-        async fn save(&self, _: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
 
     struct SnapshotTestKeeper {
         saved: Mutex<String>,
@@ -368,6 +356,8 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
                         .split('&')
                         .find_map(|kv| kv.strip_prefix("seq=")?.parse::<i64>().ok())
                         .unwrap_or(0);
+                    // Every one asked for, a refused one too.
+                    snap_seqs_srv.lock().unwrap().push(req_seq);
                     let cur_head = if serve_seq2_srv.load(Ordering::SeqCst) {
                         2i64
                     } else {
@@ -388,7 +378,6 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
                         )
                     } else {
                         last_snap_srv.store(req_seq, Ordering::SeqCst);
-                        snap_seqs_srv.lock().unwrap().push(req_seq);
                         let n = snap_puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
                         ("204 No Content", format!("ETag: \"snap-e{n}\"\r\nSync-Log: 6f1c\r\n"), Vec::new())
                     }
@@ -611,6 +600,8 @@ struct ResolvingLog {
     fail_put: Mutex<Option<Option<String>>>,
     resolved: Option<String>,
     puts: AtomicU64,
+    /// Fails the next read.
+    fail_read: AtomicBool,
 }
 
 impl BlobStore for ResolvingLog {
@@ -637,6 +628,9 @@ impl LogTransport for ResolvingLog {
     }
 
     async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+        if self.fail_read.swap(false, Ordering::SeqCst) {
+            return Err(Error::Host("read failed".into()));
+        }
         self.inner.read(after, log).await
     }
 
@@ -661,6 +655,12 @@ impl LogTransport for ResolvingLog {
 /// Snapshot puts after recovery, and whether the stale blob was swept by the
 /// recovered snapshot (without writing a fresh one).
 async fn recover_snapshot(captured: Option<&str>, resolved: Option<&str>) -> (u64, bool) {
+    recover_snapshot_after(captured, resolved, false).await
+}
+
+/// [recover_snapshot], the first read after the flush failing when
+/// [read_fails].
+async fn recover_snapshot_after(captured: Option<&str>, resolved: Option<&str>, read_fails: bool) -> (u64, bool) {
     let file = Arc::new(MemKeyFile::default());
     let d = Device::new("pw");
     let inner = MemLog::new();
@@ -670,12 +670,18 @@ async fn recover_snapshot(captured: Option<&str>, resolved: Option<&str>) -> (u6
         fail_put: Mutex::new(Some(captured.map(str::to_string))),
         resolved: resolved.map(str::to_string),
         puts: AtomicU64::new(0),
+        fail_read: AtomicBool::new(false),
     });
     let sync = LogSync::new(d.host.clone(), transport.clone(), d.key(&file).await.unwrap());
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
     assert!(matches!(sync.sync().await, Err(Error::Host(_))));
     assert_eq!(transport.puts.load(Ordering::SeqCst), 1);
     inner.lock().blobs.insert("op-dead.age".into(), (b"x".to_vec(), 0));
+    if read_fails {
+        transport.fail_read.store(true, Ordering::SeqCst);
+        assert!(sync.sync().await.is_err());
+        assert!(inner.lock().blobs.contains_key("op-dead.age"), "nothing swept before a read goes through");
+    }
     sync.sync().await.unwrap();
     (transport.puts.load(Ordering::SeqCst), !inner.lock().blobs.contains_key("op-dead.age"))
 }
@@ -690,6 +696,8 @@ async fn recovered_snapshot_prefers_resolved_log_over_captured() {
     assert_eq!(recover_snapshot(Some("log-1"), Some("log-recreated")).await, (2, false));
     // No resolved binding: the captured one is kept.
     assert_eq!(recover_snapshot(Some("log-1"), None).await, (1, true));
+    // A read failing after the flush keeps the sweep for the next.
+    assert_eq!(recover_snapshot_after(Some("log-1"), None, true).await, (1, true));
 }
 
 struct BlobLockedLog {
@@ -814,6 +822,13 @@ async fn pre_signing_batch_blob_is_bound_by_its_digest_or_a_covering_signed_snap
     res.unwrap();
     assert_eq!(value, Some(big));
     set_blob(reseal(&original));
+    assert!(matches!(read(true).await.0, Err(Error::Untrusted(d)) if d == mismatch));
+
+    // Where a signed snapshot covers it, its digest binds the blob, not the batch's own.
+    let forged = reseal(&original);
+    inner.lock().batches[0].2 = key.seal(&crate::engine::encode(&ops, digest_extra(blake3::hash(&forged).to_hex().to_string())).unwrap()).unwrap();
+    inner.lock().snapshot = Some((1, covering));
+    set_blob(forged);
     assert!(matches!(read(true).await.0, Err(Error::Untrusted(d)) if d == mismatch));
 }
 

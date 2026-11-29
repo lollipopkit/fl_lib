@@ -61,14 +61,9 @@ pub struct ThemeRepoTree {
 }
 
 fn prepared(package: fl_theme::Package) -> Result<PreparedTheme, ThemeFailure> {
-    let files = package.layout()?.into_iter().map(|(path, bytes)| ThemeFile { path, bytes }).collect();
-    Ok(PreparedTheme {
-        icon_pack: package.icon_pack.is_some(),
-        installation_id: package.installation_id,
-        id: package.id,
-        name: package.name,
-        files,
-    })
+    let (icon_pack, installation_id, id, name) = (package.icon_pack.is_some(), package.installation_id.clone(), package.id.clone(), package.name.clone());
+    let files = package.into_layout()?.into_iter().map(|(path, bytes)| ThemeFile { path, bytes }).collect();
+    Ok(PreparedTheme { icon_pack, installation_id, id, name, files })
 }
 
 fn files_map(files: Vec<ThemeFile>) -> IndexMap<String, Vec<u8>> {

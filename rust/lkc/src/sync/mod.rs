@@ -378,6 +378,33 @@ struct PersonalSlot {
     generation: u64,
 }
 
+/// [to] with what of it exists resolved (`..`, links), the rest after it
+/// as given: one name for the file before its directory is made and after.
+fn resolved_dest(to: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = to;
+    loop {
+        if let Ok(found) = at.canonicalize() {
+            return rest.iter().rev().fold(found, |path, part| path.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            }
+            _ => return to.to_path_buf(),
+        }
+    }
+}
+
+/// Where a file write began: the session, and the personal auth generation
+/// it is recorded under for recovery (none for a write not tracked so).
+#[derive(Clone, Copy)]
+struct Origin {
+    session: u64,
+    personal: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum UploadMode {
     File,
@@ -413,6 +440,10 @@ struct PendingCommits {
     generation: u64,
     next_commit_id: u64,
     files: HashMap<FileCommitKey, FileCommitEntry>,
+    /// File entries a retry recovered, `(entry_id, etag)`: another retry
+    /// holding the same entry answers that ETag instead of writing again.
+    /// Dropped by a later write or delete of the file.
+    recovered_files: HashMap<FileCommitKey, (u64, String)>,
     next_mutation_seq: u64,
     /// Per-file mutation tracker retained only while at least one in-flight
     /// `upload_bytes` / `upload_blob_bytes` is between remote PUT commit and
@@ -456,14 +487,29 @@ impl PendingCommits {
     }
 
     /// [log] as observed by a request sent at [ticket]; false, changing
-    /// nothing, when one sent later observed another.
+    /// nothing, when one sent later observed another, or none.
     fn observe_at(&mut self, log: &str, ticket: u64) -> bool {
-        if ticket < self.observed_ticket && self.observed_log.as_deref().is_some_and(|obs| obs != log) {
+        if ticket < self.observed_ticket && self.observed_log.as_deref() != Some(log) {
             return false;
         }
         self.retain_for_log(log);
         self.observed_log = Some(log.to_string());
         self.observed_ticket = self.observed_ticket.max(ticket);
+        true
+    }
+
+    /// No log, as observed by a request sent at [ticket]: its entries go, and
+    /// what was sent before binds none. False, changing nothing, when one
+    /// sent later observed a log.
+    fn observe_none(&mut self, ticket: u64) -> bool {
+        if ticket < self.observed_ticket {
+            return false;
+        }
+        self.batches.clear();
+        self.snapshots.clear();
+        self.recovered_snapshots.clear();
+        self.observed_log = None;
+        self.observed_ticket = ticket;
         true
     }
 
@@ -473,6 +519,13 @@ impl PendingCommits {
         self.snapshots.remove(&key);
         self.recovered_snapshots.retain(|(seq, _), _| *seq >= key.0);
         self.recovered_snapshots.insert(key, (entry_id, etag.to_string()));
+    }
+
+    /// [name]'s entries gone, the recovered ones too: it was written or
+    /// removed since.
+    fn drop_file(&mut self, name: &str) {
+        self.files.retain(|(file_name, _, _, _), _| file_name != name);
+        self.recovered_files.retain(|(file_name, _, _, _), _| file_name != name);
     }
 
     /// The ETag another retry recovered entry [entry_id] at [key] with.
@@ -656,6 +709,7 @@ impl<S: Store> SyncClient<S> {
                 let mut pending = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                 pending.generation = slot.generation;
                 pending.files.clear();
+                pending.recovered_files.clear();
                 pending.verified_files.clear();
                 pending.file_mutations.clear();
                 pending.batches.clear();
@@ -703,16 +757,19 @@ impl<S: Store> SyncClient<S> {
     /// downloads there): its `.part` staging, verification and rename go
     /// under it, so a download neither overwrites another's staged bytes nor
     /// puts an older version over a newer one.
-    fn dest_lock(&self, to: &Path) -> Arc<AsyncMutex<()>> {
+    /// Keyed by the file [to] names, its directory resolved (`..`, links),
+    /// which is answered for staging and renaming there.
+    fn dest_lock(&self, to: &Path) -> (Arc<AsyncMutex<()>>, PathBuf) {
         static DEST_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> = LazyLock::new(Default::default);
+        let dest = resolved_dest(to);
         let mut map = DEST_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| v.strong_count() > 0);
-        if let Some(lock) = map.get(to).and_then(Weak::upgrade) {
-            return lock;
+        if let Some(lock) = map.get(&dest).and_then(Weak::upgrade) {
+            return (lock, dest);
         }
         let lock = Arc::new(AsyncMutex::new(()));
-        map.insert(to.to_path_buf(), Arc::downgrade(&lock));
-        lock
+        map.insert(dest.clone(), Arc::downgrade(&lock));
+        (lock, dest)
     }
 
     /// Per-name lock serializing PUT response/ETag commits and DELETE

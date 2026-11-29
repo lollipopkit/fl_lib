@@ -15,6 +15,10 @@ pub fn install_files(assets: Assets) -> Result<Package> {
     {
         return fail("Invalid theme assets");
     }
+    // A directory carries nothing, as an archive's entry for one does not.
+    if assets.iter().any(|(path, bytes)| is_directory_entry(path) && !bytes.is_empty()) {
+        return fail("Invalid theme assets");
+    }
     let mut paths: Vec<&String> = assets.keys().collect();
     paths.sort();
     let mut digest = Sha256::new();
@@ -39,13 +43,31 @@ impl Package {
     /// complete theme under `variants/<key>/`. The normalized manifest is what
     /// `read_installed` reads back.
     pub fn layout(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.layout_with(|files| files.clone(), |pack| pack.files.clone())
+    }
+
+    /// [Self::layout], its files moved out of the package rather than copied.
+    pub fn into_layout(mut self) -> Result<Vec<(String, Vec<u8>)>> {
+        // Drawn in the order [Self::layout_with] writes the themes in.
+        let mut theme_files = self.themes.iter_mut().map(|t| std::mem::take(&mut t.files)).collect::<Vec<_>>().into_iter();
+        let mut pack_files = self.icon_pack.as_mut().map(|p| std::mem::take(&mut p.files)).unwrap_or_default();
+        self.layout_with(|_| theme_files.next().unwrap_or_default(), |_| std::mem::take(&mut pack_files))
+    }
+
+    /// What is written, each theme's files (in order) and the icon pack's
+    /// drawn from [files] and [pack_files].
+    fn layout_with(
+        &self,
+        mut files: impl FnMut(&Files) -> Files,
+        mut pack_files: impl FnMut(&IconPack) -> IndexMap<String, Vec<u8>>,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         if let Some(pack) = &self.icon_pack {
-            self.write_icon_pack(pack, &mut out)?;
+            self.write_icon_pack(pack, pack_files(pack), &mut out)?;
             return Ok(out);
         }
         match self.themes.as_slice() {
-            [only] if only.variant.is_none() => self.write_theme(only, "", &mut out)?,
+            [only] if only.variant.is_none() => self.write_theme(only, files(&only.files), "", &mut out)?,
             themes => {
                 let mut root = Table::new();
                 root.insert("format".into(), Value::Integer(1));
@@ -64,7 +86,7 @@ impl Package {
                 out.push(("manifest.toml".into(), manifest_bytes(&root)?));
                 for theme in themes {
                     let key = &theme.variant.as_ref().map(|v| v.key.clone()).unwrap_or_default();
-                    self.write_theme(theme, &format!("variants/{key}/"), &mut out)?;
+                    self.write_theme(theme, files(&theme.files), &format!("variants/{key}/"), &mut out)?;
                 }
             }
         }
@@ -78,7 +100,7 @@ impl Package {
         ]))
     }
 
-    fn write_icon_pack(&self, pack: &IconPack, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    fn write_icon_pack(&self, pack: &IconPack, files: IndexMap<String, Vec<u8>>, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
         let mut profile = Table::new();
         profile.insert("format".into(), Value::Integer(1));
         profile.insert("schema".into(), self.schema());
@@ -87,13 +109,13 @@ impl Package {
         profile.insert("kind".into(), Value::String("icons".into()));
         profile.insert("icons".into(), icons_value(&pack.images, &pack.colors, None));
         out.push(("manifest.toml".into(), manifest_bytes(&profile)?));
-        for (name, bytes) in &pack.files {
-            out.push((format!("icons/{name}"), bytes.clone()));
+        for (name, bytes) in files {
+            out.push((format!("icons/{name}"), bytes));
         }
         Ok(())
     }
 
-    fn write_theme(&self, theme: &Theme, dir: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    fn write_theme(&self, theme: &Theme, files: Files, dir: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
         let mut profile = Table::new();
         profile.insert("format".into(), Value::Integer(1));
         profile.insert("schema".into(), self.schema());
@@ -149,14 +171,14 @@ impl Package {
             profile.insert("splash".into(), Value::Table(table));
         }
         out.push((format!("{dir}manifest.toml"), manifest_bytes(&profile)?));
-        if let Some(bytes) = &theme.files.background {
-            out.push((format!("{dir}{INSTALLED_BACKGROUND}"), bytes.clone()));
+        if let Some(bytes) = files.background {
+            out.push((format!("{dir}{INSTALLED_BACKGROUND}"), bytes));
         }
-        for (name, bytes) in &theme.files.icons {
-            out.push((format!("{dir}icons/{name}"), bytes.clone()));
+        for (name, bytes) in files.icons {
+            out.push((format!("{dir}icons/{name}"), bytes));
         }
-        if let Some((name, bytes)) = &theme.files.splash_logo {
-            out.push((format!("{dir}{name}"), bytes.clone()));
+        if let Some((name, bytes)) = files.splash_logo {
+            out.push((format!("{dir}{name}"), bytes));
         }
         Ok(())
     }

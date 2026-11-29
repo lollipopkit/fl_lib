@@ -49,10 +49,18 @@ fn file(dir: &tempdir::Dir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
 mod tempdir {
     pub struct Dir(std::path::PathBuf);
     impl Dir {
+        /// Made exclusively: no two tests share one.
         pub fn new() -> Self {
-            let p = std::env::temp_dir().join(format!("fl-lkc-sync-{}-{}", std::process::id(), rand()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let p = std::env::temp_dir().join(format!("fl-lkc-sync-{}-{}-{n}", std::process::id(), rand()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
         }
         pub fn path(&self) -> &std::path::Path {
             &self.0

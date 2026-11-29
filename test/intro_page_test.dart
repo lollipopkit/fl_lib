@@ -478,6 +478,64 @@ void main() {
     expect(doneCalls, 1);
   });
 
+  testWidgets('a long drag from an open page stops at the first gated one', (tester) async {
+    tester.view.physicalSize = const Size(300, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final gate = false.vn;
+    addTearDown(gate.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [
+              Center(child: Text('page-0')),
+              Center(child: Text('page-1')),
+              Center(child: Text('page-2')),
+            ],
+            canProceed: (page) => page == 1 ? gate : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // One update past a page and a half: past page 1 were nothing stopping it.
+    final drag = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await drag.moveBy(const Offset(-20, 0));
+    await drag.moveBy(const Offset(-500, 0));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(find.text('page-1'), findsOneWidget);
+  });
+
+  testWidgets('a gate closed while the hook answers holds the page', (tester) async {
+    final gate = true.vn;
+    addTearDown(gate.dispose);
+    final answer = Completer<bool>();
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate : null,
+            onBeforeNext: (page) => page == 0 ? () => answer.future : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+    gate.value = false;
+    answer.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('page-0'), findsOneWidget);
+  });
+
   testWidgets('large horizontal pointer-scroll delta cannot skip intermediate gated or hook pages', (tester) async {
     final gate = false.vn;
     addTearDown(gate.dispose);

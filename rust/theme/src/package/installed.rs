@@ -132,6 +132,7 @@ pub fn read_installed(manifest: &str, icon_files: &[String]) -> Result<Installed
 /// (the `.svg`, else the `.png`, among [icon_files]), and their colors.
 fn installed_icons(icons: &Table, icon_files: &[String]) -> Result<(IndexMap<String, String>, IndexMap<String, ColorSpec>)> {
     let carried: Vec<String> = match icons.get("images") {
+        Some(Value::Array(keys)) if keys.len() > MAX_ICONS => return fail("Invalid icon keys"),
         Some(Value::Array(keys)) => keys
             .iter()
             .map(|k| match k {
@@ -207,9 +208,6 @@ pub fn read_installed_icon_pack(manifest: &str, icon_files: &[String]) -> Result
     let (icon_files, icon_colors) = installed_icons(icons, icon_files)?;
     if icon_files.is_empty() {
         return fail("An icon pack carries no icons");
-    }
-    if icon_files.len() > MAX_ICONS {
-        return fail("Invalid icon keys");
     }
     Ok(InstalledIconPack { id, name: label(data.get("name"), "name")?, schema_min, schema_max, icon_files, icon_colors })
 }

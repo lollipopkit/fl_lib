@@ -152,6 +152,7 @@ pub trait Secrets: Send + Sync + 'static {
     /// backup password, synced by the platform's keychain where it does.
     fn kept(&self, id: String) -> BoxFuture<'_, Result<Option<String>>>;
 
+    /// [identities] empty: none are kept for [id] any more.
     fn set_kept(&self, id: String, identities: String) -> BoxFuture<'_, Result<()>>;
 
     /// Each key file's epoch as this device last opened it. Device local.
@@ -260,7 +261,8 @@ fn cred_tag(pwd: &str, sk: Option<&SecretKey>) -> [u8; 32] {
 #[derive(Clone)]
 struct PendingKeyWrite {
     seq: u64,
-    handle_id: u64,
+    /// The store it committed to: only a write there is ordered with it.
+    file: Arc<dyn KeyFile>,
     version: String,
     sync_version: Option<i64>,
 }
@@ -281,7 +283,9 @@ struct State {
     /// The credential tag (and whether secret key was absent) refused last:
     /// with it, none is put in its place when the remote file is gone.
     refused: Option<([u8; 32], bool)>,
-    checked_at: Option<Instant>,
+    /// When the last check ended, and the ring's recheck generation it began
+    /// under: one the password or secret key changed since stands no more.
+    checked_at: Option<(Instant, u64)>,
     /// The last open stopped for a secret key none may be made of here, on
     /// a remote that does not need one imported (none there, or sealed with
     /// the password alone).
@@ -292,7 +296,6 @@ struct State {
 type TestTakeMergeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub struct SyncKey {
-    handle_id: u64,
     forget_gen: u64,
     /// `(lkc_switch_gen, lkc_account_gen)` captured when an LK Cloud account
     /// handle was made: an account switch or stale-account invalidation since

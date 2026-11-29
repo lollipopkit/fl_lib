@@ -515,3 +515,80 @@ async fn a_snapshot_upload_is_not_completed_under_an_auth_set_meanwhile() {
     assert_eq!(fake.requests("/store/u1").len(), 1, "the body went to the store, under which the auth was replaced");
     assert!(fake.requests("/v2/sync/serverbox/snapshot/uploads/u1/complete").is_empty(), "not completed under the other auth");
 }
+
+#[tokio::test]
+async fn an_append_kept_is_not_returned_once_the_session_changed_meanwhile() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", p) if p.ends_with("/log") => Response::json(200, json!({ "data": { "log": "1a01", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        _ => Response::status(404),
+    })
+    .await;
+    // Fails the first save; signs in anew during the retry's flush.
+    struct SignInDuringFlush {
+        sync: Arc<SyncClient<Kept>>,
+        step: AtomicUsize,
+    }
+    impl crate::personal::VersionKeeper for SignInDuringFlush {
+        fn save(&self, _json: String) -> crate::personal::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("save failed".into());
+                }
+                self.sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+                Ok(())
+            })
+        }
+    }
+    let keeper = Arc::new(SignInDuringFlush { sync: sync.clone(), step: AtomicUsize::new(0) });
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper))));
+    assert!(sync.append(KEY, b"b".to_vec()).await.unwrap_err().committed.is_some());
+    assert_eq!(sync.append(KEY, b"b".to_vec()).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(fake.requests("/v2/sync/serverbox/log").len(), 1, "nothing sent again");
+    assert_eq!(sync.pending_commits.lock().unwrap().batches.len(), 1, "kept, not consumed");
+}
+
+#[tokio::test]
+async fn an_unsigned_snapshot_upload_is_not_completed_under_another_session() {
+    let store_started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(StdMutex::new(Some(release_rx)));
+    let (fake, sync) = homebase({
+        let (started, hold) = (store_started.clone(), hold.clone());
+        move |r| {
+            let base = format!("http://{}", r.header("host").unwrap());
+            match (r.method.as_str(), r.path()) {
+                ("POST", "/v2/sync/serverbox/snapshot/uploads") => Response::json(200, json!({ "data": { "id": "u1", "url": format!("{base}/store/u1") } })),
+                ("PUT", "/store/u1") => {
+                    started.notify_one();
+                    let rx = hold.lock().unwrap().take().expect("hold receiver");
+                    Response::status(200).hold(rx)
+                }
+                _ => written("snap-1"),
+            }
+        }
+    })
+    .await;
+    let s = sync.clone();
+    let mut put = tokio::spawn(async move { s.put_snapshot_signed(9, vec![1u8; (DIRECT_MAX + 1) as usize], None).await });
+    reach("snapshot body at the store", &store_started, &mut put).await;
+    sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+    let _ = release_tx.send(());
+    assert_eq!(put.await.unwrap().unwrap_err().kind, Kind::SignedOut);
+    assert!(fake.requests("/v2/sync/serverbox/snapshot/uploads/u1/complete").is_empty());
+}
+
+#[tokio::test]
+async fn a_call_pinned_to_a_session_sends_nothing_under_another() {
+    let (fake, sync) = homebase(|_| Response::status(200).header("ETag", "\"e1\"")).await;
+    let first = sync.session().identity().unwrap();
+    assert_eq!(sync.under_session(first, sync.head(NAME)).await.unwrap().as_deref(), Some("e1"));
+    sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+    assert_eq!(sync.under_session(first, sync.head(NAME)).await.unwrap_err().kind, Kind::SignedOut);
+    // A write is refused where it begins, before anything of it is sent.
+    assert_eq!(sync.under_session(first, sync.upload_signed(NAME, b"x".to_vec(), Condition::Absent, None)).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(fake.requests(&format!("/v2/sync/serverbox/{NAME}")).len(), 1, "nothing sent under the other session");
+}

@@ -27,9 +27,9 @@
 
 // Section: imports
 
-use crate::api::lkc::*;
 use crate::api::sync_engine::*;
-use crate::api::team::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
+use crate::api::team::*;
+use crate::api::lkc::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
 use flutter_rust_bridge::for_generated::{Lockable, transform_result_dco, Lifetimeable};
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, WriteBytesExt, ReadBytesExt};
 
@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
                     default_rust_auto_opaque = RustAutoOpaqueMoi,
                 );
                 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-                pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1192728819;
+                pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 163683304;
             
 
 // Section: executor
@@ -569,6 +569,24 @@ let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decod
         let api_that_guard = api_that_guard.unwrap();
  let output_ok = Ok::<_, ()>(crate::api::lkc::LkcSync::offset_ms(&*api_that_guard))?;   std::result::Result::Ok(output_ok)
                 })()) })
+            }fn wire__crate__api__lkc__LkcSync_pinned_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "LkcSync_pinned", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<LkcSync>>>::sse_decode(&mut deserializer);
+let api_identity = <u64>::sse_decode(&mut deserializer);deserializer.end();
+                transform_result_sse::<_, ()>((move || {
+                    let mut api_that_guard = None;
+let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_that, 0, false)]);
+        for i in decode_indices_ {
+            match i {
+                0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                _ => unreachable!(),
+            }
+        }
+        let api_that_guard = api_that_guard.unwrap();
+ let output_ok = Ok::<_, ()>(crate::api::lkc::LkcSync::pinned(&*api_that_guard, api_identity))?;   std::result::Result::Ok(output_ok)
+                })()) })
             }fn wire__crate__api__lkc__LkcSync_put_snapshot_impl(port_: flutter_rust_bridge::for_generated::MessagePort,ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32)  {
                 FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec,_,_,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "LkcSync_put_snapshot", port: Some(port_), mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal }, move || {
             let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
@@ -610,6 +628,23 @@ let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decod
  let output_ok = crate::api::lkc::LkcSync::read_log(&*api_that_guard, api_after, api_log, api_limit).await?;   std::result::Result::Ok(output_ok)
                     })().await)
                 } })
+            }fn wire__crate__api__lkc__LkcSync_session_identity_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "LkcSync_session_identity", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<LkcSync>>>::sse_decode(&mut deserializer);deserializer.end();
+                transform_result_sse::<_, ()>((move || {
+                    let mut api_that_guard = None;
+let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_that, 0, false)]);
+        for i in decode_indices_ {
+            match i {
+                0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                _ => unreachable!(),
+            }
+        }
+        let api_that_guard = api_that_guard.unwrap();
+ let output_ok = Ok::<_, ()>(crate::api::lkc::LkcSync::session_identity(&*api_that_guard))?;   std::result::Result::Ok(output_ok)
+                })()) })
             }fn wire__crate__api__lkc__LkcSync_set_personal_auth_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
                 FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "LkcSync_set_personal_auth", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
             let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
@@ -3214,6 +3249,15 @@ return crate::api::team::LkcTeamStatus{name: var_name, role: var_role, epoch: va
             }}
                 }
                 
+                impl SseDecode for Option<u64> {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {if (<bool>::sse_decode(deserializer)) {
+                return Some(<u64>::sse_decode(deserializer));
+            } else {
+                return None;
+            }}
+                }
+                
                 impl SseDecode for Option<Vec<u8>> {
                     // Codec=Sse (Serialization based), see doc to use other codecs
                     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {if (<bool>::sse_decode(deserializer)) {
@@ -3373,79 +3417,79 @@ return crate::api::theme::ThemeVariantInfo{key: var_key, name: var_name};}
 24 => wire__crate__api__lkc__LkcSync_download_version_impl(port, ptr, rust_vec_len, data_len),
 25 => wire__crate__api__lkc__LkcSync_head_impl(port, ptr, rust_vec_len, data_len),
 26 => wire__crate__api__lkc__LkcSync_list_impl(port, ptr, rust_vec_len, data_len),
-30 => wire__crate__api__lkc__LkcSync_put_snapshot_impl(port, ptr, rust_vec_len, data_len),
-31 => wire__crate__api__lkc__LkcSync_read_log_impl(port, ptr, rust_vec_len, data_len),
-34 => wire__crate__api__lkc__LkcSync_upload_impl(port, ptr, rust_vec_len, data_len),
-35 => wire__crate__api__lkc__LkcSync_versions_impl(port, ptr, rust_vec_len, data_len),
-36 => wire__crate__api__team__LkcTeamKeys_accept_recovery_impl(port, ptr, rust_vec_len, data_len),
-37 => wire__crate__api__team__LkcTeamKeys_accept_signing_key_impl(port, ptr, rust_vec_len, data_len),
-38 => wire__crate__api__team__LkcTeamKeys_approve_impl(port, ptr, rust_vec_len, data_len),
-39 => wire__crate__api__team__LkcTeamKeys_commit_first_impl(port, ptr, rust_vec_len, data_len),
-40 => wire__crate__api__team__LkcTeamKeys_create_invite_impl(port, ptr, rust_vec_len, data_len),
-41 => wire__crate__api__team__LkcTeamKeys_forget_team_impl(port, ptr, rust_vec_len, data_len),
-42 => wire__crate__api__team__LkcTeamKeys_grant_impl(port, ptr, rust_vec_len, data_len),
-43 => wire__crate__api__team__LkcTeamKeys_join_impl(port, ptr, rust_vec_len, data_len),
-44 => wire__crate__api__team__LkcTeamKeys_leave_impl(port, ptr, rust_vec_len, data_len),
-45 => wire__crate__api__team__LkcTeamKeys_mark_compared_impl(port, ptr, rust_vec_len, data_len),
-46 => wire__crate__api__team__LkcTeamKeys_reencrypt_impl(port, ptr, rust_vec_len, data_len),
-47 => wire__crate__api__team__LkcTeamKeys_remove_member_impl(port, ptr, rust_vec_len, data_len),
-48 => wire__crate__api__team__LkcTeamKeys_rewrap_teams_impl(port, ptr, rust_vec_len, data_len),
-49 => wire__crate__api__team__LkcTeamKeys_rotate_impl(port, ptr, rust_vec_len, data_len),
-50 => wire__crate__api__team__LkcTeamKeys_set_role_impl(port, ptr, rust_vec_len, data_len),
-51 => wire__crate__api__team__LkcTeamKeys_space_impl(port, ptr, rust_vec_len, data_len),
-52 => wire__crate__api__team__LkcTeamKeys_status_impl(port, ptr, rust_vec_len, data_len),
-53 => wire__crate__api__team__LkcTeamKeys_transfer_impl(port, ptr, rust_vec_len, data_len),
-55 => wire__crate__api__team__LkcTeamSpace_append_impl(port, ptr, rust_vec_len, data_len),
-56 => wire__crate__api__team__LkcTeamSpace_delete_impl(port, ptr, rust_vec_len, data_len),
-57 => wire__crate__api__team__LkcTeamSpace_epoch_impl(port, ptr, rust_vec_len, data_len),
-58 => wire__crate__api__team__LkcTeamSpace_list_impl(port, ptr, rust_vec_len, data_len),
-60 => wire__crate__api__team__LkcTeamSpace_put_snapshot_impl(port, ptr, rust_vec_len, data_len),
-61 => wire__crate__api__team__LkcTeamSpace_read_impl(port, ptr, rust_vec_len, data_len),
-62 => wire__crate__api__team__LkcTeamSpace_read_log_impl(port, ptr, rust_vec_len, data_len),
-63 => wire__crate__api__team__LkcTeamSpace_refresh_impl(port, ptr, rust_vec_len, data_len),
-64 => wire__crate__api__team__LkcTeamSpace_snapshot_impl(port, ptr, rust_vec_len, data_len),
-66 => wire__crate__api__team__LkcTeamSpace_write_impl(port, ptr, rust_vec_len, data_len),
-67 => wire__crate__api__team__LkcTeams_account_key_impl(port, ptr, rust_vec_len, data_len),
-68 => wire__crate__api__team__LkcTeams_change_key_passphrase_impl(port, ptr, rust_vec_len, data_len),
-69 => wire__crate__api__team__LkcTeams_create_impl(port, ptr, rust_vec_len, data_len),
-70 => wire__crate__api__team__LkcTeams_delete_impl(port, ptr, rust_vec_len, data_len),
-71 => wire__crate__api__team__LkcTeams_fetch_account_key_impl(port, ptr, rust_vec_len, data_len),
-72 => wire__crate__api__team__LkcTeams_has_account_key_impl(port, ptr, rust_vec_len, data_len),
-73 => wire__crate__api__team__LkcTeams_invite_impl(port, ptr, rust_vec_len, data_len),
-74 => wire__crate__api__team__LkcTeams_list_impl(port, ptr, rust_vec_len, data_len),
-76 => wire__crate__api__team__LkcTeams_open_impl(port, ptr, rust_vec_len, data_len),
-77 => wire__crate__api__team__LkcTeams_rotate_account_key_impl(port, ptr, rust_vec_len, data_len),
-78 => wire__crate__api__sync_engine__SyncKeyHandle_check_impl(port, ptr, rust_vec_len, data_len),
-81 => wire__crate__api__sync_engine__SyncKeyHandle_open_impl(port, ptr, rust_vec_len, data_len),
-82 => wire__crate__api__sync_engine__SyncKeyHandle_seal_impl(port, ptr, rust_vec_len, data_len),
-83 => wire__crate__api__sync_engine__SyncKeys_clear_external_secret_key_commit_impl(port, ptr, rust_vec_len, data_len),
-84 => wire__crate__api__sync_engine__SyncKeys_commit_secret_key_impl(port, ptr, rust_vec_len, data_len),
-85 => wire__crate__api__sync_engine__SyncKeys_forget_impl(port, ptr, rust_vec_len, data_len),
-86 => wire__crate__api__sync_engine__SyncKeys_lkc_sealed_with_secret_key_impl(port, ptr, rust_vec_len, data_len),
-89 => wire__crate__api__sync_engine__SyncKeys_of_files_impl(port, ptr, rust_vec_len, data_len),
-90 => wire__crate__api__sync_engine__SyncKeys_of_lkc_impl(port, ptr, rust_vec_len, data_len),
-91 => wire__crate__api__sync_engine__SyncKeys_open_any_impl(port, ptr, rust_vec_len, data_len),
-92 => wire__crate__api__sync_engine__SyncKeys_open_kept_impl(port, ptr, rust_vec_len, data_len),
-93 => wire__crate__api__sync_engine__SyncKeys_password_changed_impl(port, ptr, rust_vec_len, data_len),
-94 => wire__crate__api__sync_engine__SyncKeys_pending_secret_key_impl(port, ptr, rust_vec_len, data_len),
-95 => wire__crate__api__sync_engine__SyncKeys_recheck_impl(port, ptr, rust_vec_len, data_len),
-98 => wire__crate__api__sync_engine__SyncKeys_secret_key_candidate_impl(port, ptr, rust_vec_len, data_len),
-100 => wire__crate__api__sync_engine__SyncKeys_stage_external_secret_key_commit_impl(port, ptr, rust_vec_len, data_len),
-101 => wire__crate__api__sync_engine__SyncKeys_store_secret_key_impl(port, ptr, rust_vec_len, data_len),
-103 => wire__crate__api__sync_engine__SyncLogEngine_behind_impl(port, ptr, rust_vec_len, data_len),
-104 => wire__crate__api__sync_engine__SyncLogEngine_bind_impl(port, ptr, rust_vec_len, data_len),
-105 => wire__crate__api__sync_engine__SyncLogEngine_forget_impl(port, ptr, rust_vec_len, data_len),
-108 => wire__crate__api__sync_engine__SyncLogEngine_pull_impl(port, ptr, rust_vec_len, data_len),
-109 => wire__crate__api__sync_engine__SyncLogEngine_reset_impl(port, ptr, rust_vec_len, data_len),
-110 => wire__crate__api__sync_engine__SyncLogEngine_rotate_impl(port, ptr, rust_vec_len, data_len),
-111 => wire__crate__api__sync_engine__SyncLogEngine_run_impl(port, ptr, rust_vec_len, data_len),
-113 => wire__crate__api__sync_engine__SyncSegmentEngine_bind_impl(port, ptr, rust_vec_len, data_len),
-114 => wire__crate__api__sync_engine__SyncSegmentEngine_forget_impl(port, ptr, rust_vec_len, data_len),
-116 => wire__crate__api__sync_engine__SyncSegmentEngine_reset_impl(port, ptr, rust_vec_len, data_len),
-117 => wire__crate__api__sync_engine__SyncSegmentEngine_run_impl(port, ptr, rust_vec_len, data_len),
-124 => wire__crate__api__lkc__lkc_sync_event_default_impl(port, ptr, rust_vec_len, data_len),
-128 => wire__crate__api__theme__prepare_theme_files_impl(port, ptr, rust_vec_len, data_len),
-129 => wire__crate__api__theme__prepare_theme_package_impl(port, ptr, rust_vec_len, data_len),
+31 => wire__crate__api__lkc__LkcSync_put_snapshot_impl(port, ptr, rust_vec_len, data_len),
+32 => wire__crate__api__lkc__LkcSync_read_log_impl(port, ptr, rust_vec_len, data_len),
+36 => wire__crate__api__lkc__LkcSync_upload_impl(port, ptr, rust_vec_len, data_len),
+37 => wire__crate__api__lkc__LkcSync_versions_impl(port, ptr, rust_vec_len, data_len),
+38 => wire__crate__api__team__LkcTeamKeys_accept_recovery_impl(port, ptr, rust_vec_len, data_len),
+39 => wire__crate__api__team__LkcTeamKeys_accept_signing_key_impl(port, ptr, rust_vec_len, data_len),
+40 => wire__crate__api__team__LkcTeamKeys_approve_impl(port, ptr, rust_vec_len, data_len),
+41 => wire__crate__api__team__LkcTeamKeys_commit_first_impl(port, ptr, rust_vec_len, data_len),
+42 => wire__crate__api__team__LkcTeamKeys_create_invite_impl(port, ptr, rust_vec_len, data_len),
+43 => wire__crate__api__team__LkcTeamKeys_forget_team_impl(port, ptr, rust_vec_len, data_len),
+44 => wire__crate__api__team__LkcTeamKeys_grant_impl(port, ptr, rust_vec_len, data_len),
+45 => wire__crate__api__team__LkcTeamKeys_join_impl(port, ptr, rust_vec_len, data_len),
+46 => wire__crate__api__team__LkcTeamKeys_leave_impl(port, ptr, rust_vec_len, data_len),
+47 => wire__crate__api__team__LkcTeamKeys_mark_compared_impl(port, ptr, rust_vec_len, data_len),
+48 => wire__crate__api__team__LkcTeamKeys_reencrypt_impl(port, ptr, rust_vec_len, data_len),
+49 => wire__crate__api__team__LkcTeamKeys_remove_member_impl(port, ptr, rust_vec_len, data_len),
+50 => wire__crate__api__team__LkcTeamKeys_rewrap_teams_impl(port, ptr, rust_vec_len, data_len),
+51 => wire__crate__api__team__LkcTeamKeys_rotate_impl(port, ptr, rust_vec_len, data_len),
+52 => wire__crate__api__team__LkcTeamKeys_set_role_impl(port, ptr, rust_vec_len, data_len),
+53 => wire__crate__api__team__LkcTeamKeys_space_impl(port, ptr, rust_vec_len, data_len),
+54 => wire__crate__api__team__LkcTeamKeys_status_impl(port, ptr, rust_vec_len, data_len),
+55 => wire__crate__api__team__LkcTeamKeys_transfer_impl(port, ptr, rust_vec_len, data_len),
+57 => wire__crate__api__team__LkcTeamSpace_append_impl(port, ptr, rust_vec_len, data_len),
+58 => wire__crate__api__team__LkcTeamSpace_delete_impl(port, ptr, rust_vec_len, data_len),
+59 => wire__crate__api__team__LkcTeamSpace_epoch_impl(port, ptr, rust_vec_len, data_len),
+60 => wire__crate__api__team__LkcTeamSpace_list_impl(port, ptr, rust_vec_len, data_len),
+62 => wire__crate__api__team__LkcTeamSpace_put_snapshot_impl(port, ptr, rust_vec_len, data_len),
+63 => wire__crate__api__team__LkcTeamSpace_read_impl(port, ptr, rust_vec_len, data_len),
+64 => wire__crate__api__team__LkcTeamSpace_read_log_impl(port, ptr, rust_vec_len, data_len),
+65 => wire__crate__api__team__LkcTeamSpace_refresh_impl(port, ptr, rust_vec_len, data_len),
+66 => wire__crate__api__team__LkcTeamSpace_snapshot_impl(port, ptr, rust_vec_len, data_len),
+68 => wire__crate__api__team__LkcTeamSpace_write_impl(port, ptr, rust_vec_len, data_len),
+69 => wire__crate__api__team__LkcTeams_account_key_impl(port, ptr, rust_vec_len, data_len),
+70 => wire__crate__api__team__LkcTeams_change_key_passphrase_impl(port, ptr, rust_vec_len, data_len),
+71 => wire__crate__api__team__LkcTeams_create_impl(port, ptr, rust_vec_len, data_len),
+72 => wire__crate__api__team__LkcTeams_delete_impl(port, ptr, rust_vec_len, data_len),
+73 => wire__crate__api__team__LkcTeams_fetch_account_key_impl(port, ptr, rust_vec_len, data_len),
+74 => wire__crate__api__team__LkcTeams_has_account_key_impl(port, ptr, rust_vec_len, data_len),
+75 => wire__crate__api__team__LkcTeams_invite_impl(port, ptr, rust_vec_len, data_len),
+76 => wire__crate__api__team__LkcTeams_list_impl(port, ptr, rust_vec_len, data_len),
+78 => wire__crate__api__team__LkcTeams_open_impl(port, ptr, rust_vec_len, data_len),
+79 => wire__crate__api__team__LkcTeams_rotate_account_key_impl(port, ptr, rust_vec_len, data_len),
+80 => wire__crate__api__sync_engine__SyncKeyHandle_check_impl(port, ptr, rust_vec_len, data_len),
+83 => wire__crate__api__sync_engine__SyncKeyHandle_open_impl(port, ptr, rust_vec_len, data_len),
+84 => wire__crate__api__sync_engine__SyncKeyHandle_seal_impl(port, ptr, rust_vec_len, data_len),
+85 => wire__crate__api__sync_engine__SyncKeys_clear_external_secret_key_commit_impl(port, ptr, rust_vec_len, data_len),
+86 => wire__crate__api__sync_engine__SyncKeys_commit_secret_key_impl(port, ptr, rust_vec_len, data_len),
+87 => wire__crate__api__sync_engine__SyncKeys_forget_impl(port, ptr, rust_vec_len, data_len),
+88 => wire__crate__api__sync_engine__SyncKeys_lkc_sealed_with_secret_key_impl(port, ptr, rust_vec_len, data_len),
+91 => wire__crate__api__sync_engine__SyncKeys_of_files_impl(port, ptr, rust_vec_len, data_len),
+92 => wire__crate__api__sync_engine__SyncKeys_of_lkc_impl(port, ptr, rust_vec_len, data_len),
+93 => wire__crate__api__sync_engine__SyncKeys_open_any_impl(port, ptr, rust_vec_len, data_len),
+94 => wire__crate__api__sync_engine__SyncKeys_open_kept_impl(port, ptr, rust_vec_len, data_len),
+95 => wire__crate__api__sync_engine__SyncKeys_password_changed_impl(port, ptr, rust_vec_len, data_len),
+96 => wire__crate__api__sync_engine__SyncKeys_pending_secret_key_impl(port, ptr, rust_vec_len, data_len),
+97 => wire__crate__api__sync_engine__SyncKeys_recheck_impl(port, ptr, rust_vec_len, data_len),
+100 => wire__crate__api__sync_engine__SyncKeys_secret_key_candidate_impl(port, ptr, rust_vec_len, data_len),
+102 => wire__crate__api__sync_engine__SyncKeys_stage_external_secret_key_commit_impl(port, ptr, rust_vec_len, data_len),
+103 => wire__crate__api__sync_engine__SyncKeys_store_secret_key_impl(port, ptr, rust_vec_len, data_len),
+105 => wire__crate__api__sync_engine__SyncLogEngine_behind_impl(port, ptr, rust_vec_len, data_len),
+106 => wire__crate__api__sync_engine__SyncLogEngine_bind_impl(port, ptr, rust_vec_len, data_len),
+107 => wire__crate__api__sync_engine__SyncLogEngine_forget_impl(port, ptr, rust_vec_len, data_len),
+110 => wire__crate__api__sync_engine__SyncLogEngine_pull_impl(port, ptr, rust_vec_len, data_len),
+111 => wire__crate__api__sync_engine__SyncLogEngine_reset_impl(port, ptr, rust_vec_len, data_len),
+112 => wire__crate__api__sync_engine__SyncLogEngine_rotate_impl(port, ptr, rust_vec_len, data_len),
+113 => wire__crate__api__sync_engine__SyncLogEngine_run_impl(port, ptr, rust_vec_len, data_len),
+115 => wire__crate__api__sync_engine__SyncSegmentEngine_bind_impl(port, ptr, rust_vec_len, data_len),
+116 => wire__crate__api__sync_engine__SyncSegmentEngine_forget_impl(port, ptr, rust_vec_len, data_len),
+118 => wire__crate__api__sync_engine__SyncSegmentEngine_reset_impl(port, ptr, rust_vec_len, data_len),
+119 => wire__crate__api__sync_engine__SyncSegmentEngine_run_impl(port, ptr, rust_vec_len, data_len),
+126 => wire__crate__api__lkc__lkc_sync_event_default_impl(port, ptr, rust_vec_len, data_len),
+130 => wire__crate__api__theme__prepare_theme_files_impl(port, ptr, rust_vec_len, data_len),
+131 => wire__crate__api__theme__prepare_theme_package_impl(port, ptr, rust_vec_len, data_len),
                         _ => unreachable!(),
                     }
                 }
@@ -3473,44 +3517,46 @@ return crate::api::theme::ThemeVariantInfo{key: var_key, name: var_name};}
 27 => wire__crate__api__lkc__LkcSync_listen_impl(ptr, rust_vec_len, data_len),
 28 => wire__crate__api__lkc__LkcSync_new_impl(ptr, rust_vec_len, data_len),
 29 => wire__crate__api__lkc__LkcSync_offset_ms_impl(ptr, rust_vec_len, data_len),
-32 => wire__crate__api__lkc__LkcSync_set_personal_auth_impl(ptr, rust_vec_len, data_len),
-33 => wire__crate__api__lkc__LkcSync_stop_listening_impl(ptr, rust_vec_len, data_len),
-54 => wire__crate__api__team__LkcTeamKeys_with_key_impl(ptr, rust_vec_len, data_len),
-59 => wire__crate__api__team__LkcTeamSpace_listen_impl(ptr, rust_vec_len, data_len),
-65 => wire__crate__api__team__LkcTeamSpace_stop_listening_impl(ptr, rust_vec_len, data_len),
-75 => wire__crate__api__team__LkcTeams_new_impl(ptr, rust_vec_len, data_len),
-79 => wire__crate__api__sync_engine__SyncKeyHandle_id_impl(ptr, rust_vec_len, data_len),
-80 => wire__crate__api__sync_engine__SyncKeyHandle_name_of_impl(ptr, rust_vec_len, data_len),
-87 => wire__crate__api__sync_engine__SyncKeys_mismatch_impl(ptr, rust_vec_len, data_len),
-88 => wire__crate__api__sync_engine__SyncKeys_new_impl(ptr, rust_vec_len, data_len),
-96 => wire__crate__api__sync_engine__SyncKeys_register_lkc_probe_impl(ptr, rust_vec_len, data_len),
-97 => wire__crate__api__sync_engine__SyncKeys_release_impl(ptr, rust_vec_len, data_len),
-99 => wire__crate__api__sync_engine__SyncKeys_secret_key_missing_impl(ptr, rust_vec_len, data_len),
-102 => wire__crate__api__sync_engine__SyncKeys_sync_lkc_account_impl(ptr, rust_vec_len, data_len),
-106 => wire__crate__api__sync_engine__SyncLogEngine_new_impl(ptr, rust_vec_len, data_len),
-107 => wire__crate__api__sync_engine__SyncLogEngine_on_dart_impl(ptr, rust_vec_len, data_len),
-112 => wire__crate__api__sync_engine__SyncLogEngine_too_new_impl(ptr, rust_vec_len, data_len),
-115 => wire__crate__api__sync_engine__SyncSegmentEngine_new_impl(ptr, rust_vec_len, data_len),
-118 => wire__crate__api__sync_engine__SyncSegmentEngine_too_new_impl(ptr, rust_vec_len, data_len),
-119 => wire__crate__api__theme__check_theme_components_impl(ptr, rust_vec_len, data_len),
-120 => wire__crate__api__theme__compare_theme_versions_impl(ptr, rust_vec_len, data_len),
-121 => wire__crate__api__sync_engine__derive_sync_passphrase_impl(ptr, rust_vec_len, data_len),
-122 => wire__crate__api__sync_engine__generate_secret_key_impl(ptr, rust_vec_len, data_len),
-123 => wire__crate__api__theme__installed_theme_variants_impl(ptr, rust_vec_len, data_len),
-125 => wire__crate__api__sync_engine__normalize_secret_key_impl(ptr, rust_vec_len, data_len),
-126 => wire__crate__api__theme__parse_theme_catalog_impl(ptr, rust_vec_len, data_len),
-127 => wire__crate__api__theme__parse_theme_listing_impl(ptr, rust_vec_len, data_len),
-130 => wire__crate__api__theme__read_installed_icon_pack_impl(ptr, rust_vec_len, data_len),
-131 => wire__crate__api__theme__read_installed_theme_impl(ptr, rust_vec_len, data_len),
-132 => wire__crate__api__theme__read_theme_repo_impl(ptr, rust_vec_len, data_len),
-133 => wire__crate__api__theme__read_theme_repo_archive_impl(ptr, rust_vec_len, data_len),
-134 => wire__crate__api__sync__sync_blob_name_impl(ptr, rust_vec_len, data_len),
-135 => wire__crate__api__sync__sync_later_impl(ptr, rust_vec_len, data_len),
-136 => wire__crate__api__sync__sync_stamp_of_impl(ptr, rust_vec_len, data_len),
-137 => wire__crate__api__sync__sync_tick_impl(ptr, rust_vec_len, data_len),
-138 => wire__crate__api__sync__sync_winners_impl(ptr, rust_vec_len, data_len),
-139 => wire__crate__api__theme__theme_format_impl(ptr, rust_vec_len, data_len),
-140 => wire__crate__api__theme__theme_repo_archive_url_impl(ptr, rust_vec_len, data_len),
+30 => wire__crate__api__lkc__LkcSync_pinned_impl(ptr, rust_vec_len, data_len),
+33 => wire__crate__api__lkc__LkcSync_session_identity_impl(ptr, rust_vec_len, data_len),
+34 => wire__crate__api__lkc__LkcSync_set_personal_auth_impl(ptr, rust_vec_len, data_len),
+35 => wire__crate__api__lkc__LkcSync_stop_listening_impl(ptr, rust_vec_len, data_len),
+56 => wire__crate__api__team__LkcTeamKeys_with_key_impl(ptr, rust_vec_len, data_len),
+61 => wire__crate__api__team__LkcTeamSpace_listen_impl(ptr, rust_vec_len, data_len),
+67 => wire__crate__api__team__LkcTeamSpace_stop_listening_impl(ptr, rust_vec_len, data_len),
+77 => wire__crate__api__team__LkcTeams_new_impl(ptr, rust_vec_len, data_len),
+81 => wire__crate__api__sync_engine__SyncKeyHandle_id_impl(ptr, rust_vec_len, data_len),
+82 => wire__crate__api__sync_engine__SyncKeyHandle_name_of_impl(ptr, rust_vec_len, data_len),
+89 => wire__crate__api__sync_engine__SyncKeys_mismatch_impl(ptr, rust_vec_len, data_len),
+90 => wire__crate__api__sync_engine__SyncKeys_new_impl(ptr, rust_vec_len, data_len),
+98 => wire__crate__api__sync_engine__SyncKeys_register_lkc_probe_impl(ptr, rust_vec_len, data_len),
+99 => wire__crate__api__sync_engine__SyncKeys_release_impl(ptr, rust_vec_len, data_len),
+101 => wire__crate__api__sync_engine__SyncKeys_secret_key_missing_impl(ptr, rust_vec_len, data_len),
+104 => wire__crate__api__sync_engine__SyncKeys_sync_lkc_account_impl(ptr, rust_vec_len, data_len),
+108 => wire__crate__api__sync_engine__SyncLogEngine_new_impl(ptr, rust_vec_len, data_len),
+109 => wire__crate__api__sync_engine__SyncLogEngine_on_dart_impl(ptr, rust_vec_len, data_len),
+114 => wire__crate__api__sync_engine__SyncLogEngine_too_new_impl(ptr, rust_vec_len, data_len),
+117 => wire__crate__api__sync_engine__SyncSegmentEngine_new_impl(ptr, rust_vec_len, data_len),
+120 => wire__crate__api__sync_engine__SyncSegmentEngine_too_new_impl(ptr, rust_vec_len, data_len),
+121 => wire__crate__api__theme__check_theme_components_impl(ptr, rust_vec_len, data_len),
+122 => wire__crate__api__theme__compare_theme_versions_impl(ptr, rust_vec_len, data_len),
+123 => wire__crate__api__sync_engine__derive_sync_passphrase_impl(ptr, rust_vec_len, data_len),
+124 => wire__crate__api__sync_engine__generate_secret_key_impl(ptr, rust_vec_len, data_len),
+125 => wire__crate__api__theme__installed_theme_variants_impl(ptr, rust_vec_len, data_len),
+127 => wire__crate__api__sync_engine__normalize_secret_key_impl(ptr, rust_vec_len, data_len),
+128 => wire__crate__api__theme__parse_theme_catalog_impl(ptr, rust_vec_len, data_len),
+129 => wire__crate__api__theme__parse_theme_listing_impl(ptr, rust_vec_len, data_len),
+132 => wire__crate__api__theme__read_installed_icon_pack_impl(ptr, rust_vec_len, data_len),
+133 => wire__crate__api__theme__read_installed_theme_impl(ptr, rust_vec_len, data_len),
+134 => wire__crate__api__theme__read_theme_repo_impl(ptr, rust_vec_len, data_len),
+135 => wire__crate__api__theme__read_theme_repo_archive_impl(ptr, rust_vec_len, data_len),
+136 => wire__crate__api__sync__sync_blob_name_impl(ptr, rust_vec_len, data_len),
+137 => wire__crate__api__sync__sync_later_impl(ptr, rust_vec_len, data_len),
+138 => wire__crate__api__sync__sync_stamp_of_impl(ptr, rust_vec_len, data_len),
+139 => wire__crate__api__sync__sync_tick_impl(ptr, rust_vec_len, data_len),
+140 => wire__crate__api__sync__sync_winners_impl(ptr, rust_vec_len, data_len),
+141 => wire__crate__api__theme__theme_format_impl(ptr, rust_vec_len, data_len),
+142 => wire__crate__api__theme__theme_repo_archive_url_impl(ptr, rust_vec_len, data_len),
                         _ => unreachable!(),
                     }
                 }
@@ -4906,6 +4952,14 @@ crate::api::team::LkcTeamErrorKind::Sync => { 17 }
                 }}
                 }
                 
+                impl SseEncode for Option<u64> {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {<bool>::sse_encode(self.is_some(), serializer);
+                if let Some(value) = self {
+                    <u64>::sse_encode(value, serializer);
+                }}
+                }
+                
                 impl SseEncode for Option<Vec<u8>> {
                     // Codec=Sse (Serialization based), see doc to use other codecs
                     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {<bool>::sse_encode(self.is_some(), serializer);
@@ -5041,9 +5095,9 @@ crate::api::sync_engine::SyncEngineErrorKind::SignedOut => { 11 }
 
 // Section: imports
 
-use crate::api::lkc::*;
 use crate::api::sync_engine::*;
-use crate::api::team::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
+use crate::api::team::*;
+use crate::api::lkc::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
 use flutter_rust_bridge::for_generated::{Lockable, transform_result_dco, Lifetimeable};
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, WriteBytesExt, ReadBytesExt};use super::*;
 

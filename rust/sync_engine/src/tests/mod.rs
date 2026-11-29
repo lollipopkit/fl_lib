@@ -456,7 +456,11 @@ impl Secrets for MemSecrets {
             if self.fail_set_kept.load(Ordering::SeqCst) {
                 return Err(Error::Host("keychain unavailable".into()));
             }
-            self.kept.lock().unwrap().insert(id, identities);
+            let mut kept = self.kept.lock().unwrap();
+            match identities.is_empty() {
+                true => kept.remove(&id),
+                false => kept.insert(id, identities),
+            };
             Ok(())
         })
     }
@@ -499,6 +503,15 @@ impl Secrets for MemSecrets {
 }
 
 /// A device: its host, keychain and key.
+/// A session store that keeps nothing.
+struct MemSessionStore;
+
+impl fl_lkc::Store for MemSessionStore {
+    async fn save(&self, _: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
 struct Device {
     host: Arc<MemHost>,
     secrets: Arc<MemSecrets>,

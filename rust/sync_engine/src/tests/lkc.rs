@@ -2,139 +2,145 @@
 
 use super::*;
 
-#[tokio::test]
-async fn lkc_key_file_persist_failure_reconciles_and_retries_without_resending_put() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// Saves the signing watermark unless failing.
+struct ToggleKeeper {
+    saved: Mutex<String>,
+    fail: AtomicBool,
+}
 
-    struct MemSessionStore;
-    impl fl_lkc::Store for MemSessionStore {
-        async fn save(&self, _: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
-            Ok(())
+impl ToggleKeeper {
+    fn new(fail: bool) -> Arc<Self> {
+        Arc::new(Self { saved: Mutex::new(String::new()), fail: AtomicBool::new(fail) })
+    }
+}
+
+impl fl_lkc::personal::VersionKeeper for ToggleKeeper {
+    fn save(&self, json: String) -> fl_lkc::personal::BoxFuture<'_, std::result::Result<(), String>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Box::pin(async { Err("key file watermark save failed".into()) });
         }
+        *self.saved.lock().unwrap() = json;
+        Box::pin(async { Ok(()) })
     }
+}
 
-    struct KeyFileTestKeeper {
-        saved: Mutex<String>,
-        fail: AtomicBool,
+/// Homebase serving `account_key`'s keys and a conditional `identity.age`,
+/// signed in through [Self::client]; stopped when dropped.
+struct KeyFileHomebase {
+    client: Arc<fl_lkc::sync::SyncClient<MemSessionStore>>,
+    /// Key-file PUTs received.
+    puts: Arc<AtomicU64>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for KeyFileHomebase {
+    fn drop(&mut self) {
+        self.server.abort();
     }
-    impl fl_lkc::personal::VersionKeeper for KeyFileTestKeeper {
-        fn save(&self, json: String) -> fl_lkc::personal::BoxFuture<'_, std::result::Result<(), String>> {
-            if self.fail.load(Ordering::SeqCst) {
-                return Box::pin(async { Err("key file watermark save failed".into()) });
-            }
-            *self.saved.lock().unwrap() = json;
-            Box::pin(async { Ok(()) })
-        }
-    }
+}
 
-    let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
-    let pub_key = account_key.signing_public();
-    let recipient = account_key.recipient();
-    type StoredKeyFile = (Vec<u8>, String, String, String);
-    let stored_file: Arc<Mutex<Option<StoredKeyFile>>> = Arc::new(Mutex::new(None));
-    let puts = Arc::new(AtomicU64::new(0));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let file_srv = stored_file.clone();
-    let puts_srv = puts.clone();
-    let pub_srv = pub_key.clone();
-    let rec_srv = recipient.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break None,
-                    Ok(n) => n,
+impl KeyFileHomebase {
+    async fn start(account_key: &fl_lkc::team::identity::AccountKey) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        type StoredKeyFile = (Vec<u8>, String, String, String);
+        let stored_file: Arc<Mutex<Option<StoredKeyFile>>> = Arc::new(Mutex::new(None));
+        let puts = Arc::new(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (file_srv, puts_srv) = (stored_file.clone(), puts.clone());
+        let (pub_srv, rec_srv) = (account_key.signing_public(), account_key.recipient());
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
                 };
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
+                let Some(header_end) = header_end else { continue };
+                let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut parts = head_str.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                let hdr = |name: &str| {
+                    head_str.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                };
+                let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
                 }
-            };
-            let Some(header_end) = header_end else { continue };
-            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let first_line = head_str.lines().next().unwrap_or("");
-            let mut parts = first_line.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-            let hdr = |name: &str| {
-                head_str.lines().find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
-                })
-            };
-            let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-            while buf.len() < header_end + content_len {
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body = buf[header_end..header_end + content_len].to_vec();
-
-            let (status, extra_headers, resp_body): (&str, String, Vec<u8>) = match (method, path) {
-                ("GET", "/v2/keys") => (
-                    "200 OK",
-                    "Content-Type: application/json\r\n".into(),
-                    json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } })
-                        .to_string()
-                        .into_bytes(),
-                ),
-                ("GET", "/v2/sync/serverbox/identity.age") => {
-                    let guard = file_srv.lock().unwrap();
-                    match guard.as_ref() {
+                let body = buf[header_end..header_end + content_len].to_vec();
+                let (status, extra_headers, resp_body): (&str, String, Vec<u8>) = match (method, path) {
+                    ("GET", "/v2/keys") => (
+                        "200 OK",
+                        "Content-Type: application/json\r\n".into(),
+                        json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } })
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    ("GET", "/v2/sync/serverbox/identity.age") => match file_srv.lock().unwrap().as_ref() {
                         Some((bytes, etag, ver, sig)) => (
                             "200 OK",
-                            format!(
-                                "ETag: \"{etag}\"\r\nX-Signer: u1\r\nX-Signing-Key: {pub_srv}\r\nX-Signature: {sig}\r\nX-Sync-Version: {ver}\r\n"
-                            ),
+                            format!("ETag: \"{etag}\"\r\nX-Signer: u1\r\nX-Signing-Key: {pub_srv}\r\nX-Signature: {sig}\r\nX-Sync-Version: {ver}\r\n"),
                             bytes.clone(),
                         ),
                         None => ("404 Not Found", String::new(), Vec::new()),
+                    },
+                    ("PUT", "/v2/sync/serverbox/identity.age") => {
+                        let n = puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut guard = file_srv.lock().unwrap();
+                        let ok = if hdr("if-none-match").as_deref() == Some("*") {
+                            guard.is_none()
+                        } else if let Some(im) = hdr("if-match") {
+                            guard.as_ref().is_some_and(|(_, e, _, _)| format!("\"{e}\"") == im)
+                        } else {
+                            // A key-file write is always conditional.
+                            false
+                        };
+                        if !ok {
+                            ("412 Precondition Failed", String::new(), Vec::new())
+                        } else {
+                            let etag = format!("kf-e{n}");
+                            let ver = hdr("x-sync-version").unwrap_or_else(|| "1".into());
+                            let sig = hdr("x-signature").unwrap_or_default();
+                            *guard = Some((body, etag.clone(), ver, sig));
+                            ("204 No Content", format!("ETag: \"{etag}\"\r\n"), Vec::new())
+                        }
                     }
-                }
-                ("PUT", "/v2/sync/serverbox/identity.age") => {
-                    let n = puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut guard = file_srv.lock().unwrap();
-                    let ok = if hdr("if-none-match").as_deref() == Some("*") {
-                        guard.is_none()
-                    } else if let Some(im) = hdr("if-match") {
-                        guard.as_ref().is_some_and(|(_, e, _, _)| format!("\"{e}\"") == im)
-                    } else {
-                        // A key-file write is always conditional.
-                        false
-                    };
-                    if !ok {
-                        ("412 Precondition Failed", String::new(), Vec::new())
-                    } else {
-                        let etag = format!("kf-e{n}");
-                        let ver = hdr("x-sync-version").unwrap_or_else(|| "1".into());
-                        let sig = hdr("x-signature").unwrap_or_default();
-                        *guard = Some((body, etag.clone(), ver, sig));
-                        ("204 No Content", format!("ETag: \"{etag}\"\r\n"), Vec::new())
-                    }
-                }
-                _ => ("404 Not Found", String::new(), Vec::new()),
-            };
-            let head_out = format!(
-                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                resp_body.len()
-            );
-            let _ = stream.write_all(head_out.as_bytes()).await;
-            let _ = stream.write_all(&resp_body).await;
-        }
-    });
+                    _ => ("404 Not Found", String::new(), Vec::new()),
+                };
+                let head_out = format!("HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n", resp_body.len());
+                let _ = stream.write_all(head_out.as_bytes()).await;
+                let _ = stream.write_all(&resp_body).await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let client = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
+        let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("r".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
+        let session = Arc::new(fl_lkc::Session::restore(client, MemSessionStore, Some(stored)).await);
+        Self { client: Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox")), puts, server }
+    }
+}
 
-    let base = format!("http://{addr}");
-    let client = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
-    let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("r".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
-    let session = Arc::new(fl_lkc::Session::restore(client, MemSessionStore, Some(stored)).await);
-    let sync_client = Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox"));
-    let keeper = Arc::new(KeyFileTestKeeper { saved: Mutex::new(String::new()), fail: AtomicBool::new(true) });
+#[tokio::test]
+async fn lkc_key_file_persist_failure_reconciles_and_retries_without_resending_put() {
+    let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
+    let home = KeyFileHomebase::start(&account_key).await;
+    let (sync_client, puts) = (home.client.clone(), home.puts.clone());
+    let keeper = ToggleKeeper::new(true);
     let auth = Arc::new(fl_lkc::personal::PersonalAuth::new(account_key, fl_lkc::personal::PersonalVersions::default(), keeper.clone()));
     sync_client.set_personal(Some(auth));
 
@@ -175,140 +181,14 @@ async fn lkc_key_file_persist_failure_reconciles_and_retries_without_resending_p
     assert_eq!(puts.load(Ordering::SeqCst), 2, "rotate retry must not resend PUT");
     let saved2: Value = serde_json::from_str(&keeper.saved.lock().unwrap()).unwrap();
     assert_eq!(saved2["files"]["serverbox/identity.age"], json!(2));
-
-    server.abort();
 }
 
 #[tokio::test]
 async fn active_key_pending_write_blocks_conflicting_import_and_flushes_across_auth_rebind() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct MemSessionStore;
-    impl fl_lkc::Store for MemSessionStore {
-        async fn save(&self, _state: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
-    struct ToggleKeeper {
-        saved: Mutex<String>,
-        fail: AtomicBool,
-    }
-    impl fl_lkc::personal::VersionKeeper for ToggleKeeper {
-        fn save(&self, json: String) -> fl_lkc::personal::BoxFuture<'_, std::result::Result<(), String>> {
-            if self.fail.load(Ordering::SeqCst) {
-                return Box::pin(async { Err("keeper unavailable".into()) });
-            }
-            *self.saved.lock().unwrap() = json;
-            Box::pin(async { Ok(()) })
-        }
-    }
-
     let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
-    let pub_key = account_key.signing_public();
-    let recipient = account_key.recipient();
-    type StoredKeyFile = (Vec<u8>, String, String, String);
-    let stored_file: Arc<Mutex<Option<StoredKeyFile>>> = Arc::new(Mutex::new(None));
-    let puts = Arc::new(AtomicU64::new(0));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let file_srv = stored_file.clone();
-    let puts_srv = puts.clone();
-    let pub_srv = pub_key.clone();
-    let rec_srv = recipient.clone();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break None,
-                    Ok(n) => n,
-                };
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            let Some(header_end) = header_end else { continue };
-            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let mut parts = head_str.lines().next().unwrap_or("").split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
-            let hdr = |name: &str| {
-                head_str.lines().find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
-                })
-            };
-            let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-            while buf.len() < header_end + content_len {
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body = buf[header_end..header_end + content_len].to_vec();
-
-            let (status, extra_headers, resp_body): (&str, String, Vec<u8>) = match (method, path) {
-                ("GET", "/v2/keys") => (
-                    "200 OK",
-                    "Content-Type: application/json\r\n".into(),
-                    json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } })
-                        .to_string()
-                        .into_bytes(),
-                ),
-                ("GET", "/v2/sync/serverbox/identity.age") => {
-                    let guard = file_srv.lock().unwrap();
-                    match guard.as_ref() {
-                        Some((bytes, etag, ver, sig)) => (
-                            "200 OK",
-                            format!("ETag: \"{etag}\"\r\nX-Signer: u1\r\nX-Signing-Key: {pub_srv}\r\nX-Signature: {sig}\r\nX-Sync-Version: {ver}\r\n"),
-                            bytes.clone(),
-                        ),
-                        None => ("404 Not Found", String::new(), Vec::new()),
-                    }
-                }
-                ("PUT", "/v2/sync/serverbox/identity.age") => {
-                    let n = puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut guard = file_srv.lock().unwrap();
-                    let ok = if hdr("if-none-match").as_deref() == Some("*") {
-                        guard.is_none()
-                    } else if let Some(im) = hdr("if-match") {
-                        guard.as_ref().is_some_and(|(_, e, _, _)| format!("\"{e}\"") == im)
-                    } else {
-                        false
-                    };
-                    if !ok {
-                        ("412 Precondition Failed", String::new(), Vec::new())
-                    } else {
-                        let etag = format!("kf-e{n}");
-                        let ver = hdr("x-sync-version").unwrap_or_else(|| "1".into());
-                        let sig = hdr("x-signature").unwrap_or_default();
-                        *guard = Some((body, etag.clone(), ver, sig));
-                        ("204 No Content", format!("ETag: \"{etag}\"\r\n"), Vec::new())
-                    }
-                }
-                _ => ("404 Not Found", String::new(), Vec::new()),
-            };
-            let head_out = format!("HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n", resp_body.len());
-            let _ = stream.write_all(head_out.as_bytes()).await;
-            let _ = stream.write_all(&resp_body).await;
-        }
-    });
-
-    let base = format!("http://{addr}");
-    let client = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
-    let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("r".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
-    let session = Arc::new(fl_lkc::Session::restore(client, MemSessionStore, Some(stored)).await);
-    let sync_client = Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox"));
-    let keeper1 = Arc::new(ToggleKeeper { saved: Mutex::new(String::new()), fail: AtomicBool::new(true) });
-    let auth1 = Arc::new(fl_lkc::personal::PersonalAuth::new(
-        account_key.clone(),
-        fl_lkc::personal::PersonalVersions::default(),
-        keeper1,
-    ));
+    let home = KeyFileHomebase::start(&account_key).await;
+    let (sync_client, puts) = (home.client.clone(), home.puts.clone());
+    let auth1 = Arc::new(fl_lkc::personal::PersonalAuth::new(account_key.clone(), fl_lkc::personal::PersonalVersions::default(), ToggleKeeper::new(true)));
     sync_client.set_personal(Some(auth1));
 
     let kf = Arc::new(crate::lkc::LkcKeyFile { client: sync_client.clone(), account: "u1".into() });
@@ -338,7 +218,7 @@ async fn active_key_pending_write_blocks_conflicting_import_and_flushes_across_a
 
     // 4. Rebinding a fresh `PersonalAuth` for the same user `u1` flushes the committed
     //    watermark directly without resending PUT, then clears `pending_write`.
-    let keeper2 = Arc::new(ToggleKeeper { saved: Mutex::new(String::new()), fail: AtomicBool::new(false) });
+    let keeper2 = ToggleKeeper::new(false);
     let auth2 = Arc::new(fl_lkc::personal::PersonalAuth::new(
         account_key,
         fl_lkc::personal::PersonalVersions::default(),
@@ -354,8 +234,6 @@ async fn active_key_pending_write_blocks_conflicting_import_and_flushes_across_a
     // Once `pending_write` has settled, replacing active key A with B is allowed.
     d.ring.store_secret_key(&other_b).await.unwrap();
     assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(other_b.as_str()));
-
-    server.abort();
 }
 
 #[tokio::test]
@@ -495,7 +373,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
                     if after == 0 && snap_seq > 0 {
                         (
                             "410 Gone",
-                            "Content-Type: application/json\r\nSync-Log: 6f1c\r\nSync-Snapshot-Seq: 2\r\n".into(),
+                            format!("Content-Type: application/json\r\nSync-Log: 6f1c\r\nSync-Snapshot-Seq: {snap_seq}\r\n"),
                             json!({ "code": 4, "reason": "sync_compacted", "data": "" }).to_string().into_bytes(),
                         )
                     } else {
@@ -580,12 +458,6 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
         }
     }
 
-    struct MemSessionStore;
-    impl fl_lkc::Store for MemSessionStore {
-        async fn save(&self, _: Option<fl_lkc::Stored>) -> std::result::Result<(), String> {
-            Ok(())
-        }
-    }
 
     let base = format!("http://{addr}");
     let make_client = || async {

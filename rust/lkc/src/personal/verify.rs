@@ -77,6 +77,12 @@ impl PersonalAuth {
             }
             return Self::flush(&self.keeper, &mut held).await;
         };
+        // A digest a verified container names binds the bytes signed or not.
+        if let Some((RetainedBinding::Digest(d), _)) = retained
+            && d != *body_digest
+        {
+            return Err(untrusted(format!("{app}/{name}: {RETAINED_MISMATCH}")));
+        }
         let version = s.version.ok_or_else(|| untrusted(format!("{app}/{name}: signed file missing version")))?;
         if version <= 0 {
             return Err(untrusted(format!("{app}/{name}: invalid version {version}")));
@@ -175,20 +181,10 @@ impl PersonalAuth {
             Self::flush(&self.keeper, &mut held).await?;
             return Ok(false);
         }
-        if marked != held.data || held.dirty {
-            self.keeper.save(marked.to_json()).await.map_err(not_saved)?;
-            held.dirty = false;
+        match moving {
+            Some(l) => Self::save_binding_ordered(&self.keeper, &mut held, app, l, marked, observer, false).await,
+            None => Self::save_bound(&self.keeper, &mut held, marked).await.map(|_| true),
         }
-        let prior = std::mem::replace(&mut held.data, marked);
-        if let Some(l) = moving {
-            let confirmed = observer.confirm(l);
-            if !matches!(confirmed, Ok(true)) {
-                Self::record_committed_held(&self.keeper, &mut held, |v| *v = prior).await?;
-                return confirmed.map(|_| false);
-            }
-            held.recorded_log_ids.insert(app.to_string(), l.to_string());
-        }
-        Ok(true)
     }
 
     /// Verifies a signed snapshot's cryptographic signature without advancing

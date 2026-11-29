@@ -116,7 +116,10 @@ final class IntroPage extends StatefulWidget {
 final class _IntroPageState extends State<IntroPage> {
   final _pageController = PageController();
   final _currentPage = 0.vn;
-  late final _backOnly = _BackOnlyPhysics(page: () => _currentPage.value, movingOn: () => _movingOn);
+  late final _barrier = _BarrierPhysics(
+    barrier: () => _firstForwardBarrier(_currentPage.value),
+    movingOn: () => _movingOn,
+  );
 
   /// Next or [IntroPage.nextOf] is turning the page: past what a swipe may.
   var _movingOn = false;
@@ -135,7 +138,6 @@ final class _IntroPageState extends State<IntroPage> {
   static const _switchCurve = Curves.easeOutCubic;
   static const _barHeight = 61.6;
   static const _progressHeight = 3.0;
-  static final _alwaysAllowed = ValueNotifier<bool>(true);
 
   @override
   void dispose() {
@@ -147,32 +149,19 @@ final class _IntroPageState extends State<IntroPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: ListenBuilder(
-        listenable: _currentPage,
-        builder: () {
-          // Keep the exact same widget tree depth across gated and ungated
-          // pages so PageView is never unmounted on page change.
-          final page = _currentPage.value;
-          final gate = _args.canProceed?.call(page) ?? _alwaysAllowed;
-          final hasCommitHook = _args.onBeforeNext?.call(page) != null;
-          return ValBuilder(
-            listenable: gate,
-            builder: (allowed) => PageView.builder(
-              controller: _pageController,
-              physics: allowed && !hasCommitHook ? null : _backOnly,
-              itemCount: _pageCount,
-              onPageChanged: (index) {
-                _pageGen++;
-                _currentPage.value = index;
-              },
-              itemBuilder: (pageCtx, index) => Listener(
-                behavior: HitTestBehavior.translucent,
-                onPointerSignal: (event) => _onPointerSignal(context, pageCtx, event),
-                child: _args.pages[index],
-              ),
-            ),
-          );
+      body: PageView.builder(
+        controller: _pageController,
+        physics: _barrier,
+        itemCount: _pageCount,
+        onPageChanged: (index) {
+          _pageGen++;
+          _currentPage.value = index;
         },
+        itemBuilder: (pageCtx, index) => Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerSignal: (event) => _onPointerSignal(context, pageCtx, event),
+          child: _args.pages[index],
+        ),
       ),
       bottomNavigationBar: _buildBar(context),
     );
@@ -283,7 +272,8 @@ final class _IntroPageState extends State<IntroPage> {
   }
 
   /// First page at or after [fromPage] whose gate is closed or that has an
-  /// `onBeforeNext` hook, or `null` when none blocks forward pointer scrolling.
+  /// `onBeforeNext` hook, or `null` when none: forward, a swipe or a pointer
+  /// scroll stops there.
   int? _firstForwardBarrier(int fromPage) {
     for (var i = fromPage; i < _pageCount; i++) {
       final allowed = _args.canProceed?.call(i)?.value ?? true;
@@ -341,12 +331,15 @@ final class _IntroPageState extends State<IntroPage> {
     try {
       final page = _currentPage.value;
       final gen = _pageGen;
+      // The gate as it is now, and again once the hook answered.
+      bool open() => _args.canProceed?.call(page)?.value ?? true;
+      if (!open()) return;
       final before = _args.onBeforeNext?.call(page);
       if (before != null) {
         final ok = await before();
         if (!ok || !mounted || _pageGen != gen || _currentPage.value != page) return;
       }
-      if (!context.mounted || _pageGen != gen || _currentPage.value != page) return;
+      if (!context.mounted || _pageGen != gen || _currentPage.value != page || !open()) return;
       if (hasNext) {
         await _toNext();
       } else {
@@ -452,25 +445,29 @@ final class _IntroPageState extends State<IntroPage> {
   bool get hasNext => _currentPage.value < _pageCount - 1;
 }
 
-/// Swipes back from the current [page], never past it forward, by a drag or
-/// a fling alike; [movingOn] (Next, [IntroPage.nextOf]) goes past. One
-/// instance reads both live: a [Scrollable] keeps the physics it made its
-/// position with while their type stays.
-final class _BackOnlyPhysics extends ScrollPhysics {
-  const _BackOnlyPhysics({required this.page, required this.movingOn, super.parent});
+/// Swipes forward no further than the [barrier] page (none: anywhere), by a
+/// drag or a fling alike, and back freely; [movingOn] (Next,
+/// [IntroPage.nextOf]) goes past. One instance reads both live: a
+/// [Scrollable] keeps the physics it made its position with while their
+/// type stays.
+final class _BarrierPhysics extends ScrollPhysics {
+  const _BarrierPhysics({required this.barrier, required this.movingOn, super.parent});
 
-  final int Function() page;
+  final int? Function() barrier;
   final bool Function() movingOn;
 
   @override
-  _BackOnlyPhysics applyTo(ScrollPhysics? ancestor) =>
-      _BackOnlyPhysics(page: page, movingOn: movingOn, parent: buildParent(ancestor));
+  _BarrierPhysics applyTo(ScrollPhysics? ancestor) =>
+      _BarrierPhysics(barrier: barrier, movingOn: movingOn, parent: buildParent(ancestor));
 
   @override
   double applyBoundaryConditions(ScrollMetrics position, double value) {
-    final limit = page() * position.viewportDimension;
-    if (!movingOn() && value > limit && value > position.pixels) {
-      return value - math.max(position.pixels, limit);
+    final page = barrier();
+    if (page != null && !movingOn()) {
+      final limit = page * position.viewportDimension;
+      if (value > limit && value > position.pixels) {
+        return value - math.max(position.pixels, limit);
+      }
     }
     return super.applyBoundaryConditions(position, value);
   }

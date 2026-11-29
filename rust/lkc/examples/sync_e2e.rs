@@ -134,11 +134,12 @@ async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<Strin
     println!("removed");
 
     log(Arc::new(SyncClient::new(session.clone(), LOG_APP)), &dir).await;
+    // The signed run keeps nothing on disk.
+    let _ = std::fs::remove_dir_all(&dir);
     match passphrase {
         Some(p) => signed(session, &me, &p).await,
         None => println!("signed log skipped: no LKC_KEY_PASSPHRASE"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Batches, a snapshot and a blob signed under the account key: each read
@@ -160,11 +161,13 @@ async fn signed(session: Arc<Session<Memory>>, me: &str, passphrase: &str) {
         other => panic!("{other:?}"),
     };
     let batch_key = format!("{:016x}{:016x}", fl_lkc::now_ms(), std::process::id());
-    let appended = sync.append(&batch_key, age(150, b'x')).await.expect("signed append");
+    let body = age(150, b'x');
+    let appended = sync.append(&batch_key, body.clone()).await.expect("signed append");
     assert_eq!(appended.seq, head + 1);
     let (read, verified) = sync.read_log_checked(appended.seq - 1, Some(&appended.log), None).await.expect("read it back");
     let LogRead::Page { batches, .. } = read else { panic!("compacted right after an append") };
     assert!(verified && batches.len() == 1 && batches[0].signed.is_some(), "{batches:?}");
+    assert_eq!((batches[0].seq, &batches[0].body), (appended.seq, &body), "the batch just appended");
     println!("a signed batch read back, verified");
 
     sync.put_snapshot_bytes(appended.seq, age(400, b'y')).await.expect("signed snapshot");

@@ -133,6 +133,11 @@ impl Fake {
         Self { base, seen }
     }
 
+    /// Every request taken, in order.
+    pub fn all(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+
     pub fn requests(&self, path: &str) -> Vec<Request> {
         self.seen.lock().unwrap().iter().filter(|r| r.path() == path).cloned().collect()
     }

@@ -12,6 +12,7 @@ async fn a_batch_is_appended_once_under_its_key() {
 
     assert_eq!(sync.append("short", vec![]).await.unwrap_err().kind, Kind::Invalid);
     assert_eq!(sync.append(KEY, vec![0; BATCH_MAX + 1]).await.unwrap_err().kind, Kind::TooLarge);
+    assert_eq!(fake.requests("/v2/sync/serverbox/log").len(), 1, "sent once; what is refused here is not sent");
 }
 
 #[tokio::test]
@@ -79,7 +80,7 @@ async fn a_snapshot_is_written_at_its_seq_and_read_with_its_log() {
 
 #[tokio::test]
 async fn a_large_snapshot_is_uploaded_and_a_stale_one_refused() {
-    let (_fake, sync) = homebase(|r| {
+    let (fake, sync) = homebase(|r| {
         let base = format!("http://{}", r.header("host").unwrap());
         match (r.method.as_str(), r.path()) {
             ("POST", "/v2/sync/serverbox/snapshot/uploads") => {
@@ -87,13 +88,17 @@ async fn a_large_snapshot_is_uploaded_and_a_stale_one_refused() {
                 Response::json(200, json!({ "data": { "id": "u1", "url": format!("{base}/store/u1") } }))
             }
             ("PUT", "/store/u1") => Response::status(200),
-            _ => Response::json(409, json!({ "code": 4, "reason": "sync_snapshot_stale", "data": "" })),
+            ("POST", "/v2/sync/serverbox/snapshot/uploads/u1/complete") => Response::json(409, json!({ "code": 4, "reason": "sync_snapshot_stale", "data": "" })),
+            _ => Response::status(500),
         }
     })
     .await;
     let dir = tempdir::Dir::new();
     let from = file(&dir, "snap", &vec![1u8; (DIRECT_MAX + 1) as usize]);
     assert_eq!(sync.put_snapshot(9, &from).await.unwrap_err().kind, Kind::Refused("sync_snapshot_stale".into()));
+    let order: Vec<_> = fake.all().iter().map(|r| (r.method.clone(), r.path().to_string())).collect();
+    let expected = [("POST", "/v2/sync/serverbox/snapshot/uploads"), ("PUT", "/store/u1"), ("POST", "/v2/sync/serverbox/snapshot/uploads/u1/complete")];
+    assert_eq!(order, expected.map(|(m, p)| (m.to_string(), p.to_string())));
 }
 
 #[tokio::test]

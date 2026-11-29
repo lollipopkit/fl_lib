@@ -274,13 +274,7 @@ impl<S: Store> SyncClient<S> {
         }
         match observed_log {
             Some(log_id) => guard.observe_at(log_id, ticket),
-            None if ticket < guard.observed_ticket => false,
-            None => {
-                guard.batches.clear();
-                guard.snapshots.clear();
-                guard.recovered_snapshots.clear();
-                true
-            }
+            None => guard.observe_none(ticket),
         }
     }
 

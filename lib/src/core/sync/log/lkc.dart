@@ -66,13 +66,7 @@ final class LkcLogSync {
     // A category carried or not: the log is read again from its start, and
     // everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (!SqliteDb.isOpen) return;
-      final opening = _opening;
-      if (opening == null) {
-        unawaited(SyncLogEngine.forget(host: _host.call));
-        return;
-      }
-      unawaited(opening.then((s) => s.$2.reset()).then((_) => sync(), onError: (Object _) => SyncLogEngine.forget(host: _host.call)));
+      if (SqliteDb.isOpen) _carriedChanged();
     });
     // Signed out, or in as someone else: the next run opens anew, and what
     // this device knew of the account before goes.
@@ -95,6 +89,26 @@ final class LkcLogSync {
       unawaited(sync());
     });
     unawaited(sync());
+  }
+
+  /// What is carried changed: the log read again from its start, by the
+  /// opening there is now. One replaced meanwhile (another account) leaves
+  /// it to its replacement, whose state is not its own to clear.
+  void _carriedChanged() {
+    final opening = _opening;
+    if (opening == null) {
+      unawaited(SyncLogEngine.forget(host: _host.call));
+      return;
+    }
+    unawaited(
+      opening.then((s) => s.$2.reset()).then(
+        (_) => sync(),
+        onError: (Object _) {
+          if (identical(_opening, opening) || _opening == null) return SyncLogEngine.forget(host: _host.call);
+          _carriedChanged();
+        },
+      ),
+    );
   }
 
   /// Reads what other devices sent, then sends what this one has.
@@ -219,6 +233,8 @@ final class LkcLogSync {
     final opening = _opening ??= _open();
     final (engineAccount, engine) = await opening;
     final k = await key();
+    // Turned off or opened anew meanwhile: this engine is not the one in use.
+    if (!_wanted || !identical(_opening, opening)) throw StateError('LK Cloud sync changed during key rotation');
     _ensureAccount(engineAccount, actual: k.id(), releaseOnMismatch: true);
     await syncCall(() => engine.rotate(key: k));
   }

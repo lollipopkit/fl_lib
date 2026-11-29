@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use flutter_rust_bridge::{BaseAsyncRuntime, DartFnFuture, frb};
 use fl_lkc::personal::{PersonalAuth, PersonalVersions};
-use fl_lkc::sync::{Condition, Fetched, Kind, LogRead, SyncClient};
+use fl_lkc::sync::{Condition, Error as SyncFailure, Fetched, Kind, LogRead, SyncClient};
 use fl_lkc::{Client, Session, Store, Stored, Tokens};
 use tokio::sync::watch;
 
@@ -183,8 +183,8 @@ impl std::fmt::Debug for LkcSyncErrorKind {
     }
 }
 
-impl From<fl_lkc::sync::Error> for LkcSyncError {
-    fn from(e: fl_lkc::sync::Error) -> Self {
+impl From<SyncFailure> for LkcSyncError {
+    fn from(e: SyncFailure) -> Self {
         let epoch = match e.kind {
             Kind::StaleEpoch(epoch) => Some(epoch),
             _ => None,
@@ -328,13 +328,36 @@ pub struct LkcSync {
     client: Arc<SyncClient<DartStore>>,
     /// The listening going on, stopped when replaced: one connection at most.
     listening: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    /// The session each call through this one goes under ([LkcSync::pinned]).
+    pinned: Option<u64>,
 }
 
 impl LkcSync {
     /// [app]: `serverbox`, `gptbox`, …
     #[frb(sync)]
     pub fn new(session: &LkcSession, app: String) -> LkcSync {
-        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: std::sync::Mutex::new(None) }
+        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: std::sync::Mutex::new(None), pinned: None }
+    }
+
+    /// The session signed in now, `None` signed out: what [LkcSync::pinned]
+    /// takes.
+    #[frb(sync)]
+    pub fn session_identity(&self) -> Option<u64> {
+        self.client.session().identity()
+    }
+
+    /// This sync, its calls made under session [identity] only: one signed in
+    /// since is refused before anything is sent.
+    #[frb(sync)]
+    pub fn pinned(&self, identity: u64) -> LkcSync {
+        Self { client: self.client.clone(), listening: std::sync::Mutex::new(None), pinned: Some(identity) }
+    }
+
+    async fn run<T>(&self, call: impl Future<Output = Result<T, SyncFailure>>) -> Result<T, SyncFailure> {
+        match self.pinned {
+            Some(identity) => self.client.under_session(identity, call).await,
+            None => call.await,
+        }
     }
 
     /// Attaches personal-space signing and rollback protection.
@@ -362,33 +385,32 @@ impl LkcSync {
     }
 
     pub async fn head(&self, name: String) -> Result<Option<String>, LkcSyncError> {
-        Ok(self.client.head(&name).await?)
+        Ok(self.run(self.client.head(&name)).await?)
     }
 
     pub async fn download(&self, name: String, to: String, known: Option<String>) -> Result<LkcFetched, LkcSyncError> {
-        let fetched = self.client.download(&name, std::path::Path::new(&to), known.as_deref()).await?;
+        let fetched = self.run(self.client.download(&name, std::path::Path::new(&to), known.as_deref())).await?;
         Ok(fetched_of(fetched, known))
     }
 
     pub async fn download_version(&self, name: String, etag: String, to: String) -> Result<LkcFetched, LkcSyncError> {
-        Ok(fetched_of(self.client.download_version(&name, &etag, std::path::Path::new(&to)).await?, None))
+        Ok(fetched_of(self.run(self.client.download_version(&name, &etag, std::path::Path::new(&to))).await?, None))
     }
 
     /// [from] as [name]'s new version: if it is at [if_match], or, `None`, if
     /// there is none. Answers the new version.
     pub async fn upload(&self, name: String, from: String, if_match: Option<String>) -> Result<String, LkcSyncError> {
         let condition = if_match.map_or(Condition::Absent, Condition::Match);
-        Ok(self.client.upload(&name, std::path::Path::new(&from), condition).await?)
+        Ok(self.run(self.client.upload(&name, std::path::Path::new(&from), condition)).await?)
     }
 
     pub async fn delete(&self, name: String, if_match: Option<String>) -> Result<bool, LkcSyncError> {
-        Ok(self.client.delete(&name, if_match.as_deref()).await?)
+        Ok(self.run(self.client.delete(&name, if_match.as_deref())).await?)
     }
 
     pub async fn list(&self) -> Result<Vec<LkcSyncFile>, LkcSyncError> {
         Ok(self
-            .client
-            .list()
+            .run(self.client.list())
             .await?
             .into_iter()
             .map(|f| LkcSyncFile { name: f.name, etag: f.etag, size: f.size, updated_at: f.updated_at, epoch: f.epoch })
@@ -397,8 +419,7 @@ impl LkcSync {
 
     pub async fn versions(&self, name: String) -> Result<Vec<LkcSyncVersion>, LkcSyncError> {
         Ok(self
-            .client
-            .versions(&name)
+            .run(self.client.versions(&name))
             .await?
             .into_iter()
             .map(|v| LkcSyncVersion { etag: v.etag, size: v.size, written_at: v.written_at, replaced_at: v.replaced_at })
@@ -408,14 +429,14 @@ impl LkcSync {
     /// Appends [body] (an age file, up to 256 KiB) to the log once per [key]
     /// (16 to 64 of `[A-Za-z0-9_-]`).
     pub async fn append(&self, key: String, body: Vec<u8>) -> Result<LkcAppended, LkcSyncError> {
-        let a = self.client.append(&key, body).await?;
+        let a = self.run(self.client.append(&key, body)).await?;
         Ok(LkcAppended { log: a.log, seq: a.seq, live_batches: a.live.batches, live_bytes: a.live.bytes, compact: a.compact })
     }
 
     /// The log's batches after [after] of [log] (needed past 0), up to
     /// [limit] (homebase's default when `None`).
     pub async fn read_log(&self, after: i64, log: Option<String>, limit: Option<u32>) -> Result<LkcLogRead, LkcSyncError> {
-        Ok(match self.client.read_log(after, log.as_deref(), limit).await? {
+        Ok(match self.run(self.client.read_log(after, log.as_deref(), limit)).await? {
             LogRead::Page { log, batches, head, snapshot_seq, more } => LkcLogRead {
                 compacted: false,
                 log,
@@ -432,12 +453,12 @@ impl LkcSync {
 
     /// [from] as the log's snapshot up to [seq]. Answers its version.
     pub async fn put_snapshot(&self, seq: i64, from: String) -> Result<String, LkcSyncError> {
-        Ok(self.client.put_snapshot(seq, std::path::Path::new(&from)).await?)
+        Ok(self.run(self.client.put_snapshot(seq, std::path::Path::new(&from))).await?)
     }
 
     /// The log's snapshot written to [to]; `None` before there is one.
     pub async fn download_snapshot(&self, to: String) -> Result<Option<LkcSnapshot>, LkcSyncError> {
-        Ok(self.client.download_snapshot(std::path::Path::new(&to)).await?.map(|s| LkcSnapshot { log: s.log, seq: s.seq }))
+        Ok(self.run(self.client.download_snapshot(std::path::Path::new(&to))).await?.map(|s| LkcSnapshot { log: s.log, seq: s.seq }))
     }
 
     /// Other devices' writes, until [LkcSync::stop_listening] or another

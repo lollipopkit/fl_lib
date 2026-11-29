@@ -290,7 +290,7 @@ async fn versions_stay_small() {
         auth.record_blob_written("serverbox").await.unwrap();
         let batch = signed_batch(&auth, &key, i + 1, &format!("idem-{i:012}"), b"op").await;
         auth.verify_batches_observed("serverbox", Some("log1"), &[batch], &Live).await.unwrap();
-        auth.record_batch_written("serverbox", "log1", i + 100).await.unwrap();
+        auth.record_batch_written("serverbox", "log1", i + 100, &Live).await.unwrap();
     }
     let saved = keeper.saved.lock().unwrap().clone();
     assert!(saved.len() < 200, "{saved}");
@@ -463,7 +463,7 @@ async fn first_signed_log_write_preserves_legacy_backups_and_earlier_batches() {
     let (auth, _) = auth_for(key.clone());
 
     // First signed log batch lands at seq 10.
-    auth.record_batch_written("serverbox", "log1", 10).await.unwrap();
+    auth.record_batch_written("serverbox", "log1", 10, &Live).await.unwrap();
     // Pre-existing unsigned backup file remains readable until files migrate.
     auth.verify_file("serverbox", "srvbox_bak_v4.age", b"legacy-backup", None, true).await.unwrap();
     // Unconsumed legacy unsigned batch from before seq 10 remains readable.
@@ -490,7 +490,7 @@ async fn first_signed_log_write_preserves_legacy_backups_and_earlier_batches() {
     // at 1 even after observing a higher signed seq.
     let legacy_versions = PersonalVersions::from_json(r#"{"v":1,"signed_logs":["serverbox"]}"#).unwrap();
     let legacy_auth = PersonalAuth::new(key, legacy_versions, MemKeeper::new());
-    legacy_auth.record_batch_written("serverbox", "log1", 50).await.unwrap();
+    legacy_auth.record_batch_written("serverbox", "log1", 50, &Live).await.unwrap();
     let low_unsigned = Batch { seq: 2, body: b"forged".to_vec(), epoch: None, idempotency_key: None, signed: None };
     assert_eq!(legacy_auth.verify_batches_observed("serverbox", Some("log1"), &[low_unsigned], &Live).await.unwrap_err().kind, Kind::Untrusted);
 }
@@ -631,4 +631,46 @@ async fn a_snapshot_a_request_sent_later_read_takes_the_recorded_log_s_place() {
     let later = Ordered(TestObserver::new(true, &keeper));
     assert!(auth.verify_snapshot_digest_observed("serverbox", &on_l, &digest(b"l"), &later).await.unwrap());
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-l"));
+}
+
+#[tokio::test]
+async fn a_signed_blob_still_holds_the_digest_its_container_names() {
+    let key = AccountKey::generate("u1");
+    let (auth, _keeper) = auth_for(key.clone());
+    let sig = auth.sign_file("serverbox", "op-1.age", 1, b"swapped").await;
+    let signed_swap = signed(&key, sig.signature, Some(1));
+    let err = auth
+        .verify_retained_blob("serverbox", "op-1.age", b"swapped", Some(&signed_swap), RetainedBinding::Digest(digest(b"named")))
+        .await
+        .unwrap_err();
+    assert!(err.kind == Kind::Untrusted && err.detail.ends_with(RETAINED_MISMATCH), "{err:?}");
+    auth.verify_retained_blob("serverbox", "op-1.age", b"swapped", Some(&signed_swap), RetainedBinding::Digest(digest(b"swapped"))).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_binding_saved_for_a_log_superseded_meanwhile_is_not_loaded_back() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key.clone());
+    // Another log is observed while the binding is saved, and the save that
+    // puts back the one before fails.
+    struct MovedWhileSaved(Arc<MemKeeper>);
+    impl LogObserver for MovedWhileSaved {
+        fn commit(&self, _: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+        fn confirm(&self, _: &str) -> Result<bool, Error> {
+            self.0.fail.store(true, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+    let on_a = signed_snapshot(&auth, &key, "log-a", 3, b"a").await;
+    assert!(auth.verify_snapshot_digest_observed("serverbox", &on_a, &digest(b"a"), &MovedWhileSaved(keeper.clone())).await.is_err());
+    let saved = keeper.saved.lock().unwrap().clone();
+    assert!(saved.contains("log-a"), "the stage is what was saved: {saved}");
+    let v = PersonalVersions::from_json(&saved).unwrap();
+    assert!(v.signed_log_ids.is_empty() && v.signed_log_from.is_empty(), "a restart takes the stage back: {v:?}");
+    // Saved again, the stage goes.
+    keeper.fail.store(false, Ordering::SeqCst);
+    auth.flush_pending_versions().await.unwrap();
+    assert!(!keeper.saved.lock().unwrap().contains("staged"));
 }

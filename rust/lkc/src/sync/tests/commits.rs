@@ -344,8 +344,8 @@ async fn concurrent_delete_after_put_does_not_leave_put_etag_cached() {
 
     let s1 = sync.clone();
     let s2 = sync.clone();
-    let put = tokio::spawn(async move { s1.upload_signed(NAME, b"x".to_vec(), Condition::Absent, None).await.unwrap() });
-    put_arrived.notified().await;
+    let mut put = tokio::spawn(async move { s1.upload_signed(NAME, b"x".to_vec(), Condition::Absent, None).await.unwrap() });
+    reach("PUT at the fixture", &put_arrived, &mut put).await;
 
     let before_lock = Arc::new(Notify::new());
     *sync.before_file_lock.lock().unwrap() = Some(before_lock.clone());
@@ -552,9 +552,9 @@ async fn cached_upload_entry_replaced_during_flush_must_not_return_on_earlier_fl
     let lock = sync.file_lock(NAME);
     let hold = lock.lock().await;
     let s = sync.clone();
-    let retry = tokio::spawn(async move { s.upload_bytes(NAME, b"body".to_vec(), Condition::Absent).await });
+    let mut retry = tokio::spawn(async move { s.upload_bytes(NAME, b"body".to_vec(), Condition::Absent).await });
 
-    first_flushed.notified().await;
+    reach("the retry's first flush", &first_flushed, &mut retry).await;
     // Before releasing file_lock, advance personal watermark to v2 (dirty, step 2 fails)
     // and replace the cached entry under commit_key with a new entry id2 ("e2", 2).
     assert!(auth.record_file_version("serverbox", NAME, 2).await.is_err());

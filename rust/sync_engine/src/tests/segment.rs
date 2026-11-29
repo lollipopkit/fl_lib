@@ -31,9 +31,9 @@ async fn a_gap_is_read_from_a_snapshot_and_covered_segments_go() {
     }
     let mine = format!("{:016x}", a.host.device);
     assert!(files.names().contains(&format!("snap-{mine}.age")));
-    // Segments the snapshot covers, gone: b reads them from it.
-    let first = format!("seg-{mine}-1.age");
-    files.delete_blob(first).await.unwrap();
+    // Segments the snapshot covers go: b reads them from it.
+    assert!(!files.names().contains(&format!("seg-{mine}-1.age")), "collected");
+    assert!(files.names().iter().any(|n| n.starts_with(&format!("seg-{mine}-"))), "a later one stays");
     let b = Device::new("pw");
     SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*b.host, "dav").await.unwrap();
     b.segments(&files, &file).await.sync().await.unwrap();
@@ -73,10 +73,14 @@ async fn a_blob_its_device_removed_is_not_waited_for() {
     sa.sync().await.unwrap();
     // Replaced, and a's snapshot written past it: the old blob goes.
     a.host.edit("font", "f1", Some(json!("new")));
-    for i in 0..crate::segment::COMPACT_EVERY {
+    for i in 0..crate::segment::COMPACT_EVERY - 1 {
         a.host.edit("k", &format!("r{i}"), Some(json!(i)));
         sa.sync().await.unwrap();
     }
+    // b meets the gone blob in segment 1 itself, the snapshot past it there.
+    let mine = format!("{:016x}", a.host.device);
+    assert!(files.names().contains(&format!("seg-{mine}-1.age")));
+    assert!(files.names().contains(&format!("snap-{mine}.age")));
     let blob = files.names().into_iter().find(|n| n.starts_with("op-")).unwrap();
     files.delete_blob(blob).await.unwrap();
     b.segments(&files, &file).await.sync().await.unwrap();

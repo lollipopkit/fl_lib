@@ -108,6 +108,10 @@ struct Stored {
     signed_snapshots: BTreeSet<String>,
     #[serde(default)]
     signed_log_ids: BTreeMap<String, String>,
+    /// Log bindings saved before their log was confirmed observed: each the
+    /// one it replaced, taken back on load.
+    #[serde(default)]
+    staged: BTreeMap<String, StagedBinding>,
     // TODO(migration): remove the fields below once devices have saved their
     // versions again (each save drops them).
     #[serde(default)]
@@ -116,6 +120,13 @@ struct Stored {
     signed_logs: BTreeSet<String>,
     #[serde(default)]
     snapshots: BTreeMap<String, i64>,
+}
+
+/// An app's log binding as it was before a staged save replaced it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedBinding {
+    log: Option<String>,
+    from: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,9 +380,11 @@ impl PersonalAuth {
         WriteSig { signature: BASE64.encode(crypto::sign(key.signing(), &msg)), version: None }
     }
 
-    /// [name]'s highest version seen signed here.
-    pub async fn file_version(&self, app: &str, name: &str) -> i64 {
-        self.versions.lock().await.data.file_version(app, name)
+    /// [name]'s highest version seen signed here, and whether an unsigned
+    /// answer for it is refused.
+    pub async fn file_watermark(&self, app: &str, name: &str) -> (i64, bool) {
+        let held = self.versions.lock().await;
+        (held.data.file_version(app, name), held.data.requires_signature(app, Some(name)))
     }
 
     pub async fn record_file_version(&self, app: &str, name: &str, version: i64) -> Result<(), Error> {
@@ -399,11 +412,18 @@ impl PersonalAuth {
         Self::flush(&self.keeper, &mut held).await
     }
 
-    /// Records a committed signed batch append at [seq] of [log].
-    pub async fn record_batch_written(&self, app: &str, log: &str, seq: i64) -> Result<(), Error> {
+    /// Records a batch written at [seq] of [log], in order with [observer]:
+    /// its log's binding moves only once [observer] takes [log], and stays
+    /// where it was when another is observed while it is saved; false then,
+    /// the batch still written.
+    pub async fn record_batch_written(&self, app: &str, log: &str, seq: i64, observer: &impl LogObserver) -> Result<bool, Error> {
         let mut held = self.versions.lock().await;
-        held.recorded_log_ids.insert(app.to_string(), log.to_string());
-        Self::record_committed_held(&self.keeper, &mut held, |v| v.mark_log_signed_at(app, Some(log), seq)).await
+        if !observer.commit(log)? {
+            return Ok(false);
+        }
+        let mut bound = held.data.clone();
+        bound.mark_log_signed_at(app, Some(log), seq);
+        Self::save_binding_ordered(&self.keeper, &mut held, app, log, bound, observer, true).await
     }
 
     pub async fn record_snapshot_written(&self, app: &str, seq: i64) -> Result<(), Error> {
@@ -436,8 +456,9 @@ impl PersonalAuth {
         let mut held = self.versions.lock().await;
         // A log observed live since takes the place of the one bound, as in
         // [Self::verify_snapshot_digest_observed].
+        // (An observer that orders by the request's place decides by that alone.)
         let superseded = match log {
-            Some(target) => held.data.signed_log_ids.get(app).is_some_and(|known| known != target) && !observer.confirm(target)?,
+            Some(target) => !observer.ordered() && held.data.signed_log_ids.get(app).is_some_and(|known| known != target) && !observer.confirm(target)?,
             None => false,
         };
         Self::record_snapshot_ordered(&self.keeper, &mut held, app, log, seq, superseded, observer).await
@@ -549,19 +570,69 @@ impl PersonalAuth {
         }
         let mut bound = held.data.clone();
         bound.saw_snapshot(app, log, seq);
-        if bound != held.data {
+        match log {
+            Some(l) => Self::save_binding_ordered(keeper, held, app, l, bound, observer, false).await,
+            None => Self::save_bound(keeper, held, bound).await.map(|_| true),
+        }
+    }
+
+    /// Saves [bound] and holds it; nothing held changes when the save fails.
+    async fn save_bound(keeper: &Arc<dyn VersionKeeper>, held: &mut VersionState, bound: PersonalVersions) -> Result<(), Error> {
+        if bound != held.data || held.dirty {
             keeper.save(bound.to_json()).await.map_err(not_saved)?;
+            held.dirty = false;
         }
-        let prior = std::mem::replace(&mut held.data, bound);
-        let confirmed = log.map_or(Ok(true), |l| observer.confirm(l));
-        if !matches!(confirmed, Ok(true)) {
-            // Superseded, or the auth changed, while saved: nothing stays bound to [log].
-            Self::record_committed_held(keeper, held, |v| *v = prior).await?;
-            return confirmed.map(|_| false);
+        held.data = bound;
+        Ok(())
+    }
+
+    /// Saves [bound], [held] with [app]'s binding moved to [log], in order
+    /// with [observer]: staged until [observer] is seen still taking [log],
+    /// then saved as it is and kept. Superseded meanwhile (or the auth
+    /// changed), [held] stays as it was, saved so again, and `false`; a
+    /// restart before that save finds the stage and takes it back too. A
+    /// save that fails leaves [held] as it was, or, with [held_unsaved] and
+    /// [log] still observed, holds [bound] for [Self::flush_pending_versions].
+    async fn save_binding_ordered(
+        keeper: &Arc<dyn VersionKeeper>,
+        held: &mut VersionState,
+        app: &str,
+        log: &str,
+        bound: PersonalVersions,
+        observer: &impl LogObserver,
+        held_unsaved: bool,
+    ) -> Result<bool, Error> {
+        if bound != held.data || held.dirty {
+            // Held for a later flush only while [log] is still the one
+            // observed: no binding stands for a log replaced meanwhile.
+            let hold_unsaved = |held: &mut VersionState, bound: PersonalVersions| {
+                if held_unsaved && matches!(observer.confirm(log), Ok(true)) {
+                    held.data = bound;
+                    held.recorded_log_ids.insert(app.to_string(), log.to_string());
+                    held.dirty = true;
+                }
+            };
+            if let Err(e) = keeper.save(bound.to_json_staged(app, &held.data)).await {
+                hold_unsaved(held, bound);
+                return Err(not_saved(e));
+            }
+            // What is saved now is the stage: [held] is to be saved again.
+            held.dirty = true;
+            let confirmed = observer.confirm(log);
+            if !matches!(confirmed, Ok(true)) {
+                Self::flush(keeper, held).await?;
+                return confirmed.map(|_| false);
+            }
+            if let Err(e) = keeper.save(bound.to_json()).await {
+                hold_unsaved(held, bound);
+                return Err(not_saved(e));
+            }
+            held.data = bound;
+            held.dirty = false;
+        } else if !observer.confirm(log)? {
+            return Ok(false);
         }
-        if let Some(l) = log {
-            held.recorded_log_ids.insert(app.to_string(), l.to_string());
-        }
+        held.recorded_log_ids.insert(app.to_string(), log.to_string());
         Ok(true)
     }
 }

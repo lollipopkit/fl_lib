@@ -2,7 +2,31 @@
 
 use super::*;
 
+tokio::task_local! {
+    /// The session every request of a call made through
+    /// [SyncClient::under_session] goes under.
+    static PINNED_SESSION: u64;
+}
+
 impl<S: Store> SyncClient<S> {
+    /// [call] with each request it sends made under session [identity] only:
+    /// one signed in since is refused before it is sent.
+    /// The session a call goes under: the one it is pinned to
+    /// ([Self::under_session]), refused once another is signed in; else the
+    /// one signed in now.
+    pub(super) fn call_session(&self) -> Result<u64, Error> {
+        let now = self.session.identity();
+        match PINNED_SESSION.try_with(|s| *s).ok() {
+            Some(pinned) if now == Some(pinned) => Ok(pinned),
+            Some(_) => Err(Error::new(Kind::SignedOut, "session changed during request")),
+            None => now.ok_or_else(|| Error::new(Kind::SignedOut, "signed out")),
+        }
+    }
+
+    pub async fn under_session<T>(&self, identity: u64, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        PINNED_SESSION.scope(identity, call).await
+    }
+
     /// The version a write's `204` names.
     pub(super) async fn written_version_for(&self, expected_session: Option<u64>, response: reqwest::Response) -> Result<String, Error> {
         match response.status() {
@@ -62,6 +86,14 @@ impl<S: Store> SyncClient<S> {
         path: &str,
         build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Error> {
+        // Within [SyncClient::under_session], under that session only.
+        let pinned = PINNED_SESSION.try_with(|s| *s).ok();
+        if let (Some(p), Some((s, _, _))) = (pinned, bound)
+            && p != s
+        {
+            return Err(Error::new(Kind::SignedOut, "session changed during request"));
+        }
+        let bound = bound.or(pinned.map(|s| (s, 0, false)));
         let client = self.session.client();
         let url = client.api_url(path);
         let mut again = true;

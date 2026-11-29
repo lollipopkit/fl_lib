@@ -406,8 +406,13 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 self.host.warn(format!("Sync passed over {}/{}: a snapshot covering it replaced it", op.c, op.id));
                 continue;
             }
+            // A signed snapshot covering it is what binds it: an unsigned
+            // batch's own digest stands only where none does.
             let retained = (bound_to_op && !previously_signed)
-                .then(|| bindings.legacy_blobs.get(&name).or_else(|| covered.flatten()?.as_ref()))
+                .then(|| match covered {
+                    Some(Some(bound)) => bound.as_ref(),
+                    _ => bindings.legacy_blobs.get(&name),
+                })
                 .flatten()
                 .and_then(|hex| blake3::Hash::from_hex(hex).ok())
                 .map(|d| RetainedBinding::Digest(*d.as_bytes()));
@@ -658,11 +663,6 @@ impl BlobBindings {
         Self { legacy_blobs, covering: None }
     }
 
-    /// Whether every blob [ops] name has a digest here.
-    pub fn binds_all(&self, ops: &[Op]) -> bool {
-        ops.iter().filter_map(|op| blob_of(&op.d)).all(|name| self.legacy_blobs.contains_key(name))
-    }
-
     /// What a verified signed snapshot holding [ops] with these bindings
     /// covers ([Self::covering]).
     pub fn covering_of(&self, ops: &[Op]) -> HashMap<String, Option<String>> {
@@ -864,27 +864,33 @@ impl Sender {
             return Ok((next != *op).then_some(RefreshedOp::Changed(next)));
         }
         core.host.stamp().await?;
-        let stamped = core
-            .host
-            .all()
-            .await?
-            .into_iter()
-            .find(|r| r.c == op.c && r.id == op.id);
-        let Some(r) = stamped else {
-            return Ok(Some(RefreshedOp::Skip));
+        let stamp_of = || async {
+            Ok::<_, Error>(core.host.all().await?.into_iter().find(|r| r.c == op.c && r.id == op.id).map(|r| r.h))
         };
-        let mut read = core.host.read(vec![(op.c.clone(), op.id.clone())]).await?;
-        if read.len() != 1 {
-            return Err(Error::Host(format!("read {} of 1 record", read.len())));
+        // The value goes under the stamp it was read at: one edited meanwhile
+        // is read again.
+        const MAX_REREADS: usize = 3;
+        for _ in 0..MAX_REREADS {
+            let Some(h) = stamp_of().await? else {
+                return Ok(Some(RefreshedOp::Skip));
+            };
+            let mut read = core.host.read(vec![(op.c.clone(), op.id.clone())]).await?;
+            if read.len() != 1 {
+                return Err(Error::Host(format!("read {} of 1 record", read.len())));
+            }
+            let next_d = match read.pop().expect("len 1") {
+                Read::Unread => return Ok(Some(RefreshedOp::Unread)),
+                Read::Silent => return Ok(Some(RefreshedOp::Skip)),
+                Read::Gone => None,
+                Read::Value(v) => Some(v),
+            };
+            if stamp_of().await? != Some(h) {
+                continue;
+            }
+            let next = Op { c: op.c.clone(), id: op.id.clone(), h, d: next_d };
+            return Ok((next != *op).then_some(RefreshedOp::Changed(next)));
         }
-        let next_d = match read.pop().expect("len 1") {
-            Read::Unread => return Ok(Some(RefreshedOp::Unread)),
-            Read::Silent => return Ok(Some(RefreshedOp::Skip)),
-            Read::Gone => None,
-            Read::Value(v) => Some(v),
-        };
-        let next = Op { c: op.c.clone(), id: op.id.clone(), h: r.h, d: next_d };
-        Ok((next != *op).then_some(RefreshedOp::Changed(next)))
+        Ok(Some(RefreshedOp::Unread))
     }
 
     async fn send<H: Host, B: BlobStore, S: Seal>(&mut self, core: &Core<H, B, S>, mut op: Op, from_passed: bool) -> Result<SendOutcome> {

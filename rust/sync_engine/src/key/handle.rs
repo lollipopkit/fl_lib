@@ -11,6 +11,11 @@ impl SyncKey {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether this handle is still its remote's, reading from [file].
+    pub(super) fn reads_from(&self, file: &Arc<dyn KeyFile>) -> bool {
+        self.registered() && Arc::ptr_eq(&self.file(), file)
+    }
+
     /// Whether a lookup is checking it before any returned it.
     pub(super) fn in_first_lookup(&self) -> bool {
         self.lookups.load(Ordering::SeqCst) > 0 && !self.handed_out.load(Ordering::SeqCst)
@@ -47,8 +52,9 @@ impl SyncKey {
             self.lock().checked_at = None;
         }
         let id = self.id();
+        let started_gen = self.ring.recheck_gen();
         let has_pending_write = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_writes.contains_key(&id);
-        if self.lock().checked_at.is_some_and(|at| at.elapsed() < RECHECK_AFTER) && !has_pending_write {
+        if self.lock().checked_at.is_some_and(|(at, g)| at.elapsed() < RECHECK_AFTER && g == started_gen) && !has_pending_write {
             let awaiting = self.lock().awaiting_secret_key;
             // Waiting for a secret key: one stored since (no recheck asked)
             // opens the file again at once.
@@ -83,7 +89,7 @@ impl SyncKey {
                         || (matches!(e, Error::SecretKeyMissing)
                             && (self.lock().awaiting_secret_key || self.ring.secret_key_missing.borrow().contains(&self.id())))
                     {
-                        self.lock().checked_at = Some(Instant::now());
+                        self.lock().checked_at = Some((Instant::now(), started_gen));
                     }
                     return Err(e);
                 }
@@ -108,25 +114,18 @@ impl SyncKey {
             }
             pwd = now;
         };
-        self.lock().checked_at = Some(Instant::now());
+        self.lock().checked_at = Some((Instant::now(), started_gen));
         Ok(Some((pwd, opened_sk)))
     }
 
+    /// Each committed write's watermark saved through the store it committed
+    /// to; the watermark only rises, so their order does not matter.
     async fn flush_pending_write(&self) -> Result<()> {
         let id = self.id();
-        let pw = {
-            let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
-            table.pending_writes.get(&id).cloned()
-        };
-        let Some(pw) = pw else {
-            return Ok(());
-        };
-        self.file()
-            .flush_committed_write(pw.version, pw.sync_version)
-            .await?;
-        let mut table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
-        if table.pending_writes.get(&id).is_some_and(|cur| cur.seq == pw.seq) {
-            table.pending_writes.remove(&id);
+        let all = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_writes.get(&id).cloned().unwrap_or_default();
+        for pw in all {
+            pw.file.flush_committed_write(pw.version, pw.sync_version).await?;
+            self.ring.keys.lock().unwrap_or_else(|e| e.into_inner()).drop_pending_writes(&id, |cur| cur.seq == pw.seq);
         }
         Ok(())
     }
@@ -151,8 +150,8 @@ impl SyncKey {
     /// from a CAS miss (`Ok(None)` -> HTTP 412) and uncommitted transport errors.
     pub(super) async fn commit_key_file(&self, body: Vec<u8>, if_version: Option<String>) -> Result<Option<(String, Option<String>)>> {
         let id = self.id();
-        let superseded_seq = self.admit_write(&id)?;
-        self.put_key_file(id, superseded_seq, body, if_version).await
+        let superseded = self.admit_write(&id)?;
+        self.put_key_file(id, superseded, body, if_version).await
     }
 
     /// [Self::commit_key_file] behind a pre-CAS write intent for `(epoch,
@@ -170,7 +169,7 @@ impl SyncKey {
         self.ring.dispatching(&id, &staged.intent).await;
         // Admitted last: nothing is awaited between the check and the PUT, so
         // no account switch meanwhile sends it under another.
-        let superseded_seq = match self.admit_write(&id) {
+        let superseded = match self.admit_write(&id) {
             Ok(seq) => seq,
             Err(e) => {
                 // A rollback that fails leaves an intent for a write that never
@@ -179,45 +178,41 @@ impl SyncKey {
                 return Err(e);
             }
         };
-        let res = self.put_key_file(id.clone(), superseded_seq, body, if_version).await;
+        let res = self.put_key_file(id.clone(), superseded, body, if_version).await;
         if matches!(res, Ok(None)) {
             let _ = self.ring.rollback_write_intent(&id, self.forget_gen, &staged).await;
         }
         res
     }
 
-    /// Whether a write may be dispatched now, with the pending write it would
-    /// supersede.
-    fn admit_write(&self, id: &str) -> Result<Option<u64>> {
+    /// Whether a write may be dispatched now, with the pending writes it would
+    /// supersede: those committed already to the store it goes to, so a CAS
+    /// that wins there lands after them.
+    fn admit_write(&self, id: &str) -> Result<Vec<u64>> {
         let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
         self.writable_in(&table, id)?;
-        Ok(table
-            .pending_writes
-            .get(id)
-            .filter(|pw| pw.handle_id <= self.handle_id)
-            .map(|pw| pw.seq))
+        let file = self.file();
+        Ok(table.pending_writes.get(id).into_iter().flatten().filter(|pw| Arc::ptr_eq(&pw.file, &file)).map(|pw| pw.seq).collect())
     }
 
     async fn put_key_file(
         &self,
         id: String,
-        superseded_seq: Option<u64>,
+        superseded: Vec<u64>,
         body: Vec<u8>,
         if_version: Option<String>,
     ) -> Result<Option<(String, Option<String>)>> {
-        match self.file().write(body.clone(), if_version.clone()).await {
+        let file = self.file();
+        match file.write(body.clone(), if_version.clone()).await {
             Ok(Some(version)) => {
                 let forgotten = {
                     let mut table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
                     if table.forget_gen_of(&id) != self.forget_gen {
                         true
                     } else {
-                        table.record_committed_handle(&id, self.handle_id);
-                        if table.pending_writes.get(&id).is_some_and(|cur| {
-                            cur.handle_id < self.handle_id || Some(cur.seq) == superseded_seq
-                        }) {
-                            table.pending_writes.remove(&id);
-                        }
+                        // Only those admitted before are known to land before
+                        // this: a later one may have landed after.
+                        table.drop_pending_writes(&id, |cur| superseded.contains(&cur.seq));
                         false
                     }
                 };
@@ -236,27 +231,23 @@ impl SyncKey {
                     if table.forget_gen_of(&id) != self.forget_gen {
                         true
                     } else {
-                        let superseded_by_newer_handle = table.committed_handle_id(&id) > self.handle_id
-                            || table.pending_writes.get(&id).is_some_and(|cur| {
-                                cur.handle_id > self.handle_id
-                                    || match (cur.sync_version, sync_version) {
-                                        (Some(cur_v), Some(new_v)) => cur_v > new_v,
-                                        _ => false,
-                                    }
-                            });
-                        if !superseded_by_newer_handle {
-                            table.record_committed_handle(&id, self.handle_id);
+                        // The store's order decides: the watermark only rises,
+                        // so a higher version committed to the same store
+                        // covers a lower one. Others are kept beside it.
+                        let same_store_covers = |cur: &PendingKeyWrite, by: Option<i64>, of: Option<i64>| {
+                            Arc::ptr_eq(&cur.file, &file) && matches!((by, of), (Some(b), Some(o)) if b >= o)
+                        };
+                        let covered = table.pending_writes.get(&id).into_iter().flatten().any(|cur| same_store_covers(cur, cur.sync_version, sync_version));
+                        if !covered {
+                            table.drop_pending_writes(&id, |cur| superseded.contains(&cur.seq) || same_store_covers(cur, sync_version, cur.sync_version));
                             table.next_pending_write_seq = table.next_pending_write_seq.wrapping_add(1);
                             let seq = table.next_pending_write_seq;
-                            table.pending_writes.insert(
-                                id,
-                                PendingKeyWrite {
-                                    seq,
-                                    handle_id: self.handle_id,
-                                    version: version.clone(),
-                                    sync_version,
-                                },
-                            );
+                            table.pending_writes.entry(id).or_default().push(PendingKeyWrite {
+                                seq,
+                                file: file.clone(),
+                                version: version.clone(),
+                                sync_version,
+                            });
                         }
                         false
                     }
@@ -370,6 +361,15 @@ impl SyncKey {
             if cur_sk.as_ref().map(|k| k.format()) != Some(sk.format()) {
                 return Err(Error::Host("the secret key changed during rotation".into()));
             }
+            // The epoch floor checked and held through the PUT: no floor
+            // raised meanwhile sees a rotation below it land.
+            let _floor = self.ring.epochs_lock.lock().await;
+            let id = self.id();
+            if let Some(floor) = self.ring.secrets.epochs().await?.get(&id).copied()
+                && epoch < floor
+            {
+                return Err(Error::Untrusted(format!("{id}: rotation below the key file epoch floor ({epoch} < {floor})")));
+            }
             let Some(res) = self.commit_key_file(self.sealed(&identities, epoch, &pwd, &sk)?, opened).await? else {
                 return Err(Error::Host("identity.age changed meanwhile".into()));
             };
@@ -414,6 +414,7 @@ impl SyncKey {
         };
         if unsaved {
             let id = self.id();
+            let _kept = self.ring.kept_lock.lock().await;
             self.ring.ensure_not_forgotten(&id, self.forget_gen)?;
             self.ring.secrets.set_kept(id, identities.join("\n")).await?;
             let mut s = self.lock();

@@ -29,7 +29,7 @@ impl SyncKey {
                     // Where a write is ordered, none landed: what was
                     // dispatched past the window is over.
                     if observed.settles.ordered {
-                        self.ring.absent_for(&id, self.forget_gen, observed).await?;
+                        self.ring.absent_for(&id, self.forget_gen, observed, || self.reads_from(&file)).await?;
                     }
                     return Err(Error::KeyNotHere(id));
                 }
@@ -281,7 +281,7 @@ impl SyncKey {
             if sk.is_some() {
                 // No intent opens the file [observed]: those past the window never
                 // took effect there.
-                self.ring.refused_password_for(&id, self.forget_gen, observed).await?;
+                self.ring.refused_password_for(&id, self.forget_gen, observed, || self.reads_from(&file)).await?;
             }
             if sk.is_none() && self.ring.secret_key().await?.is_some() {
                 // Another remote or caller stored an active secret key while we

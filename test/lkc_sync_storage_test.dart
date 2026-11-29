@@ -106,6 +106,10 @@ void main() {
       await f.delete();
     }
     SyncClock.offsetMs = 0;
+    // The store the keyring reads, empty for each case alike.
+    SharedPreferences.setMockInitialValues({});
+    await PrefStore.shared.init();
+    await PrefStore.shared.clear();
     FlutterSecureStorage.setMockInitialValues({
       'lkcToken': jsonEncode({
         'access': 'a1',
@@ -260,8 +264,6 @@ void main() {
   });
 
   test('bootstrap recovers staged secret key from sealed account key and rejects unconfirmed 2FA upgrade', () async {
-    SharedPreferences.setMockInitialValues({});
-    await PrefStore.shared.init();
     SecureProp.legacyApart = false;
     addTearDown(() => SecureProp.legacyApart = null);
 
@@ -416,8 +418,6 @@ void main() {
   });
 
   test('LkcLogSync suppresses stale opening failures and publishes current opening failures', () async {
-    SharedPreferences.setMockInitialValues({});
-    await PrefStore.shared.init();
     SecureProp.legacyApart = false;
     addTearDown(() => SecureProp.legacyApart = null);
 
@@ -472,8 +472,11 @@ void main() {
 
     // 1. Start opening #1, wait until it reaches the server, then reset() so
     //    opening #1 is no longer the current opening.
+    addTearDown(() {
+      if (!releaseFirstReq.isCompleted) releaseFirstReq.complete();
+    });
     final staleRun = logSync.sync();
-    await firstReqArrived.future;
+    await _reach('opening #1 at the server', firstReqArrived.future, staleRun);
     logSync.reset();
     releaseFirstReq.complete();
     await staleRun;
@@ -487,8 +490,6 @@ void main() {
   });
 
   test('aborting or failing a later external stage on the same client preserves an earlier unresolved stage', () async {
-    SharedPreferences.setMockInitialValues({});
-    await PrefStore.shared.init();
     SecureProp.legacyApart = false;
     addTearDown(() => SecureProp.legacyApart = null);
 
@@ -640,8 +641,6 @@ void main() {
   });
 
   test('recovered external intent after restart is bound to its creating account', () async {
-    SharedPreferences.setMockInitialValues({});
-    await PrefStore.shared.init();
     SecureProp.legacyApart = false;
     addTearDown(() => SecureProp.legacyApart = null);
 
@@ -778,7 +777,6 @@ void main() {
   });
 
   test('pending passphrase record is retained across secret-key mismatch and syncLkcAccount isolates probes', () async {
-    SharedPreferences.setMockInitialValues({});
     SecureProp.legacyApart = false;
     const currentUid = 'u1';
     final files = <String, (String etag, List<int> body, ({String signer, String pk, String sig, String? ver})? signed)>{};
@@ -915,12 +913,25 @@ void main() {
     // 2a. Queued `changePersonalAuthPassphrase` whose account switches away before its
     //     serialized callback starts MUST still persist `u1`'s recovery record rather than
     //     silently dropping it!
+    // The first held inside its turn; the second made then, the account
+    // switched right after: both are `u1`'s.
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    var turns = 0;
+    LkcClient.debugInPassphraseChange = (_) async {
+      if (turns++ > 0) return;
+      entered.complete();
+      await release.future;
+    };
+    addTearDown(() => LkcClient.debugInPassphraseChange = null);
     final firstChange = c1.changePersonalAuthPassphrase(old: 'newPw', newPassphrase: 'queuedPw');
+    await entered.future;
     final secondChange = c1.changePersonalAuthPassphrase(old: 'queuedPw', newPassphrase: 'finalPw');
-    // Allow both calls to finish `_ensureSession()` and enqueue under `u1` before switching.
-    await Future<void>.delayed(Duration.zero);
     c1.user.value = LkcUser(id: 'u2', name: 'u2', group: 'user', createdAt: now, updatedAt: now);
+    release.complete();
     await Future.wait([firstChange, secondChange]);
+    LkcClient.debugInPassphraseChange = null;
+    expect(await const SecureProp('lkcAccountKeyPendingPwd.u2').read(limited: false), isNull);
     final afterSwitchPending = await const SecureProp('lkcAccountKeyPendingPwd.u1').read(limited: false);
     expect(afterSwitchPending, isNotNull);
     final decodedPending = jsonDecode(afterSwitchPending!) as Map<String, dynamic>;
@@ -989,22 +1000,25 @@ void main() {
     final folderSealedBytes = files['u1:test/identity.age']!.$2;
 
     FlutterSecureStorage.setMockInitialValues({'lkcToken': tokenJson, 'bakPwd': 'newPw'});
-    SharedPreferences.setMockInitialValues({});
     SecureProp.resetRateLimits();
     SyncKeyring.resetForTest();
     SyncKeyring.init(label: 'Test sync key');
     SyncKeyring.allowAutoGenerateSecretKey = () => false;
 
-    // Seed a folder remote that reports `secretKeyMissing` in Rust.
+    // Seed a folder remote synced here that reports `secretKeyMissing` in Rust
+    // (a restore's failed lookup would leave nothing behind to report it).
     final folder = _ReadOnlyKeyFile('folder-1', Uint8List.fromList(folderSealedBytes));
-    await expectLater(SyncKeyring.ofFiles(folder, create: false), throwsA(isA<SyncSecretKeyMissing>()));
+    await expectLater(SyncKeyring.ofFiles(folder), throwsA(isA<SyncSecretKeyMissing>()));
     expect(SyncKeyring.secretKeyMissing.value, isTrue);
 
     // Start an in-flight probe for u1, then switch to u2 before the probe completes.
     probeStarted = Completer<void>();
-    releaseProbe = Completer<void>();
+    final heldProbe = releaseProbe = Completer<void>();
+    addTearDown(() {
+      if (!heldProbe.isCompleted) heldProbe.complete();
+    });
     final probeFuture = SyncKeyring.lkcSealedWithSecretKey(syncU1Valid, 'u1');
-    await probeStarted.future;
+    await _reach('the probe at the server', probeStarted.future, probeFuture);
     SyncKeyring.syncLkcAccount('u2');
     // Folder remote's missing-key status MUST remain preserved!
     expect(SyncKeyring.secretKeyMissing.value, isTrue);
@@ -1017,6 +1031,16 @@ void main() {
     SyncKeyring.release('folder-1');
     expect(SyncKeyring.secretKeyMissing.value, isFalse);
   });
+}
+
+/// Waits for the fixture's [arrived], failing with [what] when [op] ends
+/// first or neither comes in time.
+Future<void> _reach(String what, Future<void> arrived, Future<Object?> op) async {
+  final reached = await Future.any([
+    arrived.then((_) => true),
+    op.then((_) => false, onError: (Object _) => false),
+  ]).timeout(const Duration(seconds: 5), onTimeout: () => fail('$what: timed out'));
+  if (!reached) fail('$what: finished before its request');
 }
 
 final class _ReadOnlyKeyFile implements SyncKeyFile {

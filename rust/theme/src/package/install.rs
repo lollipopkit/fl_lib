@@ -134,9 +134,14 @@ fn check_icons(images: &Table, colors: &Table, assets: &Assets) -> Result<Checke
     let colors = icon_colors(colors, images)?;
     let mut files = IndexMap::new();
     let mut used = HashSet::new();
+    // Written side by side, where a volume may not tell case apart.
+    let mut folded = HashSet::new();
     for (key, value) in images {
         let path = icon_asset_path(key, value)?;
         let name = path["icons/".len()..].to_string();
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return fail("Icon file names differ only by case");
+        }
         let bytes = if path.ends_with(".svg") {
             let bytes = asset_bytes(assets, &path, MAX_ICON_BYTES)?;
             svg::check(bytes)?;
@@ -279,7 +284,8 @@ fn prepare(data: &Table, assets: &Assets) -> Result<(Theme, HashSet<String>)> {
 }
 
 /// The files one variant sees: the package's own, with any its directory
-/// carries in their place, and where each replacement came from.
+/// carries in their place (not an icon: those are the package's), and where
+/// each replacement came from.
 fn variant_assets(assets: &Assets, key: &str) -> (Assets, IndexMap<String, String>) {
     let prefix = format!("variants/{key}/");
     let mut view: Assets = assets
@@ -290,7 +296,7 @@ fn variant_assets(assets: &Assets, key: &str) -> (Assets, IndexMap<String, Strin
     let mut origin = IndexMap::new();
     for (path, bytes) in assets {
         let Some(name) = path.strip_prefix(&prefix) else { continue };
-        if name.is_empty() {
+        if name.is_empty() || name.starts_with("icons/") {
             continue;
         }
         view.insert(name.to_string(), bytes.clone());

@@ -265,9 +265,9 @@ async fn concurrent_downloads_do_not_overwrite_newer_version_with_older() {
     let to = dir.path().join("bak.age");
     let sync1 = sync.clone();
     let to1 = to.clone();
-    let t1 = tokio::spawn(async move { sync1.download(NAME, &to1, None).await });
+    let mut t1 = tokio::spawn(async move { sync1.download(NAME, &to1, None).await });
     // Wait until version 1 has finished signature/version verification and is paused right before rename.
-    v1_verified.notified().await;
+    reach("v1 before its rename", &v1_verified, &mut t1).await;
     assert!(!to.exists(), "v1 must pause before rename");
 
     // Start version 2 targeting the same destination; it MUST remain blocked on `dest_lock` until v1 finishes.
@@ -417,4 +417,87 @@ async fn a_held_version_of_a_file_never_seen_signed_is_still_asked_for_unchanged
     assert_eq!(sync.download(NAME, &to, Some("e1")).await.unwrap(), Fetched::Unchanged);
     assert_eq!(std::fs::read(&to).unwrap(), b"legacy", "what is held stays");
     assert_eq!(fake.requests(&format!("/v2/sync/serverbox/{NAME}"))[0].header("if-none-match"), Some("\"e1\""));
+}
+
+#[tokio::test]
+async fn a_held_version_of_a_file_whose_app_signs_is_asked_for_only_once_verified() {
+    let key = AccountKey::generate("u1");
+    let (fake, sync) = homebase(|r| match r.header("if-none-match") {
+        Some(_) => Response::status(304),
+        None => Response::status(200).header("ETag", "\"e1\"").body("unsigned"),
+    })
+    .await;
+    // The app signs, though no version of this file was seen yet.
+    let versions = PersonalVersions::from_json(r#"{"v":2,"signed_apps":["serverbox"]}"#).unwrap();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, versions, TestKeeper::new()))));
+    let dir = tempdir::Dir::new();
+    let to = file(&dir, "bak.age", b"held");
+    assert_eq!(sync.download(NAME, &to, Some("e1")).await.unwrap_err().kind, Kind::Untrusted);
+    assert_eq!(fake.requests(&format!("/v2/sync/serverbox/{NAME}"))[0].header("if-none-match"), None);
+}
+
+#[tokio::test]
+async fn a_304_to_an_unconditional_read_is_refused() {
+    let (_fake, sync) = homebase(|_| Response::status(304)).await;
+    let dir = tempdir::Dir::new();
+    assert_eq!(sync.download(NAME, &dir.path().join("x"), None).await.unwrap_err().kind, Kind::Invalid);
+}
+
+#[tokio::test]
+async fn a_304_to_a_version_a_raised_watermark_left_behind_is_read_anew() {
+    let key = AccountKey::generate("u1");
+    let auth = Arc::new(PersonalAuth::new(key.clone(), PersonalVersions::default(), TestKeeper::new()));
+    let sig = auth.sign_file("serverbox", NAME, 1, b"v1-body").await;
+    let pk = key.signing_public();
+    let asked = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(StdMutex::new(Some(release_rx)));
+    let (fake, sync) = homebase({
+        let asked = asked.clone();
+        move |r| match r.header("if-none-match") {
+            Some(_) => {
+                asked.notify_one();
+                Response::status(304).hold(hold.lock().unwrap().take().expect("asked once"))
+            }
+            None => Response::status(200)
+                .header("ETag", "\"e1\"")
+                .header("X-Signer", "u1")
+                .header("X-Signing-Key", &pk)
+                .header("X-Signature", &sig.signature)
+                .header("X-Sync-Version", "1")
+                .body("v1-body"),
+        }
+    })
+    .await;
+    sync.set_personal(Some(auth.clone()));
+    let dir = tempdir::Dir::new();
+    let to = dir.path().join("bak.age");
+    assert_eq!(sync.download(NAME, &to, None).await.unwrap(), Fetched::Saved("e1".into()));
+    let s = sync.clone();
+    let to2 = to.clone();
+    let mut again = tokio::spawn(async move { s.download(NAME, &to2, Some("e1")).await });
+    reach("the conditional read", &asked, &mut again).await;
+    // A read elsewhere verifies a newer version meanwhile.
+    auth.record_file_version("serverbox", NAME, 2).await.unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(again.await.unwrap().unwrap_err().kind, Kind::Untrusted, "v1 is below the watermark");
+    let reads = fake.requests(&format!("/v2/sync/serverbox/{NAME}"));
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[2].header("if-none-match"), None, "read anew, not taken as unchanged");
+}
+
+#[tokio::test]
+async fn one_destination_named_two_ways_takes_one_lock() {
+    let (_fake, sync) = homebase(|_| Response::status(404)).await;
+    let dir = tempdir::Dir::new();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let (a, at) = sync.dest_lock(&dir.path().join("out.age"));
+    let (b, bt) = sync.dest_lock(&dir.path().join("sub/../out.age"));
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(at, bt);
+    // Its directory not made yet: the same one once it is.
+    let (c, ct) = sync.dest_lock(&dir.path().join("sub/../later/out.age"));
+    std::fs::create_dir(dir.path().join("later")).unwrap();
+    let (d, dt) = sync.dest_lock(&dir.path().join("later/out.age"));
+    assert!(Arc::ptr_eq(&c, &d), "{} {}", ct.display(), dt.display());
 }

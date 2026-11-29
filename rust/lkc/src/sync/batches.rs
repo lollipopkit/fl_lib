@@ -11,7 +11,8 @@ impl<S: Store> SyncClient<S> {
             return self.append_signed(key, body, None).await;
         };
         // Each attempt, retries too, goes under the session and auth it began with.
-        let bound = Some((self.session.identity().ok_or_else(|| Error::new(Kind::SignedOut, "signed out"))?, auth_gen, true));
+        let session = self.call_session()?;
+        let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
         let commit_key = (key.to_string(), *blake3::hash(&body).as_bytes());
         let mut expected_id = {
@@ -27,6 +28,8 @@ impl<S: Store> SyncClient<S> {
                 let current_log = auth.signed_log_id(&self.app).await;
                 match flushed {
                     Ok(()) => {
+                        // A result kept for another session is not this one's.
+                        self.same_session(session)?;
                         enum CacheCheck {
                             Hit(Appended),
                             Replaced(u64),
@@ -109,6 +112,7 @@ impl<S: Store> SyncClient<S> {
         }
         auth.flush_pending_versions().await?;
         self.ensure_personal_gen(auth_gen)?;
+        self.same_session(session)?;
         auth.ensure_published(&self.session, false).await?;
         self.ensure_personal_gen(auth_gen)?;
         let sig = auth.sign_batch(&self.app, key, &body).await;
@@ -116,6 +120,7 @@ impl<S: Store> SyncClient<S> {
         let res = match self.append_signed_bytes(bound, key, body.clone(), Some(&sig)).await {
             Err(e) if matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
                 auth.ensure_published(&self.session, true).await?;
                 self.ensure_personal_gen(auth_gen)?;
                 let sig = auth.sign_batch(&self.app, key, &body).await;
@@ -127,10 +132,7 @@ impl<S: Store> SyncClient<S> {
         };
         // Answered on a log another observation replaced meanwhile: it stays
         // that one's, its state and binding untouched.
-        if !self.retain_log_commits(auth_gen, Some(&res.log), ticket) {
-            return Ok(res);
-        }
-        if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq).await {
+        if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq, &self.observer_at(auth_gen, ticket)).await {
             if e.kind == Kind::Invalid {
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.generation == auth_gen {
@@ -149,7 +151,8 @@ impl<S: Store> SyncClient<S> {
 
     /// [append], signed by its writer ([sig], no version).
     pub async fn append_signed(&self, key: &str, body: Vec<u8>, sig: Option<&WriteSig>) -> Result<Appended, Error> {
-        self.append_signed_bytes(None, key, bytes::Bytes::from(body), sig).await
+        let bound = Some((self.call_session()?, self.personal_generation(), false));
+        self.append_signed_bytes(bound, key, bytes::Bytes::from(body), sig).await
     }
 
     async fn append_signed_bytes(

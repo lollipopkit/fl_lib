@@ -50,6 +50,10 @@ impl PersonalVersions {
             *from = (*from).min(1);
         }
         out.signed_snapshots.extend(stored.snapshots.into_keys());
+        // Saved while its log was not yet confirmed, never confirmed since.
+        for (app, prior) in stored.staged {
+            out.unstage(&app, prior);
+        }
         Ok(out)
     }
 
@@ -71,6 +75,26 @@ impl PersonalVersions {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("plain JSON")
+    }
+
+    /// [Self::to_json], with [app]'s log binding staged over [prior]'s: a
+    /// load before it is saved again unstaged takes [prior]'s back.
+    pub(super) fn to_json_staged(&self, app: &str, prior: &PersonalVersions) -> String {
+        let mut json = serde_json::to_value(self).expect("plain JSON");
+        let before = StagedBinding { log: prior.signed_log_ids.get(app).cloned(), from: prior.signed_log_from.get(app).copied() };
+        json["staged"] = serde_json::json!({ app: before });
+        json.to_string()
+    }
+
+    fn unstage(&mut self, app: &str, prior: StagedBinding) {
+        match prior.log {
+            Some(log) => self.signed_log_ids.insert(app.to_string(), log),
+            None => self.signed_log_ids.remove(app),
+        };
+        match prior.from {
+            Some(from) => self.signed_log_from.insert(app.to_string(), from),
+            None => self.signed_log_from.remove(app),
+        };
     }
 
     pub fn file_version(&self, app: &str, name: &str) -> i64 {

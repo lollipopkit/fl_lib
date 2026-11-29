@@ -401,6 +401,18 @@ void main() {
     });
     await SyncKeyring.storeSecretKey(keyB);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+
+    // Case 4: another key staged by an earlier run and never written there:
+    // replaced by the one imported.
+    FlutterSecureStorage.setMockInitialValues({'syncSecretKeyPending': keyA});
+    await PrefStore.shared.init();
+    await PrefStore.shared.clear();
+    await SyncKeyring.storeSecretKey(keyB);
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+    // Written there under it (an epoch marked two-factor): it stays.
+    FlutterSecureStorage.setMockInitialValues({'syncSecretKeyPending': keyA});
+    await PrefStore.shared.set('sync_key_epochs', '{"2fa:account":1}');
+    await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
   });
 
   group('FileLogSync WebDAV binding', () {

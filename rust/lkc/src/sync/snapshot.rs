@@ -17,7 +17,8 @@ impl<S: Store> SyncClient<S> {
         };
         // Every request of the write, an upload's too, goes under the session
         // and auth it began with.
-        let bound = Some((self.session.identity().ok_or_else(|| Error::new(Kind::SignedOut, "signed out"))?, auth_gen, true));
+        let session = self.call_session()?;
+        let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
         let commit_key = (seq, *blake3::hash(&body).as_bytes());
         let mut expected_id = {
@@ -34,6 +35,8 @@ impl<S: Store> SyncClient<S> {
                 let current_log = auth.signed_log_id(&self.app).await;
                 match flushed {
                     Ok(()) => {
+                        // A result kept for another session is not this one's.
+                        self.same_session(session)?;
                         enum CacheCheck {
                             Hit(String),
                             HitAndRecordLog(String, String),
@@ -231,6 +234,7 @@ impl<S: Store> SyncClient<S> {
         {
             return Err(Error::new(Kind::SignedOut, "personal signing auth changed during write"));
         }
+        self.same_session(session)?;
         auth.ensure_published(&self.session, false).await?;
         self.ensure_personal_gen(auth_gen)?;
         let log_before = auth.signed_log_id(&self.app).await;
@@ -239,6 +243,7 @@ impl<S: Store> SyncClient<S> {
         let (etag, resp_log) = match self.put_snapshot_signed_bytes(bound, seq, body.clone(), Some(&sig)).await {
             Err(e) if matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
                 auth.ensure_published(&self.session, true).await?;
                 self.ensure_personal_gen(auth_gen)?;
                 let sig = auth.sign_snapshot(&self.app, seq, &body).await;
@@ -248,32 +253,13 @@ impl<S: Store> SyncClient<S> {
             }
             other => other?,
         };
-        // Answered on a log another observation replaced meanwhile: only its
-        // signed-snapshot marker is kept, the newer log's binding untouched.
-        if let Some(ref log_id) = resp_log
-            && !self.retain_log_commits(auth_gen, Some(log_id), ticket)
-        {
-            return match auth.record_snapshot_seen(&self.app).await {
-                Ok(()) => Ok(etag),
-                Err(e) if e.kind == Kind::Invalid => {
-                    // Kept for a retry as the main path keeps it: a hit while
-                    // its log is the one observed, a fresh write otherwise.
-                    let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.generation == auth_gen {
-                        let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                        // One recorded meanwhile by another write of the same
-                        // snapshot stays: a retry holding it still finds it.
-                        if guard.generation == auth_gen && !guard.snapshots.contains_key(&commit_key) {
-                            let id = guard.next_id();
-                            guard.snapshots.insert(commit_key, (id, SnapshotLogBinding::Confirmed(log_id.clone()), etag.clone()));
-                        }
-                    }
-                    Err(e.with_committed(Committed::Snapshot { etag, seq, log: resp_log }))
-                }
-                Err(e) => Err(e),
-            };
-        }
-        if let Err(e) = auth.record_snapshot_written_on(&self.app, resp_log.as_deref(), seq).await {
+        // On a log another observation replaced meanwhile, only its marker is
+        // kept: the newer log's binding stays.
+        let recorded = match resp_log.as_deref() {
+            Some(log_id) => auth.record_snapshot_if_log_compatible(&self.app, Some(log_id), seq, &self.observer_at(auth_gen, ticket)).await.map(drop),
+            None => auth.record_snapshot_written_on(&self.app, None, seq).await,
+        };
+        if let Err(e) = recorded {
             if e.kind == Kind::Invalid {
                 let committed_log = resp_log.clone();
                 let binding = match resp_log {
@@ -418,7 +404,9 @@ impl<S: Store> SyncClient<S> {
 
     /// [put_snapshot_bytes], signed by its writer ([sig], no version).
     pub async fn put_snapshot_signed(&self, seq: i64, body: Vec<u8>, sig: Option<&WriteSig>) -> Result<String, Error> {
-        self.put_snapshot_signed_bytes(None, seq, bytes::Bytes::from(body), sig).await.map(|(etag, _)| etag)
+        // Its requests, an upload's too, go under the session it began with.
+        let bound = Some((self.call_session()?, self.personal_generation(), false));
+        self.put_snapshot_signed_bytes(bound, seq, bytes::Bytes::from(body), sig).await.map(|(etag, _)| etag)
     }
 
     async fn put_snapshot_signed_bytes(
@@ -437,8 +425,7 @@ impl<S: Store> SyncClient<S> {
                     signed_by(r, sig).header(header::CONTENT_TYPE, "application/octet-stream").header(header::CONTENT_LENGTH, size).body(bytes.clone())
                 })
                 .await?;
-            let sync_log = answered_log(header_non_empty(&response, "sync-log"))?;
-            return self.written_version_for(session, response).await.map(|etag| (etag, sync_log));
+            return self.written_with_log(session, response).await;
         }
         let response = self
             .send_for(bound, Method::POST, &format!("{path}/uploads?seq={seq}"), |r| signed_by(r, sig).json(&serde_json::json!({ "size": size })))
@@ -450,43 +437,49 @@ impl<S: Store> SyncClient<S> {
 
     /// The log's snapshot written to [to]; `None` before there is one.
     pub async fn download_snapshot(&self, to: &Path) -> Result<Option<Snapshot>, Error> {
-        if let Some((auth_gen, auth)) = self.personal_auth_with_gen() {
-            let lock = self.dest_lock(to);
-            let _guard = lock.lock().await;
-            let mut part = None;
-            let mut found = None;
-            let mut digest = [0u8; 32];
-            let ticket = self.observation_ticket(auth_gen);
-            let fetched = self
-                .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::FileHashed(to, &mut part, &mut digest), None, |response| {
-                    found = answered_snapshot(response);
-                })
-                .await?;
-            return match fetched {
-                Fetched::Missing => {
-                    self.ensure_personal_gen(auth_gen)?;
-                    Ok(None)
-                }
-                Fetched::Saved(_) => {
-                    self.ensure_personal_gen(auth_gen)?;
-                    let Some(snap) = found else {
-                        return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
-                    };
-                    // One on a log a later request observed replaced is not taken.
-                    if !auth.verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_at(auth_gen, ticket)).await?
-                        || !self.retain_log_commits(auth_gen, Some(&snap.log), ticket)
-                    {
-                        return Err(superseded_log());
-                    }
-                    self.ensure_personal_gen(auth_gen)?;
-                    let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged snapshot file"))?;
-                    self.publish_verified(auth_gen, staged, to)?;
-                    Ok(Some(snap))
-                }
-                Fetched::Unchanged => Err(Error::new(Kind::Invalid, "a snapshot answered 304")),
-            };
+        // Staged beside [to] and put in its place only once its answer is
+        // checked (and, with personal auth, verified): what is there stays
+        // otherwise.
+        let auth = self.personal_auth_with_gen();
+        let (lock, to) = self.dest_lock(to);
+        let to = to.as_path();
+        let _guard = lock.lock().await;
+        let mut part = None;
+        let mut found = None;
+        let mut digest = [0u8; 32];
+        let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
+        let fetched = self
+            .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::FileHashed(to, &mut part, &mut digest), None, |response| {
+                found = answered_snapshot(response);
+            })
+            .await?;
+        if let Some((auth_gen, _)) = &auth {
+            self.ensure_personal_gen(*auth_gen)?;
         }
-        self.snapshot_into(Target::File(to)).await
+        match fetched {
+            Fetched::Missing => Ok(None),
+            Fetched::Saved(_) => {
+                let Some(snap) = found else {
+                    return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
+                };
+                let mut staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged snapshot file"))?;
+                let Some((auth_gen, auth)) = auth else {
+                    tokio::fs::rename(staged.path(), to).await.map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
+                    staged.disarm();
+                    return Ok(Some(snap));
+                };
+                // One on a log a later request observed replaced is not taken.
+                if !auth.verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_at(auth_gen, ticket)).await?
+                    || !self.retain_log_commits(auth_gen, Some(&snap.log), ticket)
+                {
+                    return Err(superseded_log());
+                }
+                self.ensure_personal_gen(auth_gen)?;
+                self.publish_verified(auth_gen, staged, to)?;
+                Ok(Some(snap))
+            }
+            Fetched::Unchanged => Err(Error::new(Kind::Invalid, "a snapshot answered 304")),
+        }
     }
 
     /// The log's snapshot and its bytes; `None` before there is one.

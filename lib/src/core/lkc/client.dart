@@ -845,21 +845,30 @@ final class LkcClient {
   /// both the candidate source passphrases and the intended target locally
   /// before resealing so offline or partially completed multi-step changes
   /// (`A -> B -> C`) recover cleanly without losing track of `B`.
+  /// Awaited as a queued [changePersonalAuthPassphrase] for an account
+  /// begins.
+  @visibleForTesting
+  static Future<void> Function(String uid)? debugInPassphraseChange;
+
   Future<void> changePersonalAuthPassphrase({
     required String old,
     required String newPassphrase,
   }) async {
     if (old.isEmpty || newPassphrase.isEmpty || old == newPassphrase) return;
-    try {
-      await _ensureSession();
-    } catch (_) {}
+    // The account the change is made for, as it is now: one switched to
+    // while the session is restored is not it. None known, no account key
+    // of anyone's is sealed with [old] here.
     final uid =
         user.value?.id ??
         (_session == null || signedIn
             ? _cached(_kUser, (d) => LkcUser.fromJson(d as Map<String, dynamic>))?.id
             : null);
     if (uid == null || (_session != null && !signedIn)) return;
+    try {
+      await _ensureSession();
+    } catch (_) {}
     await _serializePassphrase(uid, () async {
+      await debugInPassphraseChange?.call(uid);
       // Always persist the recovery state for the account that initiated the
       // change so a sign-out or account switch while queued never silently
       // drops `old -> newPassphrase`. Flush immediately only if that account is

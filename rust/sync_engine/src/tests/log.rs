@@ -35,6 +35,11 @@ async fn a_delete_goes_through_and_a_later_edit_wins() {
     la.sync().await.unwrap();
     assert_eq!(a.host.value("server", "s1"), Some(json!(2)));
     assert_eq!(b.host.value("server", "s1"), Some(json!(2)));
+    // A delete read with nothing made after it is applied.
+    a.host.edit("server", "s1", None);
+    la.sync().await.unwrap();
+    lb.sync().await.unwrap();
+    assert_eq!(b.host.value("server", "s1"), None);
 }
 
 #[tokio::test]
@@ -693,4 +698,19 @@ async fn rotate_checkpoints_pending_accepted_join_before_rekey_and_aborts_on_fai
     assert_eq!(d.host.state(vec!["log.joined".into()]).await.unwrap()[0].as_deref(), Some("log-1"));
     assert_eq!(log.append_calls.load(Ordering::SeqCst), 2, "only the rotation append should be sent after checkpointing");
     assert!(log.lock().snapshot.is_some());
+}
+
+#[tokio::test]
+async fn a_snapshot_an_accepted_append_asked_for_is_written_by_the_retry() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().compact_after = 1;
+    let d = Device::new("pw");
+    let sync = d.log(&log, &file).await;
+    d.host.edit("k", "r", Some(json!(1)));
+    log.fail_persist_append.store(true, Ordering::SeqCst);
+    assert!(sync.sync().await.is_err());
+    assert!(log.lock().snapshot.is_none());
+    sync.sync().await.unwrap();
+    assert_eq!(log.append_calls.load(Ordering::SeqCst), 1, "nothing sent again");
+    assert!(log.lock().snapshot.is_some(), "the compaction asked for is not lost");
 }

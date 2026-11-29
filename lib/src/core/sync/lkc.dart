@@ -30,8 +30,12 @@ final class LkcRemoteStorage
     Future<T> Function(LkcSync sync) f,
   ) async {
     final sync = _sync ??= await client.sync(app);
+    // The account and session the call is made for: each request of it goes
+    // under that session, none under one signed in meanwhile.
+    final account = client.user.value?.id;
+    final session = sync.sessionIdentity();
     try {
-      if (client.user.value != null) {
+      if (account != null) {
         final authed = await client.ensurePersonalAuth(app);
         if (!authed &&
             (client.user.value == null ||
@@ -39,7 +43,10 @@ final class LkcRemoteStorage
           throw await client.personalAuthUnavailable();
         }
       }
-      return await f(sync);
+      if (client.user.value?.id != account) {
+        throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+      }
+      return await f(session == null ? sync : sync.pinned(identity: session));
     } on LkcSyncError catch (e) {
       if (e.kind == LkcSyncErrorKind.changed) {
         _known.remove(relativePath);

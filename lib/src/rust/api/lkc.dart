@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'team.dart';
 
-// These functions are ignored because they are not marked as `pub`: `client`, `fetched_of`
+// These functions are ignored because they are not marked as `pub`: `client`, `fetched_of`, `run`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<LkcPersonalAuth>>
@@ -136,6 +136,10 @@ abstract class LkcSync implements RustOpaqueInterface {
   /// Homebase's clock minus this one's, in milliseconds; 0 before an answer.
   PlatformInt64 offsetMs();
 
+  /// This sync, its calls made under session [identity] only: one signed in
+  /// since is refused before anything is sent.
+  LkcSync pinned({required BigInt identity});
+
   /// [from] as the log's snapshot up to [seq]. Answers its version.
   Future<String> putSnapshot({
     required PlatformInt64 seq,
@@ -149,6 +153,10 @@ abstract class LkcSync implements RustOpaqueInterface {
     String? log,
     int? limit,
   });
+
+  /// The session signed in now, `None` signed out: what [LkcSync::pinned]
+  /// takes.
+  BigInt? sessionIdentity();
 
   /// Attaches personal-space signing and rollback protection.
   void setPersonalAuth({required LkcPersonalAuth auth});

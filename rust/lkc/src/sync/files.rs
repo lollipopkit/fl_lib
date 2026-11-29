@@ -1,5 +1,9 @@
 //! An app's files: reads, conditional writes, deletes and listings.
 
+use std::fs::OpenOptions;
+
+use tokio::task::spawn_blocking;
+
 use super::*;
 
 impl<S: Store> SyncClient<S> {
@@ -124,6 +128,9 @@ impl<S: Store> SyncClient<S> {
             return (self.upload_signed(name, body, condition, None).await, false);
         };
         let res = async {
+            // Every attempt, recovery and publication included, goes under the
+            // session the write began with.
+            let session = self.call_session()?;
             let body = bytes::Bytes::from(body);
             let mode = if write_once_blob { UploadMode::Blob } else { UploadMode::File };
             let commit_key = (name.to_string(), condition.clone(), *blake3::hash(&body).as_bytes(), mode);
@@ -141,6 +148,8 @@ impl<S: Store> SyncClient<S> {
                     let _file_guard = lock.lock().await;
                     match flushed {
                         Ok(()) => {
+                            // A result kept for another session is not this one's.
+                            self.same_session(session)?;
                             enum CacheCheck {
                                 Hit(String),
                                 Replaced(u64),
@@ -154,10 +163,15 @@ impl<S: Store> SyncClient<S> {
                                         match guard.files.get(&commit_key) {
                                             Some((cur_id, _, _)) if *cur_id == entry_id => {
                                                 let (_, etag, _) = guard.files.remove(&commit_key).expect("entry present");
+                                                guard.recovered_files.insert(commit_key.clone(), (entry_id, etag.clone()));
                                                 CacheCheck::Hit(etag)
                                             }
                                             Some((cur_id, _, _)) => CacheCheck::Replaced(*cur_id),
-                                            None => CacheCheck::Gone,
+                                            // Another retry holding it recovered it first.
+                                            None => match guard.recovered_files.get(&commit_key) {
+                                                Some((id, etag)) if *id == entry_id => CacheCheck::Hit(etag.clone()),
+                                                _ => CacheCheck::Gone,
+                                            },
                                         }
                                     } else {
                                         CacheCheck::Gone
@@ -204,6 +218,7 @@ impl<S: Store> SyncClient<S> {
             }
             auth.flush_pending_versions().await?;
             self.ensure_personal_gen(auth_gen)?;
+            self.same_session(session)?;
             auth.ensure_published(&self.session, false).await?;
             self.ensure_personal_gen(auth_gen)?;
             let mut version = if write_once_blob { 1 } else { auth.next_file_version(&self.app, name).await? };
@@ -212,7 +227,7 @@ impl<S: Store> SyncClient<S> {
             loop {
                 self.ensure_personal_gen(auth_gen)?;
                 let sig = auth.sign_file(&self.app, name, version, &body).await;
-                match self.upload_signed_bytes(name, body.clone(), condition.clone(), Some(&sig), auth_gen, true).await {
+                match self.upload_signed_bytes(Origin { session, personal: Some(auth_gen) }, name, body.clone(), condition.clone(), Some(&sig)).await {
                     Ok((etag, recovery)) => {
                         let recorded = if write_once_blob {
                             auth.record_named_blob_written(&self.app, name).await
@@ -252,6 +267,7 @@ impl<S: Store> SyncClient<S> {
                     }
                     Err(e) if !republished && matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
                         self.ensure_personal_gen(auth_gen)?;
+                        self.same_session(session)?;
                         auth.ensure_published(&self.session, true).await?;
                         republished = true;
                     }
@@ -265,29 +281,26 @@ impl<S: Store> SyncClient<S> {
 
     /// [upload_bytes], signed by its writer ([sig]): a team's every write is.
     pub async fn upload_signed(&self, name: &str, body: Vec<u8>, condition: Condition, sig: Option<&WriteSig>) -> Result<String, Error> {
-        let start_gen = self.personal_generation();
-        self.upload_signed_bytes(name, bytes::Bytes::from(body), condition, sig, start_gen, false).await.map(|(etag, _)| etag)
+        let session = self.call_session()?;
+        self.upload_signed_bytes(Origin { session, personal: None }, name, bytes::Bytes::from(body), condition, sig).await.map(|(etag, _)| etag)
     }
 
     pub(super) async fn upload_signed_bytes(
         &self,
+        origin: Origin,
         name: &str,
         bytes: bytes::Bytes,
         condition: Condition,
         sig: Option<&WriteSig>,
-        expected_gen: u64,
-        track_recovery: bool,
     ) -> Result<(String, Option<FileRecoveryToken<'_>>), Error> {
+        let Origin { session: start_session, personal } = origin;
+        let track_recovery = personal.is_some();
         let path = self.file_path(name)?;
         let size = bytes.len() as u64;
         if size > MAX_BYTES {
             return Err(Error::new(Kind::TooLarge, format!("{size} bytes")));
         }
-        let start_session = self
-            .session
-            .identity()
-            .ok_or_else(|| Error::new(Kind::SignedOut, "signed out"))?;
-        let (start_gen, start_personal_attached) = if track_recovery {
+        let (start_gen, start_personal_attached) = if let Some(expected_gen) = personal {
             (expected_gen, true)
         } else {
             let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,7 +353,7 @@ impl<S: Store> SyncClient<S> {
             if slot.generation == active_gen {
                 let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                 let token = if guard.generation == active_gen {
-                    guard.files.retain(|(file_name, _, _, _), _| file_name != name);
+                    guard.drop_file(name);
                     if track_recovery {
                         guard.next_mutation_seq = guard.next_mutation_seq.wrapping_add(1);
                         let seq = guard.next_mutation_seq;
@@ -393,6 +406,13 @@ impl<S: Store> SyncClient<S> {
         self.complete_with_log_for(bound, path, id).await.map(|(etag, _)| etag)
     }
 
+    /// A write's version and the log it answers on. Written by then: a
+    /// malformed log leaves the log unknown, never the write failed.
+    pub(super) async fn written_with_log(&self, session: Option<u64>, response: reqwest::Response) -> Result<(String, Option<String>), Error> {
+        let sync_log = header_non_empty(&response, "sync-log").filter(|l| valid_log_id(l));
+        self.written_version_for(session, response).await.map(|etag| (etag, sync_log))
+    }
+
     pub(super) async fn complete_with_log_for(&self, bound: Option<(u64, u64, bool)>, path: &str, id: &str) -> Result<(String, Option<String>), Error> {
         let mut wait = Duration::from_millis(500);
         for _ in 0..COMPLETE_TRIES {
@@ -417,8 +437,7 @@ impl<S: Store> SyncClient<S> {
                 wait = (wait * 2).min(Duration::from_secs(8));
                 continue;
             }
-            let sync_log = answered_log(header_non_empty(&response, "sync-log"))?;
-            return self.written_version_for(bound.map(|(s, _, _)| s), response).await.map(|etag| (etag, sync_log));
+            return self.written_with_log(bound.map(|(s, _, _)| s), response).await;
         }
         Err(Error::new(Kind::Unreachable, "the store never showed the upload"))
     }
@@ -427,10 +446,7 @@ impl<S: Store> SyncClient<S> {
     /// when there was no such file.
     pub async fn delete(&self, name: &str, if_match: Option<&str>) -> Result<bool, Error> {
         let path = self.file_path(name)?;
-        let start_session = self
-            .session
-            .identity()
-            .ok_or_else(|| Error::new(Kind::SignedOut, "signed out"))?;
+        let start_session = self.call_session()?;
         let (start_gen, start_personal_attached) = {
             let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
             (slot.generation, slot.auth.is_some())
@@ -469,7 +485,7 @@ impl<S: Store> SyncClient<S> {
                     if slot.generation == active_gen {
                         let mut pending = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                         if pending.generation == active_gen {
-                            pending.files.retain(|(file_name, _, _, _), _| file_name != name);
+                            pending.drop_file(name);
                             pending.verified_files.remove(name);
                             pending.bump_if_tracked(name);
                         }
@@ -499,23 +515,33 @@ impl<S: Store> SyncClient<S> {
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
             return self.fetch_with(path, Target::File(to), known, |_| {}).await;
         };
-        let lock = self.dest_lock(to);
+        let (lock, to) = self.dest_lock(to);
+        let to = to.as_path();
         let _guard = lock.lock().await;
-        // A version held there stands only when verified here at or above the
-        // file's watermark (none before one is seen signed); otherwise the file
-        // is read and verified again.
-        let known = match known {
-            Some(etag) if enforce_monotonic => {
-                let floor = auth.file_version(&self.app, name).await;
-                (floor == 0 || self.verified_version(auth_gen, name, etag).is_some_and(|v| v >= floor)).then_some(etag)
-            }
+        // Where a signed answer is required, a version held there stands only
+        // when verified here at or above the file's watermark; otherwise the
+        // file is read and verified again.
+        let stands = async |etag: &str| {
+            let (floor, signed_only) = auth.file_watermark(&self.app, name).await;
+            !signed_only || self.verified_version(auth_gen, name, etag).is_some_and(|v| v >= floor)
+        };
+        let mut known = match known {
+            Some(etag) if enforce_monotonic => stands(etag).await.then_some(etag),
             other => other,
         };
         let mut part = None;
         let mut signed = None;
         let mut digest = [0u8; 32];
-        let fetched = self.fetch_with(path, Target::FileHashed(to, &mut part, &mut digest), known, |r| signed = Signed::of(r)).await?;
-        self.ensure_personal_gen(auth_gen)?;
+        let fetched = loop {
+            let fetched = self.fetch_with(path, Target::FileHashed(to, &mut part, &mut digest), known, |r| signed = Signed::of(r)).await?;
+            self.ensure_personal_gen(auth_gen)?;
+            // A watermark raised while it was asked (a read not under this
+            // lock) leaves what is held below it: read anew.
+            match (&fetched, known) {
+                (Fetched::Unchanged, Some(etag)) if enforce_monotonic && !stands(etag).await => known = None,
+                _ => break fetched,
+            }
+        };
         if let Fetched::Saved(etag) = &fetched {
             auth.verify_file_digest(&self.app, name, &digest, signed.as_ref(), enforce_monotonic).await?;
             self.ensure_personal_gen(auth_gen)?;
@@ -553,6 +579,15 @@ impl<S: Store> SyncClient<S> {
         Ok(())
     }
 
+    /// Refuses going on under a session other than [session], the one a
+    /// write began with.
+    pub(super) fn same_session(&self, session: u64) -> Result<(), Error> {
+        match self.session.identity() == Some(session) {
+            true => Ok(()),
+            false => Err(Error::new(Kind::SignedOut, "session changed during write")),
+        }
+    }
+
     /// Records [etag] as [name]'s version verified signed at [version].
     fn note_verified(&self, auth_gen: u64, name: &str, etag: &str, version: i64) {
         let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
@@ -579,7 +614,11 @@ impl<S: Store> SyncClient<S> {
             .await?;
         let status = response.status();
         if status == StatusCode::NOT_MODIFIED {
-            return Ok(Fetched::Unchanged);
+            // Only a version named can be unchanged.
+            return match known {
+                Some(_) => Ok(Fetched::Unchanged),
+                None => Err(Error::new(Kind::Invalid, "a 304 to an unconditional read")),
+            };
         }
         if status == StatusCode::NOT_FOUND {
             return Ok(Fetched::Missing);
@@ -616,9 +655,9 @@ impl<S: Store> SyncClient<S> {
         };
         match into {
             Target::File(to) => {
-                let lock = self.dest_lock(to);
+                let (lock, to) = self.dest_lock(to);
                 let _guard = lock.lock().await;
-                save(body, to).await?
+                save(body, &to).await?
             }
             Target::FileHashed(to, part, digest) => {
                 let (file, guard) = create_part(to).await?;
@@ -647,8 +686,16 @@ async fn create_part(to: &Path) -> Result<(tokio::fs::File, PartGuard), Error> {
             let _ = write!(suffix, "{b:02x}");
         }
         let path = dir.join(format!(".{base}.{suffix}.part"));
-        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
-            Ok(file) => return Ok((file, PartGuard::new(path))),
+        // Its guard is made where the file is: one created after the caller
+        // went (cancelled) goes with the answer nobody takes.
+        let created = spawn_blocking({
+            let path = path.clone();
+            move || OpenOptions::new().write(true).create_new(true).open(&path).map(|file| (file, PartGuard::new(path)))
+        })
+        .await
+        .map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", path.display())))?;
+        match created {
+            Ok((file, guard)) => return Ok((file.into(), guard)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(Error::new(Kind::Invalid, format!("{}: {e}", path.display()))),
         }

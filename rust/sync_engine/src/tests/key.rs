@@ -52,9 +52,12 @@ async fn a_changed_password_seals_the_file_again() {
 
 #[tokio::test]
 async fn keys_made_at_once_on_an_unordered_store_are_merged() {
-    // Two folders as two devices saw one before the other's write arrived.
-    let file = Arc::new(MemKeyFile::default());
+    // Two folders as two devices saw one before the other's write arrived:
+    // each made where writes are ordered, then met where they are not.
+    let seeded = Arc::new(MemKeyFile::default());
     let (a, b) = (Device::new("pw"), Device::new("pw"));
+    a.key(&seeded).await.unwrap();
+    let file = Arc::new(MemKeyFile { file: Mutex::new(seeded.file.lock().unwrap().clone()), unordered: true, ..Default::default() });
     let ka = a.key(&file).await.unwrap();
     let sealed_by_a = ka.seal(b"from a").unwrap();
     // b made its own elsewhere first.
@@ -749,7 +752,13 @@ async fn a_failed_restore_keeps_the_handle_a_concurrent_lookup_took() {
         let file = file.clone();
         async move { ring.of(Arc::new(KeyFileOf(file, "account".into())), true).await }
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while d.ring.lookups_of("account") < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the creating lookup holds the handle");
     release.notify_one();
     assert!(matches!(restore.await.unwrap(), Err(Error::KeyNotHere(_))));
     let made = creating.await.unwrap().unwrap();
@@ -858,4 +867,88 @@ async fn a_handle_a_failed_restore_unregisters_says_nothing_more() {
     assert!(b.ring.mismatch().borrow().contains("account"));
     assert!(matches!(b.ring.of(Arc::new(KeyFileOf(file.clone(), "account".into())), false).await, Err(Error::PasswordMismatch(_))));
     assert!(b.ring.mismatch().borrow().is_empty(), "no handle is left to say it of");
+}
+
+#[tokio::test]
+async fn a_rotation_below_a_floor_raised_meanwhile_is_not_sent() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let key = d.key(&file).await.unwrap();
+    let before = file.file.lock().unwrap().clone();
+    let secrets = d.secrets.clone();
+    let res = key
+        .rotate_after_check(move || {
+            Box::pin(async move {
+                *secrets.epochs.lock().unwrap().get_mut("account").unwrap() += 1;
+                Ok(())
+            })
+        })
+        .await;
+    assert!(matches!(res, Err(Error::Untrusted(_))), "{res:?}");
+    assert_eq!(*file.file.lock().unwrap(), before, "nothing written");
+    // At the floor it goes through.
+    *d.secrets.epochs.lock().unwrap().get_mut("account").unwrap() -= 1;
+    key.rotate().await.unwrap();
+}
+
+#[tokio::test]
+async fn forgetting_a_remote_drops_its_kept_identities() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    d.key(&file).await.unwrap();
+    assert!(d.secrets.kept.lock().unwrap().contains_key("account"));
+    d.ring.forget("account").await.unwrap();
+    assert!(!d.secrets.kept.lock().unwrap().contains_key("account"), "an empty store of the same id makes keys of its own");
+}
+
+#[tokio::test]
+async fn a_secret_key_stored_after_a_cached_miss_opens_the_file_at_once() {
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("pw");
+    a.key(&file).await.unwrap();
+    let sk = a.secrets.secret_key.lock().unwrap().clone().unwrap();
+    let b = Device::new("pw");
+    *b.secrets.secret_key.lock().unwrap() = None;
+    assert!(matches!(b.key(&file).await, Err(Error::SecretKeyMissing)));
+    b.ring.store_secret_key(&sk).await.unwrap();
+    b.key(&file).await.unwrap();
+    assert!(b.ring.secret_key_missing().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_cancelled_mid_check_leaves_no_handle() {
+    let file = Arc::new(MemKeyFile::default());
+    Device::new("pw").key(&file).await.unwrap();
+    let d = Device::new("other");
+    struct HeldRead {
+        inner: Arc<MemKeyFile>,
+        started: Arc<Notify>,
+    }
+    impl KeyFile for HeldRead {
+        fn id(&self) -> String {
+            "account".into()
+        }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+                Ok(self.inner.file.lock().unwrap().clone())
+            })
+        }
+        fn write(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+    let started = Arc::new(Notify::new());
+    let ring = d.ring.clone();
+    let held = Arc::new(HeldRead { inner: file.clone(), started: started.clone() });
+    let restore = tokio::spawn(async move { ring.of(held, false).await.map(drop) });
+    started.notified().await;
+    restore.abort();
+    let _ = restore.await;
+    d.ring.password_changed(Some("other".into())).await.unwrap();
+    assert!(d.secrets.pending.lock().unwrap().get("account").is_none(), "nothing kept for a remote no lookup holds");
 }

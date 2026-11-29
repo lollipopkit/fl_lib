@@ -336,41 +336,19 @@ impl<S: Store> TeamClient<S> {
     /// a reset, which every member is asked to confirm. Homebase tells the
     /// teams.
     pub async fn publish(&self, key: &AccountKey) -> Result<(), TeamError> {
-        for again in [true, false] {
-            let head = self.user_key().await?;
-            let (recipient, signing_key) = (key.recipient(), key.signing_public());
-            if head.recipient.as_deref() == Some(&recipient) && head.signing_key.as_deref() == Some(&signing_key) {
-                return Ok(());
-            }
-            let seq = head.next_seq.max(1);
-            let tail = match &head.prev_signing_key {
-                Some(k) => raw32(k, "prev_signing_key")?,
-                None => crypto::NO_KEY,
-            };
-            let message = crypto::user_key_message(key.user_id(), seq, &recipient, &key.signing_raw(), &tail);
-            // The key before signs only when it is the chain's tail.
-            let prev = key.previous.as_ref().filter(|p| p.verifying_key().to_bytes() == tail);
-            let body = serde_json::json!({
-                "seq": seq,
-                "recipient": recipient,
-                "signing_key": signing_key,
-                "self_signature": b64(&crypto::sign(key.signing(), &message)),
-                "prev_signature": prev.map(|p| b64(&crypto::sign(p, &message))),
-            });
-            match self.put_user_key(&body).await {
-                // Another device published meanwhile: read the head again.
-                Err(TeamError::Refused(r)) if again && r == "user_key_seq" => continue,
-                other => return other,
-            }
-        }
-        Err(TeamError::Refused("user_key_seq".into()))
+        self.publish_record(key, false).await
     }
+
     /// Publishes [key] on `/v2/keys` only when `/v2/keys` is empty, already
     /// matches [key], or chains cleanly from `key.previous`. Refuses to send
     /// an unchained reset (`prev_signature: None`) when a different signing
     /// key already exists on `/v2/keys`, preventing a stale device or a
     /// compromised server from breaking the account's team key chain.
     pub async fn publish_no_reset(&self, key: &AccountKey) -> Result<(), TeamError> {
+        self.publish_record(key, true).await
+    }
+
+    async fn publish_record(&self, key: &AccountKey, refuse_reset: bool) -> Result<(), TeamError> {
         for again in [true, false] {
             let head = self.user_key().await?;
             let (recipient, signing_key) = (key.recipient(), key.signing_public());
@@ -382,8 +360,9 @@ impl<S: Store> TeamClient<S> {
                 Some(k) => raw32(k, "prev_signing_key")?,
                 None => crypto::NO_KEY,
             };
+            // The key before signs only when it is the chain's tail.
             let prev = key.previous.as_ref().filter(|p| p.verifying_key().to_bytes() == tail);
-            if head.prev_signing_key.is_some() && prev.is_none() {
+            if refuse_reset && head.prev_signing_key.is_some() && prev.is_none() {
                 return Err(TeamError::Untrusted("remote signing key head differs from local account key; refusing silent reset".into()));
             }
             let message = crypto::user_key_message(key.user_id(), seq, &recipient, &key.signing_raw(), &tail);
@@ -395,6 +374,7 @@ impl<S: Store> TeamClient<S> {
                 "prev_signature": prev.map(|p| b64(&crypto::sign(p, &message))),
             });
             match self.put_user_key(&body).await {
+                // Another device published meanwhile: read the head again.
                 Err(TeamError::Refused(r)) if again && r == "user_key_seq" => continue,
                 other => return other,
             }

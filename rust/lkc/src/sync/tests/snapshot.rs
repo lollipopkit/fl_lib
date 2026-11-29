@@ -391,7 +391,7 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
     //    or evict pending commits for `a2`!
     let auth2 = Arc::new(PersonalAuth::new(key.clone(), PersonalVersions::default(), TestKeeper::new()));
     sync.set_personal(Some(auth2.clone()));
-    auth2.record_batch_written("serverbox", "a2", 1).await.unwrap();
+    auth2.record_batch_written("serverbox", "a2", 1, &sync.observer(sync.personal_generation())).await.unwrap();
     let _ = sync.read_log(0, Some("a2"), None).await.unwrap();
     let batch_key = ("idem-a2-12345678".to_string(), [7u8; 32]);
     {
@@ -435,7 +435,7 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
         let keeper = TestKeeper::new();
         let auth = Arc::new(PersonalAuth::new(key.clone(), PersonalVersions::default(), keeper.clone()));
         sync.set_personal(Some(auth.clone()));
-        auth.record_batch_written("serverbox", "a2", 6).await.unwrap();
+        auth.record_batch_written("serverbox", "a2", 6, &sync.observer(sync.personal_generation())).await.unwrap();
         assert_eq!(persisted(&keeper), (Some("a2".into()), Some(6), false), "{log:?}");
         let (recovered, resolved) = sync.flush_committed_snapshot_bytes("u1", log, 5, &snap_body).await.unwrap();
         assert!(!recovered && resolved.is_none(), "{log:?}");
@@ -519,8 +519,12 @@ async fn snapshot_flush_yields_to_a_log_observed_while_its_binding_is_saved() {
         }
         assert!(!compatible, "race at save {race_at}");
         assert_eq!(observed.as_deref(), Some("b2"), "race at save {race_at}: the live observation must be kept");
+        // Never bound to `a1` in the end, in memory or as loaded again.
+        assert_eq!(auth.signed_log_id("serverbox").await, None, "race at save {race_at}");
+        let last = keeper.saved.lock().unwrap().last().cloned().unwrap();
+        let loaded = PersonalAuth::new(AccountKey::generate("u1"), PersonalVersions::from_json(&last).unwrap(), TestKeeper::new());
+        assert_eq!(loaded.signed_log_id("serverbox").await, None, "race at save {race_at}: {last}");
         if race_at == 0 {
-            assert_eq!(auth.signed_log_id("serverbox").await, None);
             assert!(keeper.saved.lock().unwrap().iter().all(|json| !json.contains("\"a1\"")));
         }
     }
@@ -861,4 +865,33 @@ async fn a_snapshot_read_on_a_log_observed_replaced_meanwhile_is_not_taken() {
     assert_eq!(std::fs::read(&to).unwrap(), b"held", "not published");
     assert_eq!(sync.pending_commits.lock().unwrap().observed_log.as_deref(), Some("1a0b"));
     assert_ne!(auth.signed_log_id("serverbox").await.as_deref(), Some("1a0a"));
+}
+
+#[tokio::test]
+async fn a_snapshot_answered_without_its_log_leaves_what_is_there() {
+    let (_fake, sync) = homebase(|_| Response::status(200).header("ETag", "\"s1\"").header("sync-log", "log/old").header("sync-seq", "3").body("snap")).await;
+    let dir = tempdir::Dir::new();
+    let to = file(&dir, "snap", b"held");
+    assert_eq!(sync.download_snapshot(&to).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(std::fs::read(&to).unwrap(), b"held");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no staged part is left behind");
+}
+
+#[test]
+fn no_log_observed_later_stops_an_earlier_answer_binding_one() {
+    let mut pending = PendingCommits::default();
+    pending.observe("1a0a");
+    let write = pending.ticket();
+    let read = pending.ticket();
+    assert!(pending.observe_none(read), "the later read finds no log");
+    assert!(!pending.observe_at("1a0a", write), "an answer sent before binds nothing");
+    assert_eq!(pending.observed_log, None);
+    let after = pending.ticket();
+    assert!(pending.observe_at("1a0b", after));
+}
+
+#[tokio::test]
+async fn a_snapshot_written_with_a_malformed_log_still_answers_its_version() {
+    let (_fake, sync) = homebase(|_| written("s1").header("Sync-Log", "not a log!")).await;
+    assert_eq!(sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap(), "s1");
 }

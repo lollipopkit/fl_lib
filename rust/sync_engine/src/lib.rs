@@ -238,10 +238,12 @@ pub trait BlobStore: Send + Sync + 'static {
     /// The blob [name], `None` when it is gone.
     fn get_blob(&self, name: String) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
 
-    /// Like [Self::get_blob], answering `(bytes, was_signed)` and permitting an
-    /// unsigned pre-signing blob only when [retained] is given (a reference
-    /// retained by a batch or snapshot, or by this device's own content), the
-    /// bytes hold it, and the blob was never previously signed.
+    /// Like [Self::get_blob], answering `(bytes, was_signed)`. A store that
+    /// signs ([Self::signs_blobs]) permits an unsigned pre-signing blob only
+    /// when [retained] is given (a reference retained by a batch or snapshot,
+    /// or by this device's own content), the bytes hold it, and the blob was
+    /// never previously signed. This default, for a store that signs nothing,
+    /// reads a blob unbound and checks [retained] only when given.
     fn get_blob_verified(
         &self,
         name: String,

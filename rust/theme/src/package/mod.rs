@@ -103,8 +103,13 @@ fn matches_pattern(s: &str, max: usize, rest: impl Fn(char) -> bool) -> bool {
     (first.is_ascii_lowercase() || first.is_ascii_digit()) && s.len() <= max && chars.all(rest)
 }
 
-/// `^[a-z][a-z0-9]*(\.[a-z][a-zA-Z0-9]*)+$`: dotted lowercase words.
+/// `^[a-z][a-z0-9]*(\.[a-z][a-zA-Z0-9]*)+$`: dotted lowercase words, short
+/// enough that its file name (`.png`, `.svg` added) fits in 255 bytes.
 fn is_icon_key(key: &str) -> bool {
+    const MAX_ICON_KEY: usize = 251;
+    if key.len() > MAX_ICON_KEY {
+        return false;
+    }
     let mut parts = key.split('.');
     let Some(head) = parts.next() else { return false };
     let word = |w: &str, rest: &dyn Fn(char) -> bool| {

@@ -48,7 +48,6 @@ pub(super) struct SecretKeyInitState {
 
 #[derive(Default)]
 pub(super) struct KeyTable {
-    next_handle_id: u64,
     pub(super) keys: HashMap<String, Arc<SyncKey>>,
     /// Per-remote generation bumped whenever that remote's registered handle
     /// opens or is released, so a stale probe for one remote cannot be
@@ -59,15 +58,12 @@ pub(super) struct KeyTable {
     /// recovery entry into [`Self::pending_writes`], while ordinary
     /// [`KeyRing::release`] preserves recovery.
     forget_gens: HashMap<String, u64>,
-    /// Highest `handle_id` that has already committed a remote key-file write
-    /// per remote, preventing an earlier released handle's late completion from
-    /// overwriting or re-inserting stale [`Self::pending_writes`].
-    committed_handle_ids: HashMap<String, u64>,
     pub(super) next_pending_write_seq: u64,
     /// Committed remote key-file writes whose local signing watermark save has
     /// not yet completed, retained across [`KeyRing::release`] until flushed or
-    /// [`KeyRing::forget`].
-    pub(super) pending_writes: HashMap<String, PendingKeyWrite>,
+    /// [`KeyRing::forget`]. Several when stores' commits are not known to be
+    /// ordered; never an empty list.
+    pub(super) pending_writes: HashMap<String, Vec<PendingKeyWrite>>,
     /// Active LK Cloud account as last synchronized via [`KeyRing::sync_lkc_account`],
     /// alongside all LK Cloud account IDs touched here, a monotonic switch
     /// counter for account switches / sign-outs, and per-account generations so
@@ -107,13 +103,15 @@ impl KeyTable {
         *entry = entry.wrapping_add(1);
     }
 
-    pub(super) fn committed_handle_id(&self, id: &str) -> u64 {
-        self.committed_handle_ids.get(id).copied().unwrap_or(0)
-    }
-
-    pub(super) fn record_committed_handle(&mut self, id: &str, handle_id: u64) {
-        let entry = self.committed_handle_ids.entry(id.to_string()).or_insert(0);
-        *entry = (*entry).max(handle_id);
+    /// Drops [id]'s pending writes [gone] says are, the list with them when
+    /// none is left.
+    pub(super) fn drop_pending_writes(&mut self, id: &str, gone: impl Fn(&PendingKeyWrite) -> bool) {
+        if let Some(all) = self.pending_writes.get_mut(id) {
+            all.retain(|pw| !gone(pw));
+            if all.is_empty() {
+                self.pending_writes.remove(id);
+            }
+        }
     }
 
     pub(super) fn is_current(&self, id: &str, handle: &SyncKey) -> bool {
@@ -141,6 +139,9 @@ pub(super) struct RingInner {
     recheck_gen: AtomicU64,
     /// Serializes read-modify-write updates to the shared `epochs` metadata map.
     pub(super) epochs_lock: Mutex<()>,
+    /// Orders saving a remote's kept identities with [KeyRing::forget]
+    /// clearing them: a save checks the forget generation under it.
+    pub(super) kept_lock: Mutex<()>,
     /// Serializes read-modify-write updates to the shared `pending` map and
     /// coordinates outstanding `password_changed` notifications.
     pub(super) pending_lock: Mutex<PendingState>,
@@ -149,10 +150,55 @@ pub(super) struct RingInner {
     pub(super) secret_key_init: Mutex<SecretKeyInitState>,
 }
 
+/// A lookup's hold on its handle until it returns it: one that fails or is
+/// dropped mid-check (cancelled) lets go as one that failed.
+struct Lookup<'a> {
+    ring: &'a RingInner,
+    key: Arc<SyncKey>,
+    id: &'a str,
+    create: bool,
+    open: bool,
+}
+
+impl<'a> Lookup<'a> {
+    /// Hands the handle out, with the table still locked.
+    fn returned(mut self) -> std::sync::MutexGuard<'a, KeyTable> {
+        self.open = false;
+        let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
+        self.key.lookups.fetch_sub(1, Ordering::SeqCst);
+        table
+    }
+}
+
+impl Drop for Lookup<'_> {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        // A restore's lookup leaves nothing behind for a remote nothing
+        // syncs to, unless another lookup holds or returned the handle; any
+        // committed write awaiting watermark flush stays in
+        // `KeyTable::pending_writes` across lookups and releases.
+        let mut table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
+        let others = self.key.lookups.fetch_sub(1, Ordering::SeqCst) - 1;
+        if !self.create
+            && others == 0
+            && !self.key.handed_out.load(Ordering::SeqCst)
+            && table.keys.get(self.id).is_some_and(|k| Arc::ptr_eq(k, &self.key))
+            && !table.pending_writes.contains_key(self.id)
+        {
+            // What it said goes with it: nothing checks that remote now.
+            table.keys.remove(self.id);
+            table.bump_id(self.id);
+            self.ring.said_ok(self.id);
+        }
+    }
+}
+
 pub(super) const EXTERNAL_COMMIT_ID: &str = "lkc-account-key";
 
 impl RingInner {
-    fn recheck_gen(&self) -> u64 {
+    pub(super) fn recheck_gen(&self) -> u64 {
         self.recheck_gen.load(Ordering::Acquire)
     }
 
@@ -200,9 +246,17 @@ impl KeyRing {
             secret_key_missing: watch::Sender::new(BTreeSet::new()),
             recheck_gen: AtomicU64::new(0),
             epochs_lock: Mutex::new(()),
+            kept_lock: Mutex::new(()),
             pending_lock: Mutex::new(PendingState::default()),
             secret_key_init: Mutex::new(SecretKeyInitState::default()),
         }))
+    }
+
+    /// How many lookups hold [id]'s registered handle now.
+    #[cfg(test)]
+    pub(crate) fn lookups_of(&self, id: &str) -> usize {
+        let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+        table.keys.get(id).map_or(0, |k| k.lookups.load(Ordering::SeqCst))
     }
 
     /// The key files the backup password here does not open. Nothing syncs to
@@ -265,11 +319,8 @@ impl KeyRing {
                     (k.clone(), tokens)
                 }
                 None => {
-                    table.next_handle_id = table.next_handle_id.wrapping_add(1);
-                    let handle_id = table.next_handle_id;
                     let forget_gen = table.forget_gen_of(&id);
                     let key = Arc::new(SyncKey {
-                        handle_id,
                         forget_gen,
                         lkc_tokens: tokens,
                         file: StdMutex::new(file),
@@ -286,31 +337,16 @@ impl KeyRing {
                 }
             }
         };
+        let lookup = Lookup { ring: &self.0, key: key.clone(), id: &id, create, open: true };
         if let Err(e) = key.check(false, create).await {
-            // A restore's lookup leaves nothing behind for a remote nothing
-            // syncs to, unless another lookup holds or returned the handle;
-            // any committed write awaiting watermark flush stays in
-            // `KeyTable::pending_writes` across lookups and releases.
-            let mut table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-            let others = key.lookups.fetch_sub(1, Ordering::SeqCst) - 1;
-            if !create
-                && others == 0
-                && !key.handed_out.load(Ordering::SeqCst)
-                && table.keys.get(&id).is_some_and(|k| Arc::ptr_eq(k, &key))
-                && !table.pending_writes.contains_key(&id)
-            {
-                // What it said goes with it: nothing checks that remote now.
-                table.keys.remove(&id);
-                table.bump_id(&id);
-                self.0.said_ok(&id);
-            }
+            drop(lookup);
+            let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
             if start_lkc_tokens.is_some_and(|t| !table.lkc_tokens_live(&id, t)) {
                 return Err(Error::SignedOut);
             }
             return Err(e);
         }
-        let mut table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-        key.lookups.fetch_sub(1, Ordering::SeqCst);
+        let mut table = lookup.returned();
         key.handed_out.store(true, Ordering::SeqCst);
         if let Some(t) = start_lkc_tokens
             && !table.lkc_tokens_live(&id, t)
@@ -410,13 +446,19 @@ impl KeyRing {
             table.lkc_known.remove(id);
             table.keys.remove(id);
             table.pending_writes.remove(id);
-            table.committed_handle_ids.remove(id);
             table.bump_id(id);
             table.bump_forget_gen(id);
             self.0.said_ok(id);
         }
-        self.0.clear_epoch(id).await?;
-        self.0.clear_all_pending(id).await
+        // Each goes, one failing or not; the first failure is answered.
+        let kept = {
+            // A save begun before the forget finds its generation gone.
+            let _kept = self.0.kept_lock.lock().await;
+            self.0.secrets.set_kept(id.to_string(), String::new()).await
+        };
+        let epoch = self.0.clear_epoch(id).await;
+        let pending = self.0.clear_all_pending(id).await;
+        kept.and(epoch).and(pending)
     }
 
     /// Before the backup password here changes from [previous]: the files of

@@ -117,3 +117,30 @@ fn refusals_name_their_reason() {
     m["icons"]["images"]["file.py"] = json!("icons/file_rs.svg");
     assert_eq!(why(&m, &FILES), "Invalid icon path");
 }
+
+#[test]
+fn icon_files_are_told_apart_and_fit_a_file_name() {
+    let mut m = pack();
+    m["icons"] = json!({"images": {"tab.fooBar": "icons/tab_fooBar.svg", "tab.foobar": "icons/tab_foobar.svg"}});
+    let files: &[(&str, &[u8])] = &[("icons/tab_fooBar.svg", SVG_ICON.as_bytes()), ("icons/tab_foobar.svg", SVG_ICON.as_bytes())];
+    assert_eq!(why(&m, files), "Icon file names differ only by case");
+
+    let longest = format!("tab.{}", "a".repeat(247));
+    let too_long = format!("tab.{}", "a".repeat(248));
+    for (key, fits) in [(&longest, true), (&too_long, false)] {
+        let path = format!("icons/{}.svg", key.replace('.', "_"));
+        let mut m = pack();
+        m["icons"] = json!({"images": {key.as_str(): path}});
+        let res = install(&bundle(&m, &[(path.as_str(), SVG_ICON.as_bytes())]));
+        assert_eq!(res.is_ok(), fits, "{} bytes", key.len());
+    }
+
+    // Read back no more than installed.
+    let keys: Vec<String> = (0..129).map(|i| format!("\"file.e{i}\"")).collect();
+    let names: Vec<String> = (0..129).map(|i| format!("file_e{i}.svg")).collect();
+    let manifest = format!(
+        "format = 1\nid = \"example.devicons\"\nname = \"Devicons\"\nkind = \"icons\"\n[schema]\nmin = 4\nmax = 4\n[icons]\nimages = [{}]\n",
+        keys.join(", ")
+    );
+    assert_eq!(read_installed_icon_pack(&manifest, &names).unwrap_err().0, "Invalid icon keys");
+}

@@ -189,5 +189,9 @@ mod tests {
         assert_eq!(p1, a.combine_passphrase("pw"));
         assert_ne!(p1, a.combine_passphrase("pw2"));
         assert_ne!(p1, b.combine_passphrase("pw"));
+        assert_eq!(p1.as_str(), KAT_PW_1, "the v1 derivation is fixed: key files sealed with it must open");
     }
+
+    /// `b3sum --derive-key "lkc sync v1 secret-key passphrase"` of `00000002 "pw" 01×16`.
+    const KAT_PW_1: &str = "38457e5d3b3d925032e8bcb4c94702d5c3905df6438412314d2bc51cd10af7b7";
 }

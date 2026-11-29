@@ -126,6 +126,17 @@ abstract final class SyncKeyring {
     return run;
   }
 
+  /// Orders the writes to the secret key's slots (held, staged, the write
+  /// intents) the keys make through [_secrets] with an import made before
+  /// they exist: that one checks and writes with none between.
+  static Future<void> _slotLock = Future.value();
+
+  static Future<T> _withSlotLock<T>(Future<T> Function() f) {
+    final run = _slotLock.then((_) => f());
+    _slotLock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
   /// [key] as this device's secret key, entered or imported by the person;
   /// validated and normalized before either import path modifies secure
   /// storage; [recheck] after. Coordinates with Rust key-file writes across
@@ -139,51 +150,66 @@ abstract final class SyncKeyring {
     final beforeRaw = await SecureStoreProps.syncSecretKey.read(limited: false);
     final expectEmptyBefore = beforeRaw == null || beforeRaw.trim().isEmpty;
     return withSecretKeyLock(() async {
-      final currentRaw = await SecureStoreProps.syncSecretKey.read(limited: false);
-      final current = currentRaw == null || currentRaw.trim().isEmpty
-          ? null
-          : (normalizeSecretKey(currentRaw) ?? currentRaw.trim());
-      if (expectEmptyBefore && current != null && current != canonical) {
-        throw StateError('A staged secret key already committed while importing');
-      }
       if (ready) {
+        final current = await _heldSecretKey();
+        if (expectEmptyBefore && current != null && current != canonical) {
+          throw StateError('A staged secret key already committed while importing');
+        }
         await _said(() => _ring.storeSecretKey(key: canonical, expectEmptyBefore: expectEmptyBefore));
         return;
       }
-      final pending = _decoded(await _pendingProp.storage.read(key: _pendingProp.key));
-      final extIntentRaw = pending['ext-intent:lkc-account-key'];
-      if (extIntentRaw != null) {
-        String? protected;
-        if (extIntentRaw is String) {
-          final decoded = _decoded(extIntentRaw);
-          final pwd = decoded['pwd'];
-          if (pwd is String && pwd.isNotEmpty) {
-            protected = normalizeSecretKey(pwd);
-          }
-        }
-        if (protected != canonical) {
-          throw StateError('A secret key has an unresolved external write intent; refusing conflicting import');
-        }
-      }
-      final stagedRaw = await _pendingSecretKeyProp.read(limited: false);
-      final staged = stagedRaw == null || stagedRaw.trim().isEmpty
-          ? null
-          : (normalizeSecretKey(stagedRaw) ?? stagedRaw.trim());
-      final replacingDifferentKey =
-          (current != null && current != canonical) ||
-          (staged != null && staged != canonical);
-      if (replacingDifferentKey && pending.keys.any((k) => k.startsWith('intent:'))) {
-        throw StateError('A secret key has an unresolved remote write intent; refusing conflicting import');
-      }
-      if (staged != null && staged != canonical && current == null) {
-        final epochs = _decoded(_epochsProp.get());
-        if (epochs.keys.any((k) => k.startsWith('2fa:'))) {
-          throw StateError('A staged secret key has a committed remote write; refusing conflicting import');
-        }
-      }
-      await SecureStoreProps.syncSecretKey.write(canonical, limited: false);
-      await _pendingSecretKeyProp.write(null, limited: false);
+      // No keys here yet: checked against the slots as they are when written,
+      // none of the keys' writes between (they may be made meanwhile).
+      await _withSlotLock(() => _importWithoutKeys(canonical, expectEmptyBefore));
     });
+  }
+
+  static Future<String?> _heldSecretKey() async {
+    final raw = await SecureStoreProps.syncSecretKey.read(limited: false);
+    return raw == null || raw.trim().isEmpty ? null : (normalizeSecretKey(raw) ?? raw.trim());
+  }
+
+  static Future<void> _importWithoutKeys(String canonical, bool expectEmptyBefore) async {
+    final current = await _heldSecretKey();
+    if (expectEmptyBefore && current != null && current != canonical) {
+      throw StateError('A staged secret key already committed while importing');
+    }
+    final pending = _decoded(await _pendingProp.storage.read(key: _pendingProp.key));
+    final extIntentRaw = pending['ext-intent:lkc-account-key'];
+    if (extIntentRaw != null) {
+      String? protected;
+      if (extIntentRaw is String) {
+        final decoded = _decoded(extIntentRaw);
+        final pwd = decoded['pwd'];
+        if (pwd is String && pwd.isNotEmpty) {
+          protected = normalizeSecretKey(pwd);
+        }
+      }
+      if (protected != canonical) {
+        throw StateError('A secret key has an unresolved external write intent; refusing conflicting import');
+      }
+    }
+    final stagedRaw = await _pendingSecretKeyProp.read(limited: false);
+    final staged = stagedRaw == null || stagedRaw.trim().isEmpty
+        ? null
+        : (normalizeSecretKey(stagedRaw) ?? stagedRaw.trim());
+    final replacingDifferentKey =
+        (current != null && current != canonical) ||
+        (staged != null && staged != canonical);
+    if (replacingDifferentKey && pending.keys.any((k) => k.startsWith('intent:'))) {
+      throw StateError('A secret key has an unresolved remote write intent; refusing conflicting import');
+    }
+    if (staged != null && staged != canonical) {
+      // Keys made since this began may be sealing with it: asked again,
+      // the keys decide.
+      if (ready) throw StateError('A staged secret key is being committed; try again');
+      // Left by an earlier run: one a remote holds stays.
+      if (current == null && _decoded(_epochsProp.get()).keys.any((k) => k.startsWith('2fa:'))) {
+        throw StateError('A staged secret key has a committed remote write; refusing conflicting import');
+      }
+    }
+    await SecureStoreProps.syncSecretKey.write(canonical, limited: false);
+    await _pendingSecretKeyProp.write(null, limited: false);
   }
 
   /// Whether [account]'s key file on LK Cloud ([sync]'s `identity.age`) is
@@ -371,36 +397,45 @@ abstract final class SyncKeyring {
         final key = await SecureStoreProps.syncSecretKey.read(limited: false);
         return key == null || key.isEmpty ? null : key;
       }),
-      'secrets.setSecretKey' => syncReply(() async {
+      'secrets.setSecretKey' => syncReply(() => _withSlotLock(() async {
         final key = a as String;
         await SecureStoreProps.syncSecretKey.write(key, limited: false);
         secretKeyGenerated.value = key;
-      }),
-      'secrets.importSecretKey' => syncReply(() async {
+      })),
+      'secrets.importSecretKey' => syncReply(() => _withSlotLock(() async {
         final key = a as String;
         await SecureStoreProps.syncSecretKey.write(key, limited: false);
-      }),
+      })),
       'secrets.pendingSecretKey' => syncReply(() async {
         final key = await _pendingSecretKeyProp.read(limited: false);
         return key == null || key.isEmpty ? null : key;
       }),
-      'secrets.setPendingSecretKey' => syncReply(() async {
+      'secrets.setPendingSecretKey' => syncReply(() => _withSlotLock(() async {
         final key = a as String?;
-        await _pendingSecretKeyProp.write(key == null || key.isEmpty ? null : key, limited: false);
-      }),
+        final staging = key == null || key.isEmpty ? null : key;
+        // One imported since the keys looked: they look again, sealing nothing.
+        final held = await _heldSecretKey();
+        if (staging != null && held != null && held != staging) {
+          throw StateError('A secret key was imported meanwhile');
+        }
+        await _pendingSecretKeyProp.write(staging, limited: false);
+      })),
       'secrets.allowAutoGenerate' => syncReply(() async => allowAutoGenerateSecretKey?.call() ?? true),
       'secrets.kept' => syncReply(() => _kept(a as String).read(limited: false)),
-      'secrets.setKept' => syncReply(() => _kept((a as Map)['id'] as String).write(a['identities'] as String, limited: false)),
+      'secrets.setKept' => syncReply(() {
+        final ids = (a as Map)['identities'] as String;
+        return _kept(a['id'] as String).write(ids.isEmpty ? null : ids, limited: false);
+      }),
       'secrets.epochs' => syncReply(() => _decoded(_epochsProp.get())),
       'secrets.setEpochs' => syncReply(() async {
         final all = a as Map;
         all.isEmpty ? await _epochsProp.remove() : await _epochsProp.set(jsonEncode(all));
       }),
       'secrets.pending' => syncReply(() async => _decoded(await _pendingProp.storage.read(key: _pendingProp.key))),
-      'secrets.setPending' => syncReply(() {
+      'secrets.setPending' => syncReply(() => _withSlotLock(() {
         final all = a as Map;
         return _pendingProp.storage.write(key: _pendingProp.key, value: all.isEmpty ? null : jsonEncode(all));
-      }),
+      })),
       _ => Future.value(SyncReply(json: '', error: 'no such call: $method', errorKind: 'host')),
     };
   }
