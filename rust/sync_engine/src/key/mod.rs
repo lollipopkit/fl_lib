@@ -58,6 +58,14 @@ pub trait KeyFile: Send + Sync + 'static {
     /// Which keys these are in the synced keychain (`syncIdentity.<id>`).
     fn id(&self) -> String;
 
+    /// The store this reads and writes, and the session it goes under: a
+    /// lookup naming another gets a handle of its own, one already handed
+    /// out staying with the store it was opened on. Another file of the same
+    /// store (new credentials, say) takes its place in the handle.
+    fn store(&self) -> String {
+        self.id()
+    }
+
     /// The file and its version, `None` when there is none.
     fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>>;
 

@@ -29,17 +29,33 @@ fn remote(e: LkcError) -> Error {
 
 /// [LogTransport] on an app's LK Cloud sync.
 pub struct LkcLog<S: Store> {
-    pub client: Arc<SyncClient<S>>,
+    client: Arc<SyncClient<S>>,
     /// The account's id.
-    pub account: String,
-    /// The session every request goes under ([SyncClient::under_session]);
-    /// `None`: the one signed in at each.
-    pub session: Option<u64>,
+    account: String,
+    /// The session every request goes under ([SyncClient::under_session]):
+    /// once another is signed in, none is sent.
+    session: u64,
+}
+
+/// The session [client] is signed in under now.
+fn opening_session<S: Store>(client: &SyncClient<S>) -> Result<u64> {
+    client.session().identity().ok_or(Error::SignedOut)
 }
 
 impl<S: Store> LkcLog<S> {
+    /// On the session signed in now.
+    pub fn new(client: Arc<SyncClient<S>>, account: String) -> Result<Self> {
+        let session = opening_session(&client)?;
+        Ok(Self::under(client, account, session))
+    }
+
+    /// On session [session] only.
+    pub fn under(client: Arc<SyncClient<S>>, account: String, session: u64) -> Self {
+        Self { client, account, session }
+    }
+
     async fn on<T>(&self, call: impl Future<Output = T>) -> T {
-        self.client.under_session(self.session, call).await
+        self.client.under_session(Some(self.session), call).await
     }
 }
 
@@ -169,22 +185,37 @@ impl<S: Store> LogTransport for LkcLog<S> {
 /// The account's key file on LK Cloud. Writes are ordered: none read is none
 /// there.
 pub struct LkcKeyFile<S: Store> {
-    pub client: Arc<SyncClient<S>>,
+    client: Arc<SyncClient<S>>,
     /// The account's id.
-    pub account: String,
+    account: String,
     /// As [LkcLog::session].
-    pub session: Option<u64>,
+    session: u64,
 }
 
 impl<S: Store> LkcKeyFile<S> {
+    /// On the session signed in now.
+    pub fn new(client: Arc<SyncClient<S>>, account: String) -> Result<Self> {
+        let session = opening_session(&client)?;
+        Ok(Self::under(client, account, session))
+    }
+
+    /// On session [session] only.
+    pub fn under(client: Arc<SyncClient<S>>, account: String, session: u64) -> Self {
+        Self { client, account, session }
+    }
+
     async fn on<T>(&self, call: impl Future<Output = T>) -> T {
-        self.client.under_session(self.session, call).await
+        self.client.under_session(Some(self.session), call).await
     }
 }
 
 impl<S: Store> KeyFile for LkcKeyFile<S> {
     fn id(&self) -> String {
         self.account.clone()
+    }
+
+    fn store(&self) -> String {
+        format!("{}@{}", self.account, self.session)
     }
 
     fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {

@@ -7,13 +7,13 @@ impl SyncKey {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn file(&self) -> Arc<dyn KeyFile> {
+    pub(crate) fn file(&self) -> Arc<dyn KeyFile> {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Whether this handle is still its remote's, reading from [file].
+    /// Whether this handle is still its remote's, reading from [file]'s store.
     pub(super) fn reads_from(&self, file: &Arc<dyn KeyFile>) -> bool {
-        self.registered() && Arc::ptr_eq(&self.file(), file)
+        self.registered() && self.file().store() == file.store()
     }
 
     /// Whether a lookup is checking it before any returned it.
@@ -148,9 +148,11 @@ impl SyncKey {
     /// Performs a conditional key-file write, separating a committed remote PUT
     /// whose local signing watermark save failed (`Ok(Some((version, Some(detail))))`)
     /// from a CAS miss (`Ok(None)` -> HTTP 412) and uncommitted transport errors.
-    pub(super) async fn commit_key_file(&self, body: Vec<u8>, if_version: Option<String>) -> Result<Option<(String, Option<String>)>> {
+    /// To [file], the store [if_version] was read from; `Ok(None)`, as a lost
+    /// CAS, when the handle is bound to another meanwhile.
+    pub(super) async fn commit_key_file(&self, file: &Arc<dyn KeyFile>, body: Vec<u8>, if_version: Option<String>) -> Result<Option<(String, Option<String>)>> {
         let id = self.id();
-        let admitted = self.admit_write(&id)?;
+        let Some(admitted) = self.admit_write(&id, file)? else { return Ok(None) };
         self.put_key_file(id, admitted, body, if_version).await
     }
 
@@ -159,6 +161,7 @@ impl SyncKey {
     /// its CAS, kept whenever the PUT may have reached the backend.
     pub(super) async fn commit_key_file_with_intent(
         &self,
+        file: &Arc<dyn KeyFile>,
         body: Vec<u8>,
         if_version: Option<String>,
         epoch: i64,
@@ -169,8 +172,12 @@ impl SyncKey {
         self.ring.dispatching(&id, &staged.intent).await;
         // Admitted last: nothing is awaited between the check and the PUT, so
         // no account switch meanwhile sends it under another.
-        let admitted = match self.admit_write(&id) {
-            Ok(admitted) => admitted,
+        let admitted = match self.admit_write(&id, file) {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => {
+                let _ = self.ring.rollback_write_intent(&id, self.forget_gen, &staged).await;
+                return Ok(None);
+            }
             Err(e) => {
                 // A rollback that fails leaves an intent for a write that never
                 // committed: it goes once the verified epoch floor passes it.
@@ -185,16 +192,20 @@ impl SyncKey {
         res
     }
 
-    /// Whether a write may be dispatched now: the store it goes to, taken
-    /// with the check, and the pending writes it would supersede, those
-    /// committed already to that store, so a CAS that wins there lands after
-    /// them.
-    fn admit_write(&self, id: &str) -> Result<Admitted> {
+    /// Whether a write may be dispatched now to [file], the store its
+    /// version was read from, with the pending writes it would supersede,
+    /// those committed already to that store, so a CAS that wins there lands
+    /// after them. `None` when the handle is bound to another store since;
+    /// another file of the same store (a lookup meanwhile) is no change.
+    fn admit_write(&self, id: &str, file: &Arc<dyn KeyFile>) -> Result<Option<Admitted>> {
         let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
         self.writable_in(&table, id)?;
-        let file = self.file();
-        let superseded = table.pending_writes.get(id).into_iter().flatten().filter(|pw| Arc::ptr_eq(&pw.file, &file)).map(|pw| pw.seq).collect();
-        Ok(Admitted { file, superseded })
+        let store = file.store();
+        if self.file().store() != store {
+            return Ok(None);
+        }
+        let superseded = table.pending_writes.get(id).into_iter().flatten().filter(|pw| pw.file.store() == store).map(|pw| pw.seq).collect();
+        Ok(Some(Admitted { file: file.clone(), superseded }))
     }
 
     /// Sent to the store [admitted] names, even when the handle is bound to
@@ -239,7 +250,7 @@ impl SyncKey {
                         // so a higher version committed to the same store
                         // covers a lower one. Others are kept beside it.
                         let same_store_covers = |cur: &PendingKeyWrite, by: Option<i64>, of: Option<i64>| {
-                            Arc::ptr_eq(&cur.file, &file) && matches!((by, of), (Some(b), Some(o)) if b >= o)
+                            cur.file.store() == file.store() && matches!((by, of), (Some(b), Some(o)) if b >= o)
                         };
                         let covered = table.pending_writes.get(&id).into_iter().flatten().any(|cur| same_store_covers(cur, cur.sync_version, sync_version));
                         if !covered {
@@ -275,6 +286,7 @@ impl SyncKey {
     /// so the caller should re-read and retry.
     pub(super) async fn write_with_secret_key(
         &self,
+        file: &Arc<dyn KeyFile>,
         identities: &[String],
         epoch: i64,
         pwd: &str,
@@ -295,7 +307,7 @@ impl SyncKey {
             other => other?,
         };
         let body = self.sealed(identities, epoch, pwd, &sk)?;
-        let Some((version, persist_err)) = self.commit_key_file_with_intent(body, if_version, epoch, pwd).await? else {
+        let Some((version, persist_err)) = self.commit_key_file_with_intent(file, body, if_version, epoch, pwd).await? else {
             return Ok(None);
         };
         if generated {
@@ -343,6 +355,8 @@ impl SyncKey {
         F: FnOnce() -> BoxFuture<'static, Result<()>>,
     {
         let _checking = self.checking.lock().await;
+        // The store the version checked is read from: a write goes there only.
+        let file = self.file();
         // Seal with the exact `(pwd, sk)` that opened the version validated by
         // `check_locked`, keeping `epoch` and `pending` consistent even if a
         // concurrent password change occurs before sealing and PUT commit.
@@ -374,7 +388,7 @@ impl SyncKey {
             {
                 return Err(Error::Untrusted(format!("{id}: rotation below the key file epoch floor ({epoch} < {floor})")));
             }
-            let Some(res) = self.commit_key_file(self.sealed(&identities, epoch, &pwd, &sk)?, opened).await? else {
+            let Some(res) = self.commit_key_file(&file, self.sealed(&identities, epoch, &pwd, &sk)?, opened).await? else {
                 return Err(Error::Host("identity.age changed meanwhile".into()));
             };
             res

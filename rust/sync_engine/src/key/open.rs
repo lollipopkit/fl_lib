@@ -35,7 +35,7 @@ impl SyncKey {
                 }
                 let identities = if held.is_empty() { vec![generate()] } else { held };
                 let epoch = epoch.unwrap_or(0);
-                let Some((version, sk, persist_err)) = self.write_with_secret_key(&identities, epoch, pwd, None, observed.settles).await? else { continue };
+                let Some((version, sk, persist_err)) = self.write_with_secret_key(&file, &identities, epoch, pwd, None, observed.settles).await? else { continue };
                 self.use_identities(identities, true).await?;
                 if let Some(detail) = persist_err {
                     return Err(Error::Host(detail));
@@ -68,7 +68,7 @@ impl SyncKey {
                         self.lock().opened = None;
                         return Err(Error::Untrusted(format!("{id}: key file epoch rollback ({epoch} < {floor})")));
                     }
-                    if let Some(seen) = self.take(epoch, identities, version, pwd, sk, observed).await? {
+                    if let Some(seen) = self.take(&file, (epoch, version), identities, pwd, sk, observed).await? {
                         return Ok((sk.clone(), seen));
                     }
                     continue;
@@ -108,7 +108,7 @@ impl SyncKey {
                     if !use_staged {
                         continue;
                     }
-                    if let Some(seen) = self.take(epoch, identities, version, pwd, staged, observed).await? {
+                    if let Some(seen) = self.take(&file, (epoch, version), identities, pwd, staged, observed).await? {
                         return Ok((staged.clone(), seen));
                     }
                     continue;
@@ -124,7 +124,7 @@ impl SyncKey {
             {
                 let identities = self.merged(old_identities);
                 let epoch = next_epoch(&id, old_epoch)?;
-                let Some((written, sk, persist_err)) = self.write_with_secret_key(&identities, epoch, pwd, Some(version), observed.settles).await? else { continue };
+                let Some((written, sk, persist_err)) = self.write_with_secret_key(&file, &identities, epoch, pwd, Some(version), observed.settles).await? else { continue };
                 self.use_identities(identities, true).await?;
                 if let Some(detail) = persist_err {
                     return Err(Error::Host(detail));
@@ -164,7 +164,7 @@ impl SyncKey {
                             continue 'open;
                         }
                         let sealed = self.sealed(&identities, epoch, pwd, staged)?;
-                        let Some((written, persist_err)) = self.commit_key_file_with_intent(sealed, Some(version), epoch, pwd).await? else {
+                        let Some((written, persist_err)) = self.commit_key_file_with_intent(&file, sealed, Some(version), epoch, pwd).await? else {
                             continue 'open;
                         };
                         init.committed_staged = Some(staged.format().to_string());
@@ -194,7 +194,7 @@ impl SyncKey {
                     self.ring.record_committed_write(&id, self.forget_gen, old_epoch, &intent.pwd, self.settles_now(observed.settles)).await?;
                     let identities = self.merged(old_identities);
                     let epoch = next_epoch(&id, old_epoch)?;
-                    let Some((written, sk, persist_err)) = self.write_with_secret_key(&identities, epoch, pwd, Some(version), observed.settles).await? else { continue 'open };
+                    let Some((written, sk, persist_err)) = self.write_with_secret_key(&file, &identities, epoch, pwd, Some(version), observed.settles).await? else { continue 'open };
                     self.use_identities(identities, true).await?;
                     if let Some(detail) = persist_err {
                         return Err(Error::Host(detail));
@@ -225,7 +225,7 @@ impl SyncKey {
                             continue;
                         }
                         let sealed = self.sealed(&identities, epoch, pwd, staged)?;
-                        let Some((written, persist_err)) = self.commit_key_file_with_intent(sealed, Some(version), epoch, pwd).await? else {
+                        let Some((written, persist_err)) = self.commit_key_file_with_intent(&file, sealed, Some(version), epoch, pwd).await? else {
                             continue;
                         };
                         init.committed_staged = Some(staged.format().to_string());
@@ -266,7 +266,7 @@ impl SyncKey {
                 {
                     let identities = self.merged(old_identities);
                     let epoch = next_epoch(&id, old_epoch)?;
-                    let Some((written, sk, persist_err)) = self.write_with_secret_key(&identities, epoch, pwd, Some(version), observed.settles).await? else { continue };
+                    let Some((written, sk, persist_err)) = self.write_with_secret_key(&file, &identities, epoch, pwd, Some(version), observed.settles).await? else { continue };
                     self.use_identities(identities, true).await?;
                     if let Some(detail) = persist_err {
                         return Err(Error::Host(detail));
@@ -286,11 +286,6 @@ impl SyncKey {
             if sk.is_none() && self.ring.secret_key().await?.is_some() {
                 // Another remote or caller stored an active secret key while we
                 // checked; retry immediately so the body can be opened with it.
-                continue;
-            }
-            if !Arc::ptr_eq(&self.file(), &file) {
-                // Bound to another store meanwhile (signed in again, another
-                // server): that one is checked, this one's refusal not kept.
                 continue;
             }
             let missing_sk = sk.is_none();
@@ -317,7 +312,7 @@ impl SyncKey {
     /// same time, on a store that does not order writes) is written again
     /// with it, so the other devices read what it sealed; false when the file
     /// changed meanwhile.
-    pub(super) async fn take(&self, epoch: i64, remote: Vec<String>, version: String, pwd: &str, sk: &SecretKey, observed: Read) -> Result<Option<Seen>> {
+    pub(super) async fn take(&self, file: &Arc<dyn KeyFile>, (epoch, version): (i64, String), remote: Vec<String>, pwd: &str, sk: &SecretKey, observed: Read) -> Result<Option<Seen>> {
         let current = self.lock().identities.first().cloned();
         match current {
             Some(current) if !remote.contains(&current) => {
@@ -339,7 +334,7 @@ impl SyncKey {
                     if cur_sk.as_ref().map(|k| k.format()) != Some(sk.format()) {
                         return Ok(None);
                     }
-                    let Some(res) = self.commit_key_file(self.sealed(&identities, epoch, pwd, sk)?, Some(version)).await? else {
+                    let Some(res) = self.commit_key_file(file, self.sealed(&identities, epoch, pwd, sk)?, Some(version)).await? else {
                         return Ok(None);
                     };
                     res

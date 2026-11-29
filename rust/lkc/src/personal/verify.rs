@@ -164,26 +164,25 @@ impl PersonalAuth {
         };
         let mut held = self.versions.lock().await;
         let mut marked = held.data.clone();
+        // Checked also against a batch written here whose binding is not
+        // saved yet (its log's history below it stays readable, another
+        // log's does not), which is not saved as this page's.
+        let mut checked = held.checked(app, log);
         if let Some(seq) = first_signed {
             marked.mark_log_signed_at(app, log, seq);
-        }
-        // A batch written here on this log whose binding is not saved yet
-        // holds the page to it too, and is saved with it.
-        let unsaved = held.unsaved_bindings.get(app).filter(|(l, _)| log == Some(l.as_str())).map(|(_, seq)| *seq);
-        if let Some(seq) = unsaved {
-            marked.mark_log_signed_at(app, log, seq);
+            checked.mark_log_signed_at(app, log, seq);
         }
         // Checked before anything is observed: a page refused moves nothing.
-        stripped(&marked)?;
+        stripped(&checked)?;
         // Its log observed, then its binding saved, then still observed: as
         // [Self::bind_snapshot_ordered] binds a snapshot's.
-        let moving = log.filter(|_| first_signed.is_some() || unsaved.is_some());
+        let moving = log.filter(|_| first_signed.is_some());
         if let Some(l) = moving
             && !observer.commit(l)?
         {
             // A newer observation is of another log: checked against what
             // stays bound, which moves no further.
-            stripped(&held.data)?;
+            stripped(&held.checked(app, log))?;
             Self::flush(&self.keeper, &mut held).await?;
             return Ok(false);
         }
@@ -251,7 +250,7 @@ impl PersonalAuth {
             // TODO(migration): reject unsigned personal snapshots
             // unconditionally once pre-signing snapshots are replaced.
             let mut held = self.versions.lock().await;
-            if held.data.snapshot_requires_signature(app, &snapshot.log, snapshot.seq) {
+            if held.checked(app, Some(&snapshot.log)).snapshot_requires_signature(app, &snapshot.log, snapshot.seq) {
                 return Err(untrusted(format!("{what}: server stripped signature")));
             }
             return Self::flush(&self.keeper, &mut held).await;

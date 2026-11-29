@@ -9,6 +9,7 @@ use flutter_rust_bridge::{BaseAsyncRuntime, DartFnFuture, frb};
 use fl_lkc::personal::{PersonalAuth, PersonalVersions};
 use fl_lkc::sync::{Condition, Error as SyncFailure, Fetched, Kind, LogRead, SyncClient};
 use fl_lkc::{Client, Session, Store, Stored, Tokens};
+use fl_sync_engine::Error as SyncEngineFailure;
 use tokio::sync::watch;
 
 use crate::api::team::LkcAccountKey;
@@ -354,14 +355,20 @@ impl LkcSync {
         Self { client: self.client.clone(), listening: self.listening.clone(), pinned: Some(identity) }
     }
 
+    /// Whether this is unpinned, or pinned to the session signed in now.
+    fn current(&self) -> bool {
+        self.pinned.is_none_or(|identity| self.client.session().identity() == Some(identity))
+    }
+
     async fn run<T>(&self, call: impl Future<Output = Result<T, SyncFailure>>) -> Result<T, SyncFailure> {
         self.client.under_session(self.pinned, call).await
     }
 
-    /// What the engine on this sync goes under ([LkcSync::pinned]).
+    /// The session an engine on this sync goes under: the one it is pinned
+    /// to ([LkcSync::pinned]), else the one signed in now.
     #[frb(ignore)]
-    pub(crate) fn pinned_session(&self) -> Option<u64> {
-        self.pinned
+    pub(crate) fn opening_session(&self) -> Result<u64, SyncEngineFailure> {
+        self.pinned.or_else(|| self.client.session().identity()).ok_or(SyncEngineFailure::SignedOut)
     }
 
     /// Attaches personal-space signing and rollback protection.
@@ -469,24 +476,42 @@ impl LkcSync {
     /// [LkcSync::listen], which takes the place of this one.
     #[frb(sync)]
     pub fn listen(&self, sink: StreamSink<LkcSyncEvent>) {
+        // A copy pinned to a session over leaves the listening of the one
+        // signed in alone; its stream ends at once.
+        if !self.current() {
+            return;
+        }
         let (stop, stopped) = watch::channel(false);
         if let Some(previous) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).replace(stop) {
             let _ = previous.send(true);
         }
         // On the bridge's runtime by name: a sync call runs on Dart's thread,
         // where no runtime is current for `tokio::spawn`.
-        // Pinned, every connection is made under that session: the stream
-        // ends once it is signed out instead of listening as another.
+        // Pinned, every connection is made under that session, and the stream
+        // ends once it is over, idle or not, instead of listening as another.
         let client = self.client.clone();
         let pinned = self.pinned;
-        FLUTTER_RUST_BRIDGE_HANDLER
-            .async_runtime()
-            .spawn(async move { client.under_session(pinned, crate::lkc_bridge::forward(client.clone(), sink, stopped)).await });
+        FLUTTER_RUST_BRIDGE_HANDLER.async_runtime().spawn(async move {
+            let forward = client.under_session(pinned, crate::lkc_bridge::forward(client.clone(), sink, stopped));
+            match pinned {
+                Some(identity) => {
+                    let session = client.session().clone();
+                    tokio::select! {
+                        () = forward => {}
+                        () = session.ended(identity) => {}
+                    }
+                }
+                None => forward.await,
+            }
+        });
     }
 
     /// Closes the connection [LkcSync::listen] holds.
     #[frb(sync)]
     pub fn stop_listening(&self) {
+        if !self.current() {
+            return;
+        }
         if let Some(stop) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = stop.send(true);
         }
@@ -496,8 +521,10 @@ impl LkcSync {
 impl Drop for LkcSync {
     fn drop(&mut self) {
         // The last of it and its pinned copies.
-        if Arc::strong_count(&self.listening) == 1 {
-            self.stop_listening();
+        if Arc::strong_count(&self.listening) == 1
+            && let Some(stop) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = stop.send(true);
         }
     }
 }

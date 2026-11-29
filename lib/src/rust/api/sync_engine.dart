@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bridge`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Log`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `eq`, `fmt`, `fmt`, `from`
 
 /// Generates a fresh 128-bit client-side secret key (`S1-XXXXX-…`).
 String generateSecretKey() =>
@@ -179,6 +179,8 @@ abstract class SyncLogEngine implements RustOpaqueInterface {
 
   /// [host] answers the host's calls; [lkc] is the app's LK Cloud sync,
   /// [key] its account's.
+  /// On the session [lkc] is pinned to, else the one signed in now: its
+  /// requests are not sent once another is. Refused signed out.
   factory SyncLogEngine({
     required LkcSync lkc,
     required SyncKeyHandle key,

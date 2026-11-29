@@ -287,6 +287,8 @@ final class LkcClient {
   }
 
   /// The account key kept here goes; one other devices read stays.
+  /// Hidden here only while a copy stays there (or may: it could not be
+  /// read), so one another device writes later is read.
   static Future<void> _clearAccountKeyHere(String uid) async {
     if (await _accountKeyProp(uid).removeHere()) {
       await _accountKeyHiddenProp(uid).write('1', limited: false);

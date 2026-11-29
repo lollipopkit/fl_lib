@@ -143,7 +143,7 @@ impl<S: Store> SyncClient<S> {
             if expected_id.is_some() {
                 for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                     let Some(entry_id) = expected_id else { break };
-                    let flushed = auth.flush_pending_versions(&self.observer(auth_gen)).await;
+                    let flushed = auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await;
                     let lock = self.file_lock(name);
                     let _file_guard = lock.lock().await;
                     match flushed {
@@ -216,7 +216,7 @@ impl<S: Store> SyncClient<S> {
                 }
                 self.ensure_personal_gen(auth_gen)?;
             }
-            auth.flush_pending_versions(&self.observer(auth_gen)).await?;
+            auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
             self.ensure_personal_gen(auth_gen)?;
             self.same_session(session)?;
             auth.ensure_published(&self.session, session, false).await?;

@@ -8,6 +8,10 @@ tokio::task_local! {
     static PINNED_SESSION: u64;
 }
 
+/// The session a response's request was sent under.
+#[derive(Clone, Copy)]
+struct SentUnder(u64);
+
 impl<S: Store> SyncClient<S> {
     /// The session a call goes under: the one it is pinned to
     /// ([Self::under_session]), refused once another is signed in; else the
@@ -54,6 +58,8 @@ impl<S: Store> SyncClient<S> {
         response: reqwest::Response,
         max: usize,
     ) -> Result<T, Error> {
+        // A refusal ends the session the request was sent under only.
+        let expected_session = expected_session.or_else(|| response.extensions().get::<SentUnder>().map(|s| s.0));
         let status = response.status();
         if !status.is_success() {
             return Err(refusal(response).await);
@@ -97,28 +103,38 @@ impl<S: Store> SyncClient<S> {
         {
             return Err(Error::new(Kind::SignedOut, "session changed during request"));
         }
-        let bound = bound.or(pinned.map(|s| (s, 0, false)));
+        // The personal auth a write was admitted under, signed or not: one
+        // attached, detached or replaced while it waits is not sent under.
+        let admitted_personal = bound.map(|(_, generation, _)| generation);
+        // Every request goes under one session, its answer read as that one's.
+        let session = match bound.map(|(s, _, _)| s).or(pinned) {
+            Some(s) => s,
+            None => self.session.identity().ok_or_else(|| Error::new(Kind::SignedOut, "signed out"))?,
+        };
+        let personal_changed = || admitted_personal.is_some_and(|g| self.personal_generation() != g);
         let client = self.session.client();
         let url = client.api_url(path);
         let mut again = true;
         loop {
-            if let Some((expected_session, expected_personal_gen, personal_was_attached)) = bound
-                && (self.session.identity() != Some(expected_session)
-                    || (personal_was_attached && self.personal_generation() != expected_personal_gen))
-            {
+            if self.session.identity() != Some(session) {
                 return Err(Error::new(Kind::SignedOut, "session changed during request"));
             }
-            let token_res = match bound {
-                Some((expected_session, _, _)) => self.session.access_token_for(expected_session).await,
-                None => self.session.access_token().await,
-            };
-            let token = token_res.map_err(|e| match e.failure {
+            if personal_changed() {
+                return Err(Error::new(Kind::SignedOut, "personal signing auth changed during request"));
+            }
+            #[cfg(test)]
+            {
+                let hook = self.before_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some((reached, release)) = hook {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            }
+            let token = self.session.access_token_for(session).await.map_err(|e| match e.failure {
                 Failure::Rejected => Error::new(Kind::SignedOut, e.detail),
                 _ => Error::new(Kind::Unreachable, e.detail),
             })?;
-            if let Some((_, expected_personal_gen, true)) = bound
-                && self.personal_generation() != expected_personal_gen
-            {
+            if personal_changed() {
                 return Err(Error::new(Kind::SignedOut, "personal signing auth changed during request"));
             }
             let mut request = build(client.transfer().request(method.clone(), &url).bearer_auth(token));
@@ -127,7 +143,8 @@ impl<S: Store> SyncClient<S> {
             }
             let retryable = method != Method::POST || request.try_clone().and_then(|r| r.build().ok()).is_some_and(|r| r.headers().contains_key("idempotency-key"));
             let sent = now_ms();
-            let response = request.send().await.map_err(|e| Error::new(Kind::Unreachable, unreachable(&url, e).detail))?;
+            let mut response = request.send().await.map_err(|e| Error::new(Kind::Unreachable, unreachable(&url, e).detail))?;
+            response.extensions_mut().insert(SentUnder(session));
             self.clock.record(sent, now_ms(), &response);
             let wait = (response.status() == StatusCode::SERVICE_UNAVAILABLE)
                 .then(|| response.headers().get(header::RETRY_AFTER)?.to_str().ok()?.parse::<u64>().ok())

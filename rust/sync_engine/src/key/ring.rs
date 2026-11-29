@@ -315,7 +315,10 @@ impl KeyRing {
             };
             // A handle made under other LK Cloud account tokens (or none) is
             // replaced, so every write through the returned one checks these.
-            match table.keys.get(&id).filter(|k| k.lkc_tokens == tokens) {
+            // Another store or session gets a handle of its own: one handed
+            // out keeps the store it was opened on, and nothing it checked
+            // or opened stands for another.
+            match table.keys.get(&id).filter(|k| k.lkc_tokens == tokens && k.file().store() == file.store()) {
                 Some(k) => {
                     *k.file.lock().unwrap_or_else(|e| e.into_inner()) = file;
                     k.lookups.fetch_add(1, Ordering::SeqCst);

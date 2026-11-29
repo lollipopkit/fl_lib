@@ -126,7 +126,7 @@ impl SyncKeys {
     /// The key of [account] on LK Cloud ([lkc]'s `identity.age`). Without
     /// [create], none is made where there is none.
     pub async fn of_lkc(&self, lkc: &LkcSync, account: String, create: bool) -> R<SyncKeyHandle> {
-        let file: Arc<dyn KeyFile> = Arc::new(LkcKeyFile { client: lkc.client(), account, session: lkc.pinned_session() });
+        let file: Arc<dyn KeyFile> = Arc::new(LkcKeyFile::under(lkc.client(), account, lkc.opening_session()?));
         Ok(SyncKeyHandle(self.0.of_lkc(file, create).await?))
     }
 
@@ -194,7 +194,7 @@ impl SyncKeys {
         expected_switch_gen: u64,
         expected_id_gen: u64,
     ) -> R<bool> {
-        let file: Arc<dyn KeyFile> = Arc::new(LkcKeyFile { client: lkc.client(), account, session: lkc.pinned_session() });
+        let file: Arc<dyn KeyFile> = Arc::new(LkcKeyFile::under(lkc.client(), account, lkc.opening_session()?));
         Ok(self
             .0
             .lkc_sealed_with_secret_key(file, expected_switch_gen, expected_id_gen)
@@ -313,10 +313,12 @@ pub struct SyncLogEngine(Log);
 impl SyncLogEngine {
     /// [host] answers the host's calls; [lkc] is the app's LK Cloud sync,
     /// [key] its account's.
+    /// On the session [lkc] is pinned to, else the one signed in now: its
+    /// requests are not sent once another is. Refused signed out.
     #[frb(sync)]
-    pub fn new(lkc: &LkcSync, key: &SyncKeyHandle, host: impl Fn(String, String, Option<Vec<u8>>) -> DartFnFuture<SyncReply> + Send + Sync + 'static) -> SyncLogEngine {
-        let log = LkcLog { client: lkc.client(), account: key.0.id(), session: lkc.pinned_session() };
-        Self(Log::Lkc(LogSync::new(Arc::new(DartHost(bridge(host))), Arc::new(log), key.0.clone())))
+    pub fn new(lkc: &LkcSync, key: &SyncKeyHandle, host: impl Fn(String, String, Option<Vec<u8>>) -> DartFnFuture<SyncReply> + Send + Sync + 'static) -> R<SyncLogEngine> {
+        let log = LkcLog::under(lkc.client(), key.0.id(), lkc.opening_session()?);
+        Ok(Self(Log::Lkc(LogSync::new(Arc::new(DartHost(bridge(host))), Arc::new(log), key.0.clone()))))
     }
 
     /// On a log [host] keeps too (`log.*`, its blobs `files.*`).

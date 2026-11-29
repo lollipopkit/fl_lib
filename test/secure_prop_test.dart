@@ -102,6 +102,11 @@ void main() {
     expect(await prop.removeHere(), isFalse, reason: 'none stays');
     expect(local.values, isEmpty);
 
+    // Unknown there: kept hidden, as if it stayed.
+    synced.failReads = true;
+    expect(await prop.removeHere(), isTrue);
+    synced.failReads = false;
+
     SecureProp.legacyApart = false;
     synced.values['pwd'] = 'one store';
     expect(await prop.removeHere(), isFalse);

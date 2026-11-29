@@ -106,7 +106,7 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
     assert_eq!(auth.verify_snapshot_digest_for_detached("serverbox", &snap, &digest(b"snap"), &observer).await.unwrap_err().kind, Kind::Invalid);
     assert!(observer.saved_at_commit.lock().unwrap().is_none(), "observer asked before the marker was saved");
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions(&observer).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     assert!(saved(&keeper).signed_snapshots.contains("serverbox"));
 
     // Accepted: nothing bound to the log is on disk when the observer
@@ -118,7 +118,7 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
     assert!(!at_commit.contains("log-a"), "{at_commit}");
     assert_eq!(auth.signed_log_id("serverbox").await, None);
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions(&observer).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     assert!(!keeper.saved.lock().unwrap().contains("log-a"));
 
     // Retried while still observed: the binding is persisted.
@@ -156,7 +156,7 @@ async fn failed_binding_save_is_retried_against_the_observed_log() {
     let accept = TestObserver::new(true, &keeper);
     assert_eq!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &accept).await.unwrap_err().kind, Kind::Invalid);
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions(&accept).await.unwrap();
+    auth.flush_pending_versions("serverbox", &accept).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await, None);
 
     // Log B superseded A before the retry: the marker stays, A is never persisted.
@@ -678,7 +678,7 @@ async fn a_binding_saved_for_a_log_superseded_meanwhile_is_not_loaded_back() {
     assert_eq!(v.log_signed_from("serverbox"), Some(2), "{v:?}");
     // Saved again, the stage goes.
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions(&TestObserver::new(true, &keeper)).await.unwrap();
+    auth.flush_pending_versions("serverbox", &TestObserver::new(true, &keeper)).await.unwrap();
     assert!(!keeper.saved.lock().unwrap().contains("staged"));
 }
 
@@ -695,7 +695,7 @@ async fn an_unsaved_batch_binding_is_kept_apart_until_saved_on_its_log() {
     auth.record_snapshot_seen("serverbox").await.unwrap();
     assert!(!keeper.saved.lock().unwrap().contains("log-a"));
     // Saved while log A is still the one observed.
-    auth.flush_pending_versions(&observer).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-a"));
     let v = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
     assert_eq!(v.log_signed_from("serverbox"), Some(5));
@@ -707,9 +707,52 @@ async fn an_unsaved_batch_binding_is_kept_apart_until_saved_on_its_log() {
     assert!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.is_err());
     keeper.fail.store(false, Ordering::SeqCst);
     *observer.observed.lock().unwrap() = Some("log-b".into());
-    auth.flush_pending_versions(&observer).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     *observer.observed.lock().unwrap() = Some("log-a".into());
-    auth.flush_pending_versions(&observer).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await, None);
     assert!(!keeper.saved.lock().unwrap().contains("log-a"));
+}
+
+#[tokio::test]
+async fn an_unsaved_batch_binding_holds_unsigned_answers_without_being_accepted() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key);
+    let observer = TestObserver::new(true, &keeper);
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.is_err());
+    keeper.fail.store(false, Ordering::SeqCst);
+    let unsigned = |seq| Batch { seq, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
+    // Its log's history below it stays readable.
+    assert!(auth.verify_batches_observed("serverbox", Some("log-a"), &[unsigned(3)], &observer).await.unwrap());
+    // Past it, or on another log, unsigned is refused.
+    assert_eq!(auth.verify_batches_observed("serverbox", Some("log-a"), &[unsigned(6)], &observer).await.unwrap_err().kind, Kind::Untrusted);
+    assert_eq!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned(1)], &observer).await.unwrap_err().kind, Kind::Untrusted);
+    let snapshot = Snapshot { log: "log-b".into(), seq: 1, signed: None };
+    assert_eq!(auth.verify_snapshot_digest("serverbox", &snapshot, &digest(b"s")).await.unwrap_err().kind, Kind::Untrusted);
+    // None of it accepted as the binding.
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+    assert!(!keeper.saved.lock().unwrap().contains("log-a"));
+
+    // Another app's flush leaves it to its own observer.
+    let elsewhere = TestObserver::new(true, &keeper);
+    *elsewhere.observed.lock().unwrap() = Some("log-other".into());
+    auth.flush_pending_versions("gptbox", &elsewhere).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-a"));
+}
+
+#[tokio::test]
+async fn an_unsaved_batch_binding_holds_nothing_once_another_log_is_bound() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key.clone());
+    let observer = TestObserver::new(true, &keeper);
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.is_err());
+    keeper.fail.store(false, Ordering::SeqCst);
+    // The log is made anew: B is bound from seq 4.
+    let on_b = signed_snapshot(&auth, &key, "log-b", 4, b"b").await;
+    auth.verify_snapshot_digest("serverbox", &on_b, &digest(b"b")).await.unwrap();
+    let unsigned = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
+    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.is_ok(), "B's history below its floor stays readable");
 }

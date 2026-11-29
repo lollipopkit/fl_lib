@@ -12,6 +12,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::{Client, Error, Failure, Tokens, now_ms};
 
@@ -58,6 +59,8 @@ pub struct Session<S: Store> {
     client: Arc<Client>,
     store: S,
     tokens: Mutex<(u64, Option<Tokens>)>,
+    /// Told each time a session begins or ends ([Self::ended]).
+    replaced: watch::Sender<()>,
     /// Held across a refresh, and by everything that replaces the tokens.
     refreshing: tokio::sync::Mutex<()>,
 }
@@ -79,7 +82,13 @@ impl<S: Store> Session<S> {
             None => None,
         };
         let generation = u64::from(tokens.is_some());
-        Self { client, store, tokens: Mutex::new((generation, tokens)), refreshing: tokio::sync::Mutex::new(()) }
+        Self {
+            client,
+            store,
+            tokens: Mutex::new((generation, tokens)),
+            replaced: watch::Sender::new(()),
+            refreshing: tokio::sync::Mutex::new(()),
+        }
     }
 
     pub fn client(&self) -> &Arc<Client> {
@@ -103,9 +112,22 @@ impl<S: Store> Session<S> {
     }
 
     fn replace_session(&self, tokens: Option<Tokens>) {
-        let mut state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = state.0.wrapping_add(1);
-        state.1 = tokens;
+        {
+            let mut state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = state.0.wrapping_add(1);
+            state.1 = tokens;
+        }
+        self.replaced.send_replace(());
+    }
+
+    /// Once session [identity] is over: signed out, or another signed in.
+    pub async fn ended(&self, identity: u64) {
+        let mut replaced = self.replaced.subscribe();
+        while self.identity() == Some(identity) {
+            if replaced.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     fn set_refreshed(&self, tokens: Tokens) {

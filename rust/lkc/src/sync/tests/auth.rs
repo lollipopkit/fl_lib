@@ -660,3 +660,49 @@ async fn a_write_begun_unsigned_is_not_sent_once_signing_is_attached() {
     }
     assert!(fake.requests(&format!("/v2/sync/serverbox/{NAME}")).is_empty(), "nothing sent unsigned");
 }
+
+#[tokio::test]
+async fn an_unsigned_write_waiting_for_its_token_is_not_sent_once_signing_is_attached() {
+    let (fake, sync) = homebase(|_| Response::status(204).header("ETag", "\"e1\"")).await;
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *sync.before_token.lock().unwrap() = Some((reached.clone(), release.clone()));
+    let s = sync.clone();
+    let mut write = tokio::spawn(async move { s.upload_bytes(NAME, b"x".to_vec(), Condition::Absent).await });
+    reach("the write at its token", &reached, &mut write).await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(AccountKey::generate("u1"), PersonalVersions::default(), TestKeeper::new()))));
+    release.notify_one();
+    assert_eq!(write.await.unwrap().unwrap_err().kind, Kind::SignedOut);
+    assert!(fake.requests(&format!("/v2/sync/serverbox/{NAME}")).is_empty(), "nothing sent unsigned");
+
+    // Unchanged meanwhile, it goes.
+    sync.set_personal(None);
+    let s = sync.clone();
+    let mut write = tokio::spawn(async move { s.upload_bytes(NAME, b"x".to_vec(), Condition::Absent).await });
+    reach("the write at its token", &reached, &mut write).await;
+    release.notify_one();
+    assert_eq!(write.await.unwrap().unwrap(), "e1");
+}
+
+#[tokio::test]
+async fn a_late_refusal_of_an_unpinned_read_ends_only_its_own_session() {
+    let started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(StdMutex::new(Some(release_rx)));
+    let (_fake, sync) = homebase({
+        let (started, hold) = (started.clone(), hold.clone());
+        move |_| {
+            started.notify_one();
+            let rx = hold.lock().unwrap().take().expect("hold receiver");
+            Response::json(200, json!({ "code": 2 })).hold(rx)
+        }
+    })
+    .await;
+    let s = sync.clone();
+    let mut list = tokio::spawn(async move { s.list().await.map(drop) });
+    reach("the list at homebase", &started, &mut list).await;
+    sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+    let signed_in = sync.session().identity();
+    let _ = release_tx.send(());
+    assert_eq!(list.await.unwrap().unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(sync.session().identity(), signed_in, "the session signed in since stays");
+}

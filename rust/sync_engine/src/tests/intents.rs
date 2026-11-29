@@ -305,16 +305,22 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
     struct PersistFailThenOkKeyFile {
         inner: Arc<MemKeyFile>,
         fail: AtomicBool,
+        puts: AtomicU64,
     }
     impl KeyFile for PersistFailThenOkKeyFile {
         fn id(&self) -> String {
             "remote-1".into()
+        }
+        // Another store of the remote's: its pending write is its own.
+        fn store(&self) -> String {
+            "remote-1@replacement".into()
         }
         fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
             Box::pin(async { Ok(self.inner.file.lock().unwrap().clone()) })
         }
         fn write(&self, body: Vec<u8>, _if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
             Box::pin(async move {
+                self.puts.fetch_add(1, Ordering::SeqCst);
                 *self.inner.file.lock().unwrap() = Some((body, "v-new".into()));
                 if self.fail.load(Ordering::SeqCst) {
                     return Err(Error::KeyFilePersistFailed {
@@ -365,7 +371,7 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
 
     d.ring.release("remote-1");
     let mem = Arc::new(MemKeyFile::default());
-    let replacement_kf = Arc::new(PersistFailThenOkKeyFile { inner: mem, fail: AtomicBool::new(true) });
+    let replacement_kf = Arc::new(PersistFailThenOkKeyFile { inner: mem, fail: AtomicBool::new(true), puts: AtomicU64::new(0) });
     assert!(matches!(d.ring.of(replacement_kf.clone(), true).await, Err(Error::Host(_))));
     assert!(d.ring.store_secret_key(&other_b).await.is_err());
 
@@ -503,6 +509,7 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
     let h_new_kf = Arc::new(PersistFailThenOkKeyFile {
         inner: Arc::new(MemKeyFile::default()),
         fail: AtomicBool::new(false),
+        puts: AtomicU64::new(0),
     });
     struct RenamedKeyFile(Arc<PersistFailThenOkKeyFile>);
     impl KeyFile for RenamedKeyFile {
@@ -530,10 +537,10 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
 
     // Recovered through the store it committed to, with its version, and
     // not sent again.
-    let puts = h_old_kf.puts.load(Ordering::SeqCst);
-    d.ring.of(Arc::new(RenamedKeyFile(h_new_kf)), true).await.unwrap();
+    let puts = (h_old_kf.puts.load(Ordering::SeqCst), h_new_kf.puts.load(Ordering::SeqCst));
+    d.ring.of(Arc::new(RenamedKeyFile(h_new_kf.clone())), true).await.unwrap();
     assert_eq!(*h_old_kf.flushed.lock().unwrap(), vec![("v-stale".to_string(), Some(1))]);
-    assert_eq!(h_old_kf.puts.load(Ordering::SeqCst), puts, "no second PUT");
+    assert_eq!((h_old_kf.puts.load(Ordering::SeqCst), h_new_kf.puts.load(Ordering::SeqCst)), puts, "no PUT through either store");
     d.ring.store_secret_key(&other_c).await.unwrap();
 }
 

@@ -27,9 +27,9 @@
 
 // Section: imports
 
-use crate::api::sync_engine::*;
+use crate::api::lkc::*;
 use crate::api::team::*;
-use crate::api::lkc::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
+use crate::api::sync_engine::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
 use flutter_rust_bridge::for_generated::{Lockable, transform_result_dco, Lifetimeable};
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, WriteBytesExt, ReadBytesExt};
 
@@ -2071,7 +2071,7 @@ let api_host = decode_DartFn_Inputs_String_String_opt_list_prim_u_8_strict_Outpu
             let api_lkc = <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<LkcSync>>>::sse_decode(&mut deserializer);
 let api_key = <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SyncKeyHandle>>>::sse_decode(&mut deserializer);
 let api_host = decode_DartFn_Inputs_String_String_opt_list_prim_u_8_strict_Output_sync_reply_AnyhowException(<flutter_rust_bridge::DartOpaque>::sse_decode(&mut deserializer));deserializer.end();
-                transform_result_sse::<_, ()>((move || {
+                transform_result_sse::<_, crate::api::sync_engine::SyncEngineError>((move || {
                     let mut api_lkc_guard = None;
 let mut api_key_guard = None;
 let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_lkc, 0, false), flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_key, 1, false)]);
@@ -2084,7 +2084,7 @@ let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decod
         }
         let api_lkc_guard = api_lkc_guard.unwrap();
 let api_key_guard = api_key_guard.unwrap();
- let output_ok = Ok::<_, ()>(crate::api::sync_engine::SyncLogEngine::new(&*api_lkc_guard, &*api_key_guard, api_host))?;   std::result::Result::Ok(output_ok)
+ let output_ok = crate::api::sync_engine::SyncLogEngine::new(&*api_lkc_guard, &*api_key_guard, api_host)?;   std::result::Result::Ok(output_ok)
                 })()) })
             }fn wire__crate__api__sync_engine__SyncLogEngine_on_dart_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
                 FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "SyncLogEngine_on_dart", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
@@ -5095,9 +5095,9 @@ crate::api::sync_engine::SyncEngineErrorKind::SignedOut => { 11 }
 
 // Section: imports
 
-use crate::api::sync_engine::*;
+use crate::api::lkc::*;
 use crate::api::team::*;
-use crate::api::lkc::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
+use crate::api::sync_engine::*;use flutter_rust_bridge::{Handler, IntoIntoDart};
 use flutter_rust_bridge::for_generated::{Lockable, transform_result_dco, Lifetimeable};
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, WriteBytesExt, ReadBytesExt};use super::*;
 

@@ -1,6 +1,7 @@
 //! Snapshots and blobs: recovery, sweeps, and what binds a blob.
 
 use super::*;
+use crate::lkc::LkcLog;
 
 /// Whether saved personal versions record a signed snapshot of `serverbox`.
 fn snapshot_signed(versions: &Value) -> bool {
@@ -156,7 +157,7 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
     let key = d.key(&file).await.unwrap();
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
 
-    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into(), session: None });
+    let transport = Arc::new(LkcLog::new(sync_client, "u1".into()).unwrap());
     let log_sync = LogSync::new(d.host.clone(), transport, key);
 
     // 1. Append commits seq 1 (compact=true) -> snapshot PUT commits remotely,
@@ -437,7 +438,7 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     sync_client.set_personal(Some(auth));
 
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
-    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into(), session: None });
+    let transport = Arc::new(LkcLog::new(sync_client, "u1".into()).unwrap());
     let log_sync = LogSync::new(d.host.clone(), transport, key);
 
     // 1. Snapshot at seq 1 commits remotely, local save fails -> deferred.

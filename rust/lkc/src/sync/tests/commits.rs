@@ -622,3 +622,67 @@ async fn flush_committed_file_installs_watermark_into_replacement_auth_on_rebind
     let saved: serde_json::Value = serde_json::from_str(&keeper2.saved.lock().unwrap()).unwrap();
     assert_eq!(saved["files"]["serverbox/identity.age"], json!(2));
 }
+
+#[tokio::test]
+async fn an_append_receipt_survives_failed_flushes_while_its_log_is_observed() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(sync.append(KEY, b"b1".to_vec()).await.unwrap_err().committed.is_some());
+    // Saved again in vain: the receipt stays, its log still the one observed.
+    assert!(sync.append(KEY, b"b1".to_vec()).await.unwrap_err().committed.is_some());
+    keeper.fail.store(false, Ordering::SeqCst);
+    assert_eq!(sync.append(KEY, b"b1".to_vec()).await.unwrap().seq, 1);
+    assert_eq!(fake.requests("/v2/sync/serverbox/log").iter().filter(|r| r.method == "POST").count(), 1, "never sent again");
+}
+
+#[tokio::test]
+async fn a_snapshot_on_a_new_log_whose_binding_failed_is_not_sent_again() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        ("PUT", "/v2/sync/serverbox/snapshot") => written("s-committed").header("Sync-Log", "7a2b"),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    sync.append(KEY, b"b1".to_vec()).await.unwrap();
+    // Committed on a log made anew; its binding is not saved.
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    keeper.fail.store(false, Ordering::SeqCst);
+    assert_eq!(sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap(), "s-committed");
+    assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 1, "never sent again");
+}
+
+#[tokio::test]
+async fn a_read_page_stands_while_a_batch_binding_cannot_be_saved() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        ("GET", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "batches": [], "head": 1, "snapshot_seq": 0, "more": false } })),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(sync.append(KEY, b"b1".to_vec()).await.unwrap_err().committed.is_some());
+    assert!(sync.read_log(1, Some("6f1c"), None).await.is_ok(), "read on, the binding kept for later");
+}

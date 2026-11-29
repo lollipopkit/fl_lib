@@ -224,6 +224,22 @@ struct VersionState {
     unsaved_bindings: BTreeMap<String, (String, i64)>,
 }
 
+impl VersionState {
+    /// What an unsigned answer of [app] on [log] is checked against:
+    /// [Self::data] with [app]'s batch binding not saved yet, which is not
+    /// accepted by it. Left out once another log is bound, unless the answer
+    /// is of its log: superseded, it holds nothing.
+    fn checked(&self, app: &str, log: Option<&str>) -> PersonalVersions {
+        let mut v = self.data.clone();
+        if let Some((pending, seq)) = self.unsaved_bindings.get(app)
+            && (log == Some(pending.as_str()) || self.data.signed_log_ids.get(app).is_none_or(|bound| bound == pending))
+        {
+            v.mark_log_signed_at(app, Some(pending), *seq);
+        }
+        v
+    }
+}
+
 /// Signs outgoing writes and verifies incoming reads for one user's personal
 /// LK Cloud sync space (`epoch = 0`, `owner = account.user_id()`).
 pub struct PersonalAuth {
@@ -314,24 +330,21 @@ impl PersonalAuth {
     }
 
     /// Retries persisting any committed write whose previous
-    /// [`VersionKeeper::save`] failed, without re-sending remote writes. A
-    /// batch's log binding is saved only while [observer] still takes its
-    /// log, and dropped once another is observed.
-    pub async fn flush_pending_versions(&self, observer: &impl LogObserver) -> Result<(), Error> {
+    /// [`VersionKeeper::save`] failed, without re-sending remote writes; and
+    /// [app]'s batch log binding, saved only while [observer] (that app's)
+    /// still takes its log, and dropped once another is observed. Other apps'
+    /// bindings wait for their own observers.
+    pub async fn flush_pending_versions(&self, app: &str, observer: &impl LogObserver) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
         Self::flush(&self.keeper, &mut held).await?;
-        let apps: Vec<String> = held.unsaved_bindings.keys().cloned().collect();
-        for app in apps {
-            let Some((log, seq)) = held.unsaved_bindings.get(&app).cloned() else { continue };
-            if !observer.confirm(&log)? {
-                held.unsaved_bindings.remove(&app);
-                continue;
-            }
-            let mut bound = held.data.clone();
-            bound.mark_log_signed_at(&app, Some(&log), seq);
-            Self::save_binding_ordered(&self.keeper, &mut held, &app, &log, bound, observer, Some(seq)).await?;
+        let Some((log, seq)) = held.unsaved_bindings.get(app).cloned() else { return Ok(()) };
+        if !observer.confirm(&log)? {
+            held.unsaved_bindings.remove(app);
+            return Ok(());
         }
-        Ok(())
+        let mut bound = held.data.clone();
+        bound.mark_log_signed_at(app, Some(&log), seq);
+        Self::save_binding_ordered(&self.keeper, &mut held, app, &log, bound, observer, Some(seq)).await.map(drop)
     }
 
     /// Runs [observe], an observation of the live log made outside a

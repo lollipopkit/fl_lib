@@ -424,17 +424,25 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({'bakPwd': 'pw', 'syncSecretKeyPending': keyA});
     await PrefStore.shared.clear();
     SyncKeyring.resetForTest();
-    Future<String?>? asked;
+    Future<(String?, Object?)>? asked;
     var answered = false;
     SyncKeyring.debugDuringImport = () async {
       // The keys made meanwhile, and asked for the one to seal with.
       SyncKeyring.init(label: 'Test sync key');
-      asked = SyncKeyring.secretKeyCandidate()..whenComplete(() => answered = true);
+      asked = () async {
+        try {
+          return (await SyncKeyring.secretKeyCandidate(), null);
+        } catch (e) {
+          return (null, e);
+        } finally {
+          answered = true;
+        }
+      }();
       await pumpEventQueue();
       expect(answered, isFalse, reason: 'the slots are read once the import is in');
     };
     await SyncKeyring.storeSecretKey(keyB);
-    expect(await asked, keyB);
+    expect(await asked, (keyB, null));
     expect(await SyncKeyring.pendingSecretKey(), isNull);
   });
 

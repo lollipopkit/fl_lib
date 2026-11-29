@@ -658,6 +658,9 @@ pub struct SyncClient<S: Store> {
     after_verify_before_rename: Mutex<Option<TestPostVerifyHook>>,
     #[cfg(test)]
     before_file_lock: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Said, then waited on, before each request takes its token.
+    #[cfg(test)]
+    before_token: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 #[cfg(test)]
@@ -682,6 +685,8 @@ impl<S: Store> SyncClient<S> {
             after_verify_before_rename: Mutex::new(None),
             #[cfg(test)]
             before_file_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_token: Mutex::new(None),
         }
     }
 
@@ -802,6 +807,8 @@ impl<S: Store> SyncClient<S> {
             after_verify_before_rename: Mutex::new(None),
             #[cfg(test)]
             before_file_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_token: Mutex::new(None),
         }
     }
 

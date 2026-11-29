@@ -974,7 +974,7 @@ async fn a_restore_cancelled_mid_check_leaves_no_handle() {
 }
 
 #[tokio::test]
-async fn a_refusal_read_from_a_store_replaced_meanwhile_checks_the_replacement() {
+async fn a_refusal_read_from_a_store_replaced_meanwhile_says_nothing_of_the_replacement() {
     struct GatedFile {
         inner: Arc<MemKeyFile>,
         started: Arc<Notify>,
@@ -983,6 +983,9 @@ async fn a_refusal_read_from_a_store_replaced_meanwhile_checks_the_replacement()
     impl KeyFile for GatedFile {
         fn id(&self) -> String {
             "account".into()
+        }
+        fn store(&self) -> String {
+            "account@a".into()
         }
         fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
             Box::pin(async {
@@ -1018,18 +1021,88 @@ async fn a_refusal_read_from_a_store_replaced_meanwhile_checks_the_replacement()
             _ = started.notified() => {}
             done = &mut on_a.0 => panic!("the lookup ended before its read: {done:?}"),
         }
-        // Signed in again elsewhere: the handle is bound to B while A is read.
+        // Signed in again: B's lookup gets a handle of its own while A is read.
         let ring = d.ring.clone();
         let file_b = file_b.clone();
-        let on_b = on_b.insert(Aborting(tokio::spawn(async move { ring.of(Arc::new(KeyFileOf(file_b, "account".into())), false).await.map(drop) })));
-        while d.ring.lookups_of("account") < 2 {
-            tokio::task::yield_now().await;
-        }
-        release.notify_one();
-        (&mut on_a.0).await.unwrap().expect("A's refusal is not B's");
+        let on_b = on_b.insert(Aborting(tokio::spawn(async move {
+            ring.of(Arc::new(OnStore(KeyFileOf(file_b, "account".into()), "account@b".into())), false).await.map(drop)
+        })));
         (&mut on_b.0).await.unwrap().expect("B opens");
+        release.notify_one();
+        assert!(matches!((&mut on_a.0).await.unwrap(), Err(Error::PasswordMismatch(_))), "A's own answer");
     })
     .await
     .expect("the rendezvous within its deadline");
     assert!(d.ring.mismatch().borrow().is_empty(), "nothing said of A's refusal");
+    d.ring.of(Arc::new(OnStore(KeyFileOf(file_b, "account".into()), "account@b".into())), false).await.expect("B's handle stands");
+}
+
+/// [KeyFileOf] on store [1], as a session's key file says which it goes under.
+struct OnStore(KeyFileOf, String);
+
+impl KeyFile for OnStore {
+    fn id(&self) -> String {
+        self.0.id()
+    }
+    fn store(&self) -> String {
+        self.1.clone()
+    }
+    fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+        self.0.read()
+    }
+    fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+        self.0.write(body, if_version)
+    }
+    fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+        self.0.can_create()
+    }
+}
+
+#[tokio::test]
+async fn a_handle_handed_out_keeps_the_store_it_was_opened_on() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let on = |store: &str| Arc::new(OnStore(KeyFileOf(file.clone(), "account".into()), store.into()));
+    let first = d.ring.of(on("account@1"), true).await.unwrap();
+    // Signed in again: another session's lookup gets a handle of its own.
+    let second = d.ring.of(on("account@2"), true).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(first.file().store(), "account@1");
+    // The same store looked up again keeps its handle, taking the new file.
+    let again = d.ring.of(on("account@2"), true).await.unwrap();
+    assert!(Arc::ptr_eq(&second, &again));
+}
+
+#[tokio::test]
+async fn a_rotation_goes_on_past_a_lookup_of_its_store() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let key = d.key(&file).await.unwrap();
+    let before = file.file.lock().unwrap().clone();
+    let ring = d.ring.clone();
+    let looked_up = file.clone();
+    let lookup: Arc<Mutex<Option<Aborting<Result<()>>>>> = Arc::default();
+    let held = lookup.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        key.rotate_after_check(move || {
+            Box::pin(async move {
+                // Another file of the same store takes the handle meanwhile (a
+                // sync looking its key up); its own check waits for this.
+                let task = {
+                    let ring = ring.clone();
+                    tokio::spawn(async move { ring.of(Arc::new(KeyFileOf(looked_up, "account".into())), true).await.map(drop) })
+                };
+                *held.lock().unwrap() = Some(Aborting(task));
+                while ring.lookups_of("account") < 1 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }),
+    )
+    .await
+    .expect("the rotation within its deadline")
+    .expect("not refused for it");
+    assert_ne!(*file.file.lock().unwrap(), before, "written");
 }

@@ -24,8 +24,7 @@ impl<S: Store> SyncClient<S> {
         if expected_id.is_some() {
             for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                 let Some(entry_id) = expected_id else { break };
-                let flushed = auth.flush_pending_versions(&self.observer(auth_gen)).await;
-                let current_log = auth.signed_log_id(&self.app).await;
+                let flushed = auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await;
                 match flushed {
                     Ok(()) => {
                         // A result kept for another session is not this one's.
@@ -42,13 +41,13 @@ impl<S: Store> SyncClient<S> {
                                 if guard.generation == auth_gen {
                                     match guard.batches.get(&commit_key) {
                                         Some((cur_id, appended))
-                                            if *cur_id == entry_id && current_log.as_deref() == Some(appended.log.as_str()) =>
+                                            if *cur_id == entry_id && guard.observed_log.as_deref() == Some(appended.log.as_str()) =>
                                         {
                                             let (_, appended) = guard.batches.remove(&commit_key).expect("entry present");
                                             CacheCheck::Hit(appended)
                                         }
                                         Some((cur_id, appended))
-                                            if current_log.as_deref() == Some(appended.log.as_str()) =>
+                                            if guard.observed_log.as_deref() == Some(appended.log.as_str()) =>
                                         {
                                             CacheCheck::Replaced(*cur_id)
                                         }
@@ -83,7 +82,7 @@ impl<S: Store> SyncClient<S> {
                                     if guard.generation == auth_gen {
                                         match guard.batches.get(&commit_key) {
                                             Some((cur_id, appended))
-                                                if *cur_id == entry_id && current_log.as_deref() == Some(appended.log.as_str()) =>
+                                                if *cur_id == entry_id && guard.observed_log.as_deref() == Some(appended.log.as_str()) =>
                                             {
                                                 Some(appended.clone())
                                             }
@@ -110,7 +109,7 @@ impl<S: Store> SyncClient<S> {
             }
             self.ensure_personal_gen(auth_gen)?;
         }
-        auth.flush_pending_versions(&self.observer(auth_gen)).await?;
+        auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
         self.ensure_personal_gen(auth_gen)?;
         self.same_session(session)?;
         auth.ensure_published(&self.session, session, false).await?;
@@ -225,7 +224,7 @@ impl<S: Store> SyncClient<S> {
                 {
                     return Err(superseded_log());
                 }
-                auth.flush_pending_versions(&self.observer(*auth_gen)).await?;
+                auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await?;
                 self.ensure_personal_gen(*auth_gen)?;
             }
             return Ok((LogRead::Compacted { log: compacted_log, snapshot_seq }, auth.is_some()));
@@ -249,6 +248,10 @@ impl<S: Store> SyncClient<S> {
             if !bound || !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await {
                 return Err(superseded_log());
             }
+            // Its log read on: a batch binding not saved yet is saved now, or
+            // kept for a later try; the page stands either way.
+            let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
+            self.ensure_personal_gen(*auth_gen)?;
         }
         Ok((LogRead::Page { log: page.log, batches, head: page.head, snapshot_seq: page.snapshot_seq, more: page.more }, auth.is_some()))
     }

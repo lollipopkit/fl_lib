@@ -17,6 +17,9 @@ import 'package:flutter/widgets.dart';
 /// The key file's name beside the log.
 const lkcKeyFileName = 'identity.age';
 
+/// An engine opened for [account] on [sync], pinned to [session].
+typedef _Opened = ({String account, BigInt session, LkcSync sync, SyncLogEngine engine});
+
 /// The operation-log sync on an app's LK Cloud log while [enabled]: on this
 /// device's edits (after [_debounce]), on another device's batch
 /// ([LkcSyncWatch]), and on every (re)connection, which may have missed some.
@@ -33,7 +36,7 @@ final class LkcLogSync {
 
   static const _debounce = Duration(milliseconds: 500);
 
-  Future<(String, SyncLogEngine)>? _opening;
+  Future<_Opened>? _opening;
   Timer? _soon;
 
   /// The account whose key was read last.
@@ -101,7 +104,7 @@ final class LkcLogSync {
       return;
     }
     unawaited(
-      opening.then((s) => s.$2.reset()).then(
+      opening.then((o) => o.engine.reset()).then(
         (_) => sync(),
         onError: (Object _) {
           if (identical(_opening, opening) || _opening == null) return SyncLogEngine.forget(host: _host.call);
@@ -137,12 +140,18 @@ final class LkcLogSync {
     final SyncLogEngine engine;
     final opening = _opening ??= _open();
     try {
-      final (engineAccount, opened) = await opening;
+      final opened = await opening;
       if (!identical(_opening, opening)) return;
-      engine = opened;
+      // Signed in again as the same account: what the session before
+      // opened goes, and the run opens anew under this one.
+      if (opened.sync.sessionIdentity() != opened.session) {
+        _opening = null;
+        return await _run(run);
+      }
+      engine = opened.engine;
       // The password still opens the key: nothing syncs while it does not.
-      final k = await key();
-      _ensureAccount(engineAccount, actual: k.id(), releaseOnMismatch: true);
+      final k = await key(on: opened.sync);
+      _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
     } catch (e, s) {
       // Opened again next time: the key, the password or the network may be
       // there by then. Only this one: another may have taken its place meanwhile.
@@ -192,29 +201,41 @@ final class LkcLogSync {
     }
   }
 
-  Future<(String, SyncLogEngine)> _open() async {
+  /// [app]'s sync pinned to the session [uid] is signed in under now, and
+  /// that session.
+  Future<(LkcSync, BigInt)> _pinned(String uid) async {
+    final sync = await client.sync(app);
+    _ensureAccount(uid);
+    final session = sync.sessionIdentity();
+    if (session == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    return (sync.pinned(identity: session), session);
+  }
+
+  Future<_Opened> _open() async {
     final user = client.user.value;
     if (user == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     final uid = user.id;
-    final sync = await client.sync(app);
-    _ensureAccount(uid);
-    final k = await key();
+    // The engine and its key on one session: requests go under it, none
+    // under a later one.
+    final (sync, session) = await _pinned(uid);
+    final k = await key(on: sync);
     _ensureAccount(uid, actual: k.id(), releaseOnMismatch: true);
     await syncCall(() => SyncLogEngine.bind(account: uid, host: _host.call));
     _ensureAccount(uid, releaseOnMismatch: true);
-    return (uid, SyncLogEngine(lkc: sync, key: k, host: _host.call));
+    final engine = await syncCall(() async => SyncLogEngine(lkc: sync, key: k, host: _host.call));
+    return (account: uid, session: session, sync: sync, engine: engine);
   }
 
   /// The account's sync key, opened with the password here: what the log,
   /// the backup and any blobs are sealed with. Without [create], none is made
-  /// where there is none.
-  Future<SyncKeyHandle> key({bool create = true}) async {
+  /// where there is none. On the session [on] is pinned to, else the one
+  /// signed in now.
+  Future<SyncKeyHandle> key({bool create = true, LkcSync? on}) async {
     final user = client.user.value;
     if (user == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     final uid = user.id;
     _account = uid;
-    final sync = await client.sync(app);
-    _ensureAccount(uid);
+    final sync = on ?? (await _pinned(uid)).$1;
     // Signing first: the key file is never written unsigned.
     if (!await client.ensurePersonalAuth(app)) {
       _ensureAccount(uid);
@@ -231,12 +252,12 @@ final class LkcLogSync {
   Future<void> rotateKey() async {
     if (!_wanted) throw StateError('LK Cloud sync is off');
     final opening = _opening ??= _open();
-    final (engineAccount, engine) = await opening;
-    final k = await key();
+    final opened = await opening;
+    final k = await key(on: opened.sync);
     // Turned off or opened anew meanwhile: this engine is not the one in use.
     if (!_wanted || !identical(_opening, opening)) throw StateError('LK Cloud sync changed during key rotation');
-    _ensureAccount(engineAccount, actual: k.id(), releaseOnMismatch: true);
-    await syncCall(() => engine.rotate(key: k));
+    _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
+    await syncCall(() => opened.engine.rotate(key: k));
   }
 
   /// Off, signed out or in as someone else: opened again for the next.
