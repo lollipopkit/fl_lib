@@ -32,6 +32,15 @@ pub struct LkcLog<S: Store> {
     pub client: Arc<SyncClient<S>>,
     /// The account's id.
     pub account: String,
+    /// The session every request goes under ([SyncClient::under_session]);
+    /// `None`: the one signed in at each.
+    pub session: Option<u64>,
+}
+
+impl<S: Store> LkcLog<S> {
+    async fn on<T>(&self, call: impl Future<Output = T>) -> T {
+        self.client.under_session(self.session, call).await
+    }
 }
 
 impl<S: Store> BlobStore for LkcLog<S> {
@@ -44,7 +53,7 @@ impl<S: Store> BlobStore for LkcLog<S> {
     }
 
     async fn put_blob_signed(&self, name: String, body: Vec<u8>) -> Result<bool> {
-        let (res, signed) = self.client.upload_blob_bytes_checked(&name, body.clone()).await;
+        let (res, signed) = self.on(self.client.upload_blob_bytes_checked(&name, body.clone())).await;
         match res {
             Ok(_) => Ok(signed),
             Err(e) if e.kind == Kind::Changed => {
@@ -69,21 +78,20 @@ impl<S: Store> BlobStore for LkcLog<S> {
     }
 
     async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
-        Ok(self.client.download_blob_bytes(&name).await.map_err(remote)?.map(|(body, _, _)| body))
+        Ok(self.on(self.client.download_blob_bytes(&name)).await.map_err(remote)?.map(|(body, _, _)| body))
     }
 
     async fn get_blob_verified(&self, name: String, retained: Option<RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
         let (fetched, verified_auth) = match retained {
-            Some(binding) => self.client.download_retained_blob_bytes_checked(&name, binding).await,
-            None => self.client.download_blob_bytes_checked(&name).await,
+            Some(binding) => self.on(self.client.download_retained_blob_bytes_checked(&name, binding)).await,
+            None => self.on(self.client.download_blob_bytes_checked(&name)).await,
         };
         Ok(fetched.map_err(remote)?.map(|(body, _, sig)| (body, verified_auth && sig.is_some())))
     }
 
     async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
         Ok(self
-            .client
-            .list()
+            .on(self.client.list())
             .await
             .map_err(remote)?
             .into_iter()
@@ -93,13 +101,13 @@ impl<S: Store> BlobStore for LkcLog<S> {
     }
 
     async fn delete_blob(&self, name: String) -> Result<()> {
-        self.client.delete(&name, None).await.map(|_| ()).map_err(remote)
+        self.on(self.client.delete(&name, None)).await.map(|_| ()).map_err(remote)
     }
 }
 
 impl<S: Store> LogTransport for LkcLog<S> {
     async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
-        match self.client.append(&key, body).await {
+        match self.on(self.client.append(&key, body)).await {
             Ok(a) => Ok(Appended { log: a.log, seq: a.seq, compact: a.compact }),
             Err(e) => {
                 if let Some(Committed::Batch(a)) = e.committed {
@@ -114,7 +122,7 @@ impl<S: Store> LogTransport for LkcLog<S> {
     }
 
     async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
-        let (read, verified) = self.client.read_log_checked(after, log.as_deref(), None).await.map_err(remote)?;
+        let (read, verified) = self.on(self.client.read_log_checked(after, log.as_deref(), None)).await.map_err(remote)?;
         Ok(match read {
             LogRead::Compacted { log, .. } => Page::Compacted { log },
             LogRead::Page { log, batches, more, .. } => Page::Batches {
@@ -126,7 +134,7 @@ impl<S: Store> LogTransport for LkcLog<S> {
     }
 
     async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
-        match self.client.put_snapshot_bytes(seq, body).await {
+        match self.on(self.client.put_snapshot_bytes(seq, body)).await {
             Ok(_) => Ok(true),
             Err(LkcError { kind: Kind::Refused(reason), .. }) if reason == "sync_snapshot_stale" => Ok(false),
             Err(e) => {
@@ -139,8 +147,7 @@ impl<S: Store> LogTransport for LkcLog<S> {
     }
 
     async fn flush_committed_snapshot(&self, log: Option<String>, seq: i64, body: Vec<u8>) -> Result<(bool, Option<String>)> {
-        self.client
-            .flush_committed_snapshot_bytes(&self.account, log.as_deref(), seq, &body)
+        self.on(self.client.flush_committed_snapshot_bytes(&self.account, log.as_deref(), seq, &body))
             .await
             .map_err(|e| match e.kind {
                 Kind::Invalid => {
@@ -154,7 +161,7 @@ impl<S: Store> LogTransport for LkcLog<S> {
     }
 
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
-        let (found, verified) = self.client.download_snapshot_bytes_checked().await.map_err(remote)?;
+        let (found, verified) = self.on(self.client.download_snapshot_bytes_checked()).await.map_err(remote)?;
         Ok(found.map(|(s, body)| SnapshotBody { log: s.log, seq: s.seq, body, signed: verified && s.signed.is_some() }))
     }
 }
@@ -165,6 +172,14 @@ pub struct LkcKeyFile<S: Store> {
     pub client: Arc<SyncClient<S>>,
     /// The account's id.
     pub account: String,
+    /// As [LkcLog::session].
+    pub session: Option<u64>,
+}
+
+impl<S: Store> LkcKeyFile<S> {
+    async fn on<T>(&self, call: impl Future<Output = T>) -> T {
+        self.client.under_session(self.session, call).await
+    }
 }
 
 impl<S: Store> KeyFile for LkcKeyFile<S> {
@@ -173,13 +188,13 @@ impl<S: Store> KeyFile for LkcKeyFile<S> {
     }
 
     fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
-        Box::pin(async move { Ok(self.client.download_bytes(KEY_FILE).await.map_err(remote)?.map(|(body, etag, _)| (body, etag))) })
+        Box::pin(async move { Ok(self.on(self.client.download_bytes(KEY_FILE)).await.map_err(remote)?.map(|(body, etag, _)| (body, etag))) })
     }
 
     fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
             let condition = if_version.map_or(Condition::Absent, Condition::Match);
-            match self.client.upload_bytes(KEY_FILE, body, condition).await {
+            match self.on(self.client.upload_bytes(KEY_FILE, body, condition)).await {
                 Ok(v) => Ok(Some(v)),
                 Err(e) if e.kind == Kind::Changed => Ok(None),
                 Err(e) => {
@@ -195,7 +210,7 @@ impl<S: Store> KeyFile for LkcKeyFile<S> {
     fn flush_committed_write(&self, _version: String, sync_version: Option<i64>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let ver = sync_version.ok_or_else(|| Error::Host("a committed key-file write without its signed version".into()))?;
-            self.client.flush_committed_file(&self.account, KEY_FILE, ver).await.map_err(|e| match e.kind {
+            self.on(self.client.flush_committed_file(&self.account, KEY_FILE, ver)).await.map_err(|e| match e.kind {
                 Kind::Invalid => Error::Host(e.detail),
                 _ => remote(e),
             })

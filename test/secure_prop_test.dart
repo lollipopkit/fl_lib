@@ -89,6 +89,25 @@ void main() {
     expect(await prop.read(), 'new');
   });
 
+  test('removed here: the synced copy other devices read stays', () async {
+    synced.values['pwd'] = 'shared';
+    local.values['pwd'] = 'mine';
+    expect(await prop.removeHere(), isTrue);
+    expect(synced.values, {'pwd': 'shared'});
+    expect(local.values, isEmpty);
+    expect(await prop.removeHere(), isTrue);
+
+    synced.values.clear();
+    local.values['pwd'] = 'mine';
+    expect(await prop.removeHere(), isFalse, reason: 'none stays');
+    expect(local.values, isEmpty);
+
+    SecureProp.legacyApart = false;
+    synced.values['pwd'] = 'one store';
+    expect(await prop.removeHere(), isFalse);
+    expect(synced.values, isEmpty, reason: 'on this device only');
+  });
+
   test('one store underneath: a write is not deleted after it', () async {
     SecureProp.legacyApart = false;
     final same = _Vault();

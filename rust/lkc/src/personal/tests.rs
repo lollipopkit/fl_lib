@@ -106,7 +106,7 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
     assert_eq!(auth.verify_snapshot_digest_for_detached("serverbox", &snap, &digest(b"snap"), &observer).await.unwrap_err().kind, Kind::Invalid);
     assert!(observer.saved_at_commit.lock().unwrap().is_none(), "observer asked before the marker was saved");
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions().await.unwrap();
+    auth.flush_pending_versions(&observer).await.unwrap();
     assert!(saved(&keeper).signed_snapshots.contains("serverbox"));
 
     // Accepted: nothing bound to the log is on disk when the observer
@@ -118,7 +118,7 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
     assert!(!at_commit.contains("log-a"), "{at_commit}");
     assert_eq!(auth.signed_log_id("serverbox").await, None);
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions().await.unwrap();
+    auth.flush_pending_versions(&observer).await.unwrap();
     assert!(!keeper.saved.lock().unwrap().contains("log-a"));
 
     // Retried while still observed: the binding is persisted.
@@ -156,7 +156,7 @@ async fn failed_binding_save_is_retried_against_the_observed_log() {
     let accept = TestObserver::new(true, &keeper);
     assert_eq!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &accept).await.unwrap_err().kind, Kind::Invalid);
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions().await.unwrap();
+    auth.flush_pending_versions(&accept).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await, None);
 
     // Log B superseded A before the retry: the marker stays, A is never persisted.
@@ -651,6 +651,9 @@ async fn a_signed_blob_still_holds_the_digest_its_container_names() {
 async fn a_binding_saved_for_a_log_superseded_meanwhile_is_not_loaded_back() {
     let key = AccountKey::generate("u1");
     let (auth, keeper) = auth_for(key.clone());
+    // Bound to log Z from seq 2 before log A is staged.
+    let on_z = signed_snapshot(&auth, &key, "log-z", 2, b"z").await;
+    auth.verify_snapshot_digest("serverbox", &on_z, &digest(b"z")).await.unwrap();
     // Another log is observed while the binding is saved, and the save that
     // puts back the one before fails.
     struct MovedWhileSaved(Arc<MemKeeper>);
@@ -662,15 +665,51 @@ async fn a_binding_saved_for_a_log_superseded_meanwhile_is_not_loaded_back() {
             self.0.fail.store(true, Ordering::SeqCst);
             Ok(false)
         }
+        fn ordered(&self) -> bool {
+            true
+        }
     }
     let on_a = signed_snapshot(&auth, &key, "log-a", 3, b"a").await;
     assert!(auth.verify_snapshot_digest_observed("serverbox", &on_a, &digest(b"a"), &MovedWhileSaved(keeper.clone())).await.is_err());
     let saved = keeper.saved.lock().unwrap().clone();
     assert!(saved.contains("log-a"), "the stage is what was saved: {saved}");
     let v = PersonalVersions::from_json(&saved).unwrap();
-    assert!(v.signed_log_ids.is_empty() && v.signed_log_from.is_empty(), "a restart takes the stage back: {v:?}");
+    assert_eq!(v.signed_log_ids.get("serverbox").map(String::as_str), Some("log-z"), "a restart takes the stage back: {v:?}");
+    assert_eq!(v.log_signed_from("serverbox"), Some(2), "{v:?}");
     // Saved again, the stage goes.
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions().await.unwrap();
+    auth.flush_pending_versions(&TestObserver::new(true, &keeper)).await.unwrap();
     assert!(!keeper.saved.lock().unwrap().contains("staged"));
+}
+
+#[tokio::test]
+async fn an_unsaved_batch_binding_is_kept_apart_until_saved_on_its_log() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key);
+    let observer = TestObserver::new(true, &keeper);
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert_eq!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(auth.signed_log_id("serverbox").await, None, "not accepted before it is saved");
+    keeper.fail.store(false, Ordering::SeqCst);
+    // An unrelated save does not carry it.
+    auth.record_snapshot_seen("serverbox").await.unwrap();
+    assert!(!keeper.saved.lock().unwrap().contains("log-a"));
+    // Saved while log A is still the one observed.
+    auth.flush_pending_versions(&observer).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-a"));
+    let v = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(v.log_signed_from("serverbox"), Some(5));
+
+    // Another log observed before the retry: the binding goes, never saved.
+    let (auth, keeper) = auth_for(AccountKey::generate("u1"));
+    let observer = TestObserver::new(true, &keeper);
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.is_err());
+    keeper.fail.store(false, Ordering::SeqCst);
+    *observer.observed.lock().unwrap() = Some("log-b".into());
+    auth.flush_pending_versions(&observer).await.unwrap();
+    *observer.observed.lock().unwrap() = Some("log-a".into());
+    auth.flush_pending_versions(&observer).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+    assert!(!keeper.saved.lock().unwrap().contains("log-a"));
 }

@@ -2,6 +2,17 @@
 
 use super::*;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+/// A spawned task aborted once dropped: a rendezvous that fails or runs out
+/// of time leaves nothing running.
+struct Aborting<T>(JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[tokio::test]
 async fn the_key_opens_on_another_device_with_the_password() {
@@ -744,24 +755,26 @@ async fn a_failed_restore_keeps_the_handle_a_concurrent_lookup_took() {
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let gated = Arc::new(GatedFile { inner: file.clone(), started: started.clone(), release: release.clone() });
     let ring = d.ring.clone();
-    let restore = tokio::spawn(async move { ring.of(gated, false).await });
-    started.notified().await;
-    // A creating lookup takes the same handle while the restore reads.
-    let ring = d.ring.clone();
-    let creating = tokio::spawn({
+    let mut restore = Aborting(tokio::spawn(async move { ring.of(gated, false).await.map(drop) }));
+    let mut creating = None;
+    let made = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut restore.0 => panic!("the restore ended before its read: {done:?}"),
+        }
+        // A creating lookup takes the same handle while the restore reads.
+        let ring = d.ring.clone();
         let file = file.clone();
-        async move { ring.of(Arc::new(KeyFileOf(file, "account".into())), true).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
+        let creating = creating.insert(Aborting(tokio::spawn(async move { ring.of(Arc::new(KeyFileOf(file, "account".into())), true).await })));
         while d.ring.lookups_of("account") < 2 {
             tokio::task::yield_now().await;
         }
+        release.notify_one();
+        assert!(matches!((&mut restore.0).await.unwrap(), Err(Error::KeyNotHere(_))));
+        (&mut creating.0).await.unwrap().unwrap()
     })
     .await
-    .expect("the creating lookup holds the handle");
-    release.notify_one();
-    assert!(matches!(restore.await.unwrap(), Err(Error::KeyNotHere(_))));
-    let made = creating.await.unwrap().unwrap();
+    .expect("the rendezvous within its deadline");
     let again = d.ring.of(Arc::new(KeyFileOf(file, "account".into())), false).await.unwrap();
     assert!(Arc::ptr_eq(&made, &again), "the handle the creating lookup returned stays registered");
 }
@@ -945,10 +958,78 @@ async fn a_restore_cancelled_mid_check_leaves_no_handle() {
     let started = Arc::new(Notify::new());
     let ring = d.ring.clone();
     let held = Arc::new(HeldRead { inner: file.clone(), started: started.clone() });
-    let restore = tokio::spawn(async move { ring.of(held, false).await.map(drop) });
-    started.notified().await;
-    restore.abort();
-    let _ = restore.await;
+    let mut restore = Aborting(tokio::spawn(async move { ring.of(held, false).await.map(drop) }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut restore.0 => panic!("the restore ended before its read: {done:?}"),
+        }
+    })
+    .await
+    .expect("the read starts");
+    restore.0.abort();
+    assert!((&mut restore.0).await.unwrap_err().is_cancelled(), "cancelled mid-read");
     d.ring.password_changed(Some("other".into())).await.unwrap();
     assert!(d.secrets.pending.lock().unwrap().get("account").is_none(), "nothing kept for a remote no lookup holds");
+}
+
+#[tokio::test]
+async fn a_refusal_read_from_a_store_replaced_meanwhile_checks_the_replacement() {
+    struct GatedFile {
+        inner: Arc<MemKeyFile>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl KeyFile for GatedFile {
+        fn id(&self) -> String {
+            "account".into()
+        }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(self.inner.file.lock().unwrap().clone())
+            })
+        }
+        fn write(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+    // B opens with this device's password, A only with another's.
+    let d = Device::new("pw");
+    let file_b = Arc::new(MemKeyFile::default());
+    d.key(&file_b).await.unwrap();
+    d.ring.release("account");
+    let other = Device::new("other");
+    *other.secrets.secret_key.lock().unwrap() = d.secrets.secret_key.lock().unwrap().clone();
+    let file_a = Arc::new(MemKeyFile::default());
+    other.key(&file_a).await.unwrap();
+
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gated = Arc::new(GatedFile { inner: file_a, started: started.clone(), release: release.clone() });
+    let ring = d.ring.clone();
+    let mut on_a = Aborting(tokio::spawn(async move { ring.of(gated, false).await.map(drop) }));
+    let mut on_b = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut on_a.0 => panic!("the lookup ended before its read: {done:?}"),
+        }
+        // Signed in again elsewhere: the handle is bound to B while A is read.
+        let ring = d.ring.clone();
+        let file_b = file_b.clone();
+        let on_b = on_b.insert(Aborting(tokio::spawn(async move { ring.of(Arc::new(KeyFileOf(file_b, "account".into())), false).await.map(drop) })));
+        while d.ring.lookups_of("account") < 2 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        (&mut on_a.0).await.unwrap().expect("A's refusal is not B's");
+        (&mut on_b.0).await.unwrap().expect("B opens");
+    })
+    .await
+    .expect("the rendezvous within its deadline");
+    assert!(d.ring.mismatch().borrow().is_empty(), "nothing said of A's refusal");
 }

@@ -585,10 +585,78 @@ async fn an_unsigned_snapshot_upload_is_not_completed_under_another_session() {
 async fn a_call_pinned_to_a_session_sends_nothing_under_another() {
     let (fake, sync) = homebase(|_| Response::status(200).header("ETag", "\"e1\"")).await;
     let first = sync.session().identity().unwrap();
-    assert_eq!(sync.under_session(first, sync.head(NAME)).await.unwrap().as_deref(), Some("e1"));
+    assert_eq!(sync.under_session(Some(first), sync.head(NAME)).await.unwrap().as_deref(), Some("e1"));
     sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
-    assert_eq!(sync.under_session(first, sync.head(NAME)).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(sync.under_session(Some(first), sync.head(NAME)).await.unwrap_err().kind, Kind::SignedOut);
     // A write is refused where it begins, before anything of it is sent.
-    assert_eq!(sync.under_session(first, sync.upload_signed(NAME, b"x".to_vec(), Condition::Absent, None)).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(sync.under_session(Some(first), sync.upload_signed(NAME, b"x".to_vec(), Condition::Absent, None)).await.unwrap_err().kind, Kind::SignedOut);
     assert_eq!(fake.requests(&format!("/v2/sync/serverbox/{NAME}")).len(), 1, "nothing sent under the other session");
+}
+
+#[tokio::test]
+async fn a_head_of_another_key_without_its_tail_is_not_reset() {
+    let key = AccountKey::generate("u1");
+    let other = AccountKey::generate("u1");
+    let (other_pub, other_rec) = (other.signing_public(), other.recipient());
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": other_rec, "signing_key": other_pub, "next_seq": 2 } })),
+        ("PUT", "/v2/keys") => Response::json(200, json!({ "code": 0, "data": null })),
+        _ => Response::status(404),
+    })
+    .await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()))));
+    let err = sync.append("idempotency-key-1234", b"batch".to_vec()).await.unwrap_err();
+    assert_eq!(err.kind, Kind::Untrusted, "{err:?}");
+    assert!(fake.requests("/v2/keys").iter().all(|r| r.method == "GET"), "no unchained PUT");
+}
+
+#[tokio::test]
+async fn a_late_refusal_of_a_key_publish_ends_only_its_own_session() {
+    let key = AccountKey::generate("u1");
+    let keys_started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hold = Arc::new(StdMutex::new(Some(release_rx)));
+    let (_fake, sync) = homebase({
+        let (started, hold) = (keys_started.clone(), hold.clone());
+        move |r| match (r.method.as_str(), r.path()) {
+            ("GET", "/v2/keys") => {
+                started.notify_one();
+                let rx = hold.lock().unwrap().take().expect("hold receiver");
+                // A token homebase no longer takes, answered late.
+                Response::json(200, json!({ "code": 2 })).hold(rx)
+            }
+            _ => Response::status(404),
+        }
+    })
+    .await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()))));
+    let s = sync.clone();
+    let mut append = tokio::spawn(async move { s.append("idempotency-key-1234", b"batch".to_vec()).await });
+    reach("the key publish at homebase", &keys_started, &mut append).await;
+    sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+    let signed_in = sync.session().identity();
+    let _ = release_tx.send(());
+    assert_eq!(append.await.unwrap().unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(sync.session().identity(), signed_in, "the session signed in since stays");
+}
+
+#[tokio::test]
+async fn a_write_begun_unsigned_is_not_sent_once_signing_is_attached() {
+    let (fake, sync) = homebase(|_| Response::status(204).header("ETag", "\"e1\"")).await;
+    let before_lock = Arc::new(Notify::new());
+    *sync.before_file_lock.lock().unwrap() = Some(before_lock.clone());
+    let lock = sync.file_lock(NAME);
+    for delete in [false, true] {
+        let guard = lock.lock().await;
+        let s = sync.clone();
+        let mut write = tokio::spawn(async move {
+            if delete { s.delete(NAME, None).await.map(drop) } else { s.upload_bytes(NAME, b"x".to_vec(), Condition::Absent).await.map(drop) }
+        });
+        reach("the write at its file lock", &before_lock, &mut write).await;
+        sync.set_personal(Some(Arc::new(PersonalAuth::new(AccountKey::generate("u1"), PersonalVersions::default(), TestKeeper::new()))));
+        drop(guard);
+        assert_eq!(write.await.unwrap().unwrap_err().kind, Kind::SignedOut, "delete: {delete}");
+        sync.set_personal(None);
+    }
+    assert!(fake.requests(&format!("/v2/sync/serverbox/{NAME}")).is_empty(), "nothing sent unsigned");
 }

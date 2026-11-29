@@ -435,6 +435,8 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
         block_write: AtomicBool,
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
+        puts: AtomicU64,
+        flushed: Mutex<Vec<(String, Option<i64>)>>,
     }
     impl KeyFile for SlowRotatePersistFailKeyFile {
         fn id(&self) -> String {
@@ -445,9 +447,12 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
         }
         fn write(&self, body: Vec<u8>, _if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
             Box::pin(async move {
+                self.puts.fetch_add(1, Ordering::SeqCst);
                 if self.block_write.load(Ordering::SeqCst) {
                     self.started.notify_one();
                     self.release.notified().await;
+                    // Committed there; only its watermark save failed.
+                    *self.inner.file.lock().unwrap() = Some((body, "v-stale".into()));
                     return Err(Error::KeyFilePersistFailed {
                         version: "v-stale".into(),
                         sync_version: Some(1),
@@ -457,6 +462,10 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
                 *self.inner.file.lock().unwrap() = Some((body, "v0".into()));
                 Ok(Some("v0".into()))
             })
+        }
+        fn flush_committed_write(&self, version: String, sync_version: Option<i64>) -> BoxFuture<'_, Result<()>> {
+            self.flushed.lock().unwrap().push((version, sync_version));
+            Box::pin(async { Ok(()) })
         }
         fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
             Box::pin(async { Ok(true) })
@@ -468,6 +477,8 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
         block_write: AtomicBool::new(false),
         started: late_fail_started.clone(),
         release: release_late_fail.clone(),
+        puts: AtomicU64::new(0),
+        flushed: Mutex::new(Vec::new()),
     });
     let h_old = d.ring.of(h_old_kf.clone(), true).await.unwrap();
     let hold_at_hook = Arc::new(tokio::sync::Notify::new());
@@ -508,7 +519,7 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
             self.0.can_create()
         }
     }
-    d.ring.of(Arc::new(RenamedKeyFile(h_new_kf)), true).await.unwrap();
+    d.ring.of(Arc::new(RenamedKeyFile(h_new_kf.clone())), true).await.unwrap();
 
     hold_resume_hook.notify_one();
     late_fail_started.notified().await;
@@ -516,6 +527,14 @@ async fn released_handle_late_ok_preserves_replacement_pending_write_and_forget_
     assert!(h_old_task.await.unwrap().is_err());
     let other_c = fl_lkc::secret_key::SecretKey::generate().format().to_string();
     assert!(d.ring.store_secret_key(&other_c).await.is_err(), "a committed write awaiting its watermark holds the key");
+
+    // Recovered through the store it committed to, with its version, and
+    // not sent again.
+    let puts = h_old_kf.puts.load(Ordering::SeqCst);
+    d.ring.of(Arc::new(RenamedKeyFile(h_new_kf)), true).await.unwrap();
+    assert_eq!(*h_old_kf.flushed.lock().unwrap(), vec![("v-stale".to_string(), Some(1))]);
+    assert_eq!(h_old_kf.puts.load(Ordering::SeqCst), puts, "no second PUT");
+    d.ring.store_secret_key(&other_c).await.unwrap();
 }
 
 #[tokio::test]

@@ -9,8 +9,6 @@ tokio::task_local! {
 }
 
 impl<S: Store> SyncClient<S> {
-    /// [call] with each request it sends made under session [identity] only:
-    /// one signed in since is refused before it is sent.
     /// The session a call goes under: the one it is pinned to
     /// ([Self::under_session]), refused once another is signed in; else the
     /// one signed in now.
@@ -23,8 +21,14 @@ impl<S: Store> SyncClient<S> {
         }
     }
 
-    pub async fn under_session<T>(&self, identity: u64, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        PINNED_SESSION.scope(identity, call).await
+    /// [call] with each request it sends made under session [identity] only:
+    /// one signed in since is refused before it is sent. `None`: the one
+    /// signed in at each request.
+    pub async fn under_session<T>(&self, identity: Option<u64>, call: impl Future<Output = T>) -> T {
+        match identity {
+            Some(identity) => PINNED_SESSION.scope(identity, call).await,
+            None => call.await,
+        }
     }
 
     /// The version a write's `204` names.

@@ -82,7 +82,8 @@ impl KeyFileHomebase {
                     };
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                let body = buf[header_end..header_end + content_len].to_vec();
+                // Cut short: the connection goes, the listener takes a retry.
+                let Some(body) = buf.get(header_end..header_end + content_len).map(<[u8]>::to_vec) else { continue };
                 let (status, extra_headers, resp_body): (&str, String, Vec<u8>) = match (method, path) {
                     ("GET", "/v2/keys") => (
                         "200 OK",
@@ -144,7 +145,7 @@ async fn lkc_key_file_persist_failure_reconciles_and_retries_without_resending_p
     let auth = Arc::new(fl_lkc::personal::PersonalAuth::new(account_key, fl_lkc::personal::PersonalVersions::default(), keeper.clone()));
     sync_client.set_personal(Some(auth));
 
-    let kf = Arc::new(crate::lkc::LkcKeyFile { client: sync_client, account: "u1".into() });
+    let kf = Arc::new(crate::lkc::LkcKeyFile { client: sync_client, account: "u1".into(), session: None });
     let d = Device::new("pw1");
 
     // 1. Create identity.age: remote PUT commits, local signing watermark fails ->
@@ -191,7 +192,7 @@ async fn active_key_pending_write_blocks_conflicting_import_and_flushes_across_a
     let auth1 = Arc::new(fl_lkc::personal::PersonalAuth::new(account_key.clone(), fl_lkc::personal::PersonalVersions::default(), ToggleKeeper::new(true)));
     sync_client.set_personal(Some(auth1));
 
-    let kf = Arc::new(crate::lkc::LkcKeyFile { client: sync_client.clone(), account: "u1".into() });
+    let kf = Arc::new(crate::lkc::LkcKeyFile { client: sync_client.clone(), account: "u1".into(), session: None });
     let d = Device::new("pw1");
     let active_a = d.secrets.secret_key.lock().unwrap().clone().unwrap();
     let other_b = fl_lkc::secret_key::SecretKey::generate().format().to_string();
@@ -297,7 +298,8 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
                 };
                 buf.extend_from_slice(&tmp[..n]);
             }
-            let req_body = buf[header_end..header_end + content_len].to_vec();
+            // Cut short: the connection goes, the listener takes a retry.
+            let Some(req_body) = buf.get(header_end..header_end + content_len).map(<[u8]>::to_vec) else { continue };
             let sig_tuple = find_hdr("x-signature").map(|sig| {
                 let ver = find_hdr("x-sync-version").unwrap_or_default();
                 ("u1".to_string(), pk_srv.clone(), format!("{sig}|{ver}"))
@@ -472,7 +474,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
     let sk_a = dev_a.secrets.secret_key.lock().unwrap().clone();
     let sync_key_a = dev_a.key(&key_file).await.unwrap();
     let client_a = make_client().await;
-    let log_a = LogSync::new(dev_a.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_a.clone(), account: "u1".into() }), sync_key_a);
+    let log_a = LogSync::new(dev_a.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_a.clone(), account: "u1".into(), session: None }), sync_key_a);
 
     // 1. Pre-signing: Device A uploads large record `pre` (>64 KiB) UNSIGNED at seq 1.
     let pre_val = json!({ "a": 1, "payload": "p".repeat(70 << 10) });
@@ -518,7 +520,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
     let init_b = fl_lkc::personal::PersonalVersions::from_json(r#"{"v":2,"signed_blobs":["serverbox"]}"#).unwrap();
     client_b.set_personal(Some(Arc::new(fl_lkc::personal::PersonalAuth::new(account_key.clone(), init_b.clone(), keeper_b))));
     assert_eq!(client_b.download_blob_bytes("op-def.age").await.unwrap_err().kind, fl_lkc::sync::Kind::Untrusted);
-    let log_b = LogSync::new(dev_b.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_b, account: "u1".into() }), sync_key_b);
+    let log_b = LogSync::new(dev_b.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_b, account: "u1".into(), session: None }), sync_key_b);
     log_b.sync().await.unwrap();
     assert_eq!(dev_b.host.value("servers", "pre"), Some(pre_val.clone()));
     assert_eq!(dev_b.host.value("servers", "post"), Some(post_val));
@@ -536,7 +538,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
     };
     let client_b2 = make_client().await;
     client_b2.set_personal(Some(signed_apps_auth()));
-    let log_b2 = LogSync::new(dev_b2.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_b2, account: "u1".into() }), sync_key_b2);
+    let log_b2 = LogSync::new(dev_b2.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_b2, account: "u1".into(), session: None }), sync_key_b2);
     let snapshot_before_b2 = snapshot.lock().unwrap().clone();
     log_b2.sync().await.unwrap();
     assert_eq!(dev_b2.host.value("servers", "pre"), Some(pre_val.clone()));
@@ -557,7 +559,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
         let sync_key = dev.key(&key_file).await.unwrap();
         let client = make_client().await;
         client.set_personal(Some(signed_apps_auth()));
-        let log = LogSync::new(dev.host.clone(), Arc::new(crate::lkc::LkcLog { client, account: "u1".into() }), sync_key);
+        let log = LogSync::new(dev.host.clone(), Arc::new(crate::lkc::LkcLog { client, account: "u1".into(), session: None }), sync_key);
         (dev, log)
     };
     let (dev_b3, log_b3) = fresh_reader().await;
@@ -587,7 +589,7 @@ async fn lkc_retained_pre_signing_blob_remains_readable_while_stripped_signed_bl
         init_b,
         Arc::new(SimpleKeeper(Mutex::new(String::new()))),
     ))));
-    let log_c = LogSync::new(dev_c.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_c, account: "u1".into() }), sync_key_c);
+    let log_c = LogSync::new(dev_c.host.clone(), Arc::new(crate::lkc::LkcLog { client: client_c, account: "u1".into(), session: None }), sync_key_c);
     assert!(matches!(log_c.sync().await, Err(Error::Untrusted(_))));
 
     server.abort();

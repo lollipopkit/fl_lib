@@ -143,7 +143,7 @@ impl<S: Store> SyncClient<S> {
             if expected_id.is_some() {
                 for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                     let Some(entry_id) = expected_id else { break };
-                    let flushed = auth.flush_pending_versions().await;
+                    let flushed = auth.flush_pending_versions(&self.observer(auth_gen)).await;
                     let lock = self.file_lock(name);
                     let _file_guard = lock.lock().await;
                     match flushed {
@@ -216,10 +216,10 @@ impl<S: Store> SyncClient<S> {
                 }
                 self.ensure_personal_gen(auth_gen)?;
             }
-            auth.flush_pending_versions().await?;
+            auth.flush_pending_versions(&self.observer(auth_gen)).await?;
             self.ensure_personal_gen(auth_gen)?;
             self.same_session(session)?;
-            auth.ensure_published(&self.session, false).await?;
+            auth.ensure_published(&self.session, session, false).await?;
             self.ensure_personal_gen(auth_gen)?;
             let mut version = if write_once_blob { 1 } else { auth.next_file_version(&self.app, name).await? };
             let mut republished = false;
@@ -268,7 +268,7 @@ impl<S: Store> SyncClient<S> {
                     Err(e) if !republished && matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
                         self.ensure_personal_gen(auth_gen)?;
                         self.same_session(session)?;
-                        auth.ensure_published(&self.session, true).await?;
+                        auth.ensure_published(&self.session, session, true).await?;
                         republished = true;
                     }
                     Err(e) => return Err(e),
@@ -315,13 +315,7 @@ impl<S: Store> SyncClient<S> {
         if self.session.identity() != Some(start_session) {
             return Err(Error::new(Kind::SignedOut, "session changed before upload"));
         }
-        let (active_gen, active_personal_attached) = {
-            let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-            if start_personal_attached && (slot.generation != start_gen || slot.auth.is_none()) {
-                return Err(Error::new(Kind::SignedOut, "personal signing auth changed before upload"));
-            }
-            (slot.generation, slot.auth.is_some())
-        };
+        let (active_gen, active_personal_attached) = self.admit_personal(start_gen, start_personal_attached, "upload")?;
         let bound = Some((start_session, active_gen, active_personal_attached));
         let etag = if size <= DIRECT_MAX {
             let response = self
@@ -442,6 +436,18 @@ impl<S: Store> SyncClient<S> {
         Err(Error::new(Kind::Unreachable, "the store never showed the upload"))
     }
 
+    /// The personal auth a write that began under [start_gen] goes under,
+    /// once its file lock is held: refused when it was attached, detached or
+    /// replaced meanwhile, so none begun unsigned is sent after signing
+    /// starts and none begun signed is sent under another auth.
+    fn admit_personal(&self, start_gen: u64, start_attached: bool, what: &str) -> Result<(u64, bool), Error> {
+        let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.generation != start_gen || slot.auth.is_some() != start_attached {
+            return Err(Error::new(Kind::SignedOut, format!("personal signing auth changed before {what}")));
+        }
+        Ok((slot.generation, start_attached))
+    }
+
     /// Removes [name], if [if_match] (when given) is its version. `false`
     /// when there was no such file.
     pub async fn delete(&self, name: &str, if_match: Option<&str>) -> Result<bool, Error> {
@@ -460,13 +466,7 @@ impl<S: Store> SyncClient<S> {
         if self.session.identity() != Some(start_session) {
             return Err(Error::new(Kind::SignedOut, "session changed before delete"));
         }
-        let (active_gen, active_personal_attached) = {
-            let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-            if start_personal_attached && slot.generation != start_gen {
-                return Err(Error::new(Kind::SignedOut, "personal signing auth changed before delete"));
-            }
-            (slot.generation, slot.auth.is_some())
-        };
+        let (active_gen, active_personal_attached) = self.admit_personal(start_gen, start_personal_attached, "delete")?;
         let response = self
             .send_for(
                 Some((start_session, active_gen, active_personal_attached)),

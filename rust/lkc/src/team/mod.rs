@@ -429,11 +429,20 @@ pub enum Reencrypted {
 /// Homebase's teams API for the signed-in account, as it is.
 pub struct TeamClient<S: Store> {
     session: Arc<Session<S>>,
+    /// The session every call goes under; `None`: the one signed in when
+    /// each call begins.
+    identity: Option<u64>,
 }
 
 impl<S: Store> TeamClient<S> {
     pub fn new(session: Arc<Session<S>>) -> Self {
-        Self { session }
+        Self { session, identity: None }
+    }
+
+    /// Its calls made under session [identity] only: one signed in since is
+    /// refused before anything is sent, and a refusal ends [identity] only.
+    pub fn under(session: Arc<Session<S>>, identity: u64) -> Self {
+        Self { session, identity: Some(identity) }
     }
 
     pub fn session(&self) -> &Arc<Session<S>> {
@@ -443,7 +452,9 @@ impl<S: Store> TeamClient<S> {
     async fn call<T: serde::de::DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T, TeamError> {
         let client = self.session.client();
         let url = client.api_url(path);
-        let token = self.session.access_token().await.map_err(|e| match e.failure {
+        // A refusal answered late ends the session it was sent under only.
+        let identity = self.identity.or_else(|| self.session.identity()).ok_or(TeamError::SignedOut)?;
+        let token = self.session.access_token_for(identity).await.map_err(|e| match e.failure {
             Failure::Rejected => TeamError::SignedOut,
             _ => TeamError::Unreachable(e.detail),
         })?;
@@ -460,12 +471,12 @@ impl<S: Store> TeamClient<S> {
                 return Err(TeamError::Invalid(format!("{url}: answer too large")));
             }
         }
-        let data = self.answer(&url, status, &bytes).await?;
+        let data = self.answer(identity, &url, status, &bytes).await?;
         serde_json::from_value(data).map_err(|e| TeamError::Invalid(format!("{url}: {e}")))
     }
 
     /// Homebase's answer: `data` on code 0, else what the refusal means.
-    async fn answer(&self, url: &str, status: u16, body: &[u8]) -> Result<Value, TeamError> {
+    async fn answer(&self, identity: u64, url: &str, status: u16, body: &[u8]) -> Result<Value, TeamError> {
         if status >= 500 || status == 429 {
             return Err(TeamError::Unreachable(format!("{url}: HTTP {status}")));
         }
@@ -481,7 +492,7 @@ impl<S: Store> TeamClient<S> {
             // token homebase no longer takes.
             Some(Some(2)) if reason == "team_role" => Err(TeamError::Perm),
             Some(Some(2)) if reason.is_empty() => {
-                self.session.forget(format!("homebase refused the session at {url}")).await;
+                self.session.forget_for(Some(identity), format!("homebase refused the session at {url}")).await;
                 Err(TeamError::SignedOut)
             }
             Some(Some(3)) if reason.is_empty() => Err(TeamError::NotFound),

@@ -884,6 +884,9 @@ impl Sender {
                 Read::Gone => None,
                 Read::Value(v) => Some(v),
             };
+            // An edit the host has not stamped yet would leave the stamp
+            // looking unchanged: stamped first, then compared.
+            core.host.stamp().await?;
             if stamp_of().await? != Some(h) {
                 continue;
             }

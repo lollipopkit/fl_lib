@@ -24,7 +24,7 @@ impl<S: Store> SyncClient<S> {
         if expected_id.is_some() {
             for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                 let Some(entry_id) = expected_id else { break };
-                let flushed = auth.flush_pending_versions().await;
+                let flushed = auth.flush_pending_versions(&self.observer(auth_gen)).await;
                 let current_log = auth.signed_log_id(&self.app).await;
                 match flushed {
                     Ok(()) => {
@@ -110,10 +110,10 @@ impl<S: Store> SyncClient<S> {
             }
             self.ensure_personal_gen(auth_gen)?;
         }
-        auth.flush_pending_versions().await?;
+        auth.flush_pending_versions(&self.observer(auth_gen)).await?;
         self.ensure_personal_gen(auth_gen)?;
         self.same_session(session)?;
-        auth.ensure_published(&self.session, false).await?;
+        auth.ensure_published(&self.session, session, false).await?;
         self.ensure_personal_gen(auth_gen)?;
         let sig = auth.sign_batch(&self.app, key, &body).await;
         let mut ticket = self.observation_ticket(auth_gen);
@@ -121,7 +121,7 @@ impl<S: Store> SyncClient<S> {
             Err(e) if matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
                 self.ensure_personal_gen(auth_gen)?;
                 self.same_session(session)?;
-                auth.ensure_published(&self.session, true).await?;
+                auth.ensure_published(&self.session, session, true).await?;
                 self.ensure_personal_gen(auth_gen)?;
                 let sig = auth.sign_batch(&self.app, key, &body).await;
                 // Sent again: its place is now.
@@ -221,11 +221,11 @@ impl<S: Store> SyncClient<S> {
             if let Some((auth_gen, auth)) = &auth {
                 self.ensure_personal_gen(*auth_gen)?;
                 if let Some(ref log_id) = compacted_log
-                    && !self.retain_log_commits(*auth_gen, Some(log_id), ticket)
+                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await
                 {
                     return Err(superseded_log());
                 }
-                auth.flush_pending_versions().await?;
+                auth.flush_pending_versions(&self.observer(*auth_gen)).await?;
                 self.ensure_personal_gen(*auth_gen)?;
             }
             return Ok((LogRead::Compacted { log: compacted_log, snapshot_seq }, auth.is_some()));
@@ -246,7 +246,7 @@ impl<S: Store> SyncClient<S> {
             // and is not taken: the log is read again from there.
             let bound = auth.verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at(*auth_gen, ticket)).await?;
             self.ensure_personal_gen(*auth_gen)?;
-            if !bound || !self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket) {
+            if !bound || !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await {
                 return Err(superseded_log());
             }
         }

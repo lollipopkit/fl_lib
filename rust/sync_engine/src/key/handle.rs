@@ -150,8 +150,8 @@ impl SyncKey {
     /// from a CAS miss (`Ok(None)` -> HTTP 412) and uncommitted transport errors.
     pub(super) async fn commit_key_file(&self, body: Vec<u8>, if_version: Option<String>) -> Result<Option<(String, Option<String>)>> {
         let id = self.id();
-        let superseded = self.admit_write(&id)?;
-        self.put_key_file(id, superseded, body, if_version).await
+        let admitted = self.admit_write(&id)?;
+        self.put_key_file(id, admitted, body, if_version).await
     }
 
     /// [Self::commit_key_file] behind a pre-CAS write intent for `(epoch,
@@ -169,8 +169,8 @@ impl SyncKey {
         self.ring.dispatching(&id, &staged.intent).await;
         // Admitted last: nothing is awaited between the check and the PUT, so
         // no account switch meanwhile sends it under another.
-        let superseded = match self.admit_write(&id) {
-            Ok(seq) => seq,
+        let admitted = match self.admit_write(&id) {
+            Ok(admitted) => admitted,
             Err(e) => {
                 // A rollback that fails leaves an intent for a write that never
                 // committed: it goes once the verified epoch floor passes it.
@@ -178,31 +178,35 @@ impl SyncKey {
                 return Err(e);
             }
         };
-        let res = self.put_key_file(id.clone(), superseded, body, if_version).await;
+        let res = self.put_key_file(id.clone(), admitted, body, if_version).await;
         if matches!(res, Ok(None)) {
             let _ = self.ring.rollback_write_intent(&id, self.forget_gen, &staged).await;
         }
         res
     }
 
-    /// Whether a write may be dispatched now, with the pending writes it would
-    /// supersede: those committed already to the store it goes to, so a CAS
-    /// that wins there lands after them.
-    fn admit_write(&self, id: &str) -> Result<Vec<u64>> {
+    /// Whether a write may be dispatched now: the store it goes to, taken
+    /// with the check, and the pending writes it would supersede, those
+    /// committed already to that store, so a CAS that wins there lands after
+    /// them.
+    fn admit_write(&self, id: &str) -> Result<Admitted> {
         let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
         self.writable_in(&table, id)?;
         let file = self.file();
-        Ok(table.pending_writes.get(id).into_iter().flatten().filter(|pw| Arc::ptr_eq(&pw.file, &file)).map(|pw| pw.seq).collect())
+        let superseded = table.pending_writes.get(id).into_iter().flatten().filter(|pw| Arc::ptr_eq(&pw.file, &file)).map(|pw| pw.seq).collect();
+        Ok(Admitted { file, superseded })
     }
 
+    /// Sent to the store [admitted] names, even when the handle is bound to
+    /// another meanwhile: its pending writes are what it supersedes.
     async fn put_key_file(
         &self,
         id: String,
-        superseded: Vec<u64>,
+        admitted: Admitted,
         body: Vec<u8>,
         if_version: Option<String>,
     ) -> Result<Option<(String, Option<String>)>> {
-        let file = self.file();
+        let Admitted { file, superseded } = admitted;
         match file.write(body.clone(), if_version.clone()).await {
             Ok(Some(version)) => {
                 let forgotten = {
@@ -453,6 +457,12 @@ impl SyncKey {
         let parsed = self.lock().parsed.clone();
         open_with(sealed, &parsed)
     }
+}
+
+/// A key-file write let through [SyncKey::admit_write].
+pub(super) struct Admitted {
+    file: Arc<dyn KeyFile>,
+    superseded: Vec<u64>,
 }
 
 impl Seal for SyncKey {

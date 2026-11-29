@@ -296,6 +296,9 @@ impl KeyRing {
         let id = file.id();
         validate_remote_id(&id)?;
         let (key, start_lkc_tokens) = {
+            // Rebound under the pending lock: a settlement that found the
+            // handle and its store current writes before this replaces them.
+            let _settling = self.0.pending_lock.lock().await;
             let mut table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
             let tokens = if lkc {
                 if table

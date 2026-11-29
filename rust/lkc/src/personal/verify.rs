@@ -167,11 +167,17 @@ impl PersonalAuth {
         if let Some(seq) = first_signed {
             marked.mark_log_signed_at(app, log, seq);
         }
+        // A batch written here on this log whose binding is not saved yet
+        // holds the page to it too, and is saved with it.
+        let unsaved = held.unsaved_bindings.get(app).filter(|(l, _)| log == Some(l.as_str())).map(|(_, seq)| *seq);
+        if let Some(seq) = unsaved {
+            marked.mark_log_signed_at(app, log, seq);
+        }
         // Checked before anything is observed: a page refused moves nothing.
         stripped(&marked)?;
         // Its log observed, then its binding saved, then still observed: as
         // [Self::bind_snapshot_ordered] binds a snapshot's.
-        let moving = log.filter(|_| first_signed.is_some());
+        let moving = log.filter(|_| first_signed.is_some() || unsaved.is_some());
         if let Some(l) = moving
             && !observer.commit(l)?
         {
@@ -182,7 +188,7 @@ impl PersonalAuth {
             return Ok(false);
         }
         match moving {
-            Some(l) => Self::save_binding_ordered(&self.keeper, &mut held, app, l, marked, observer, false).await,
+            Some(l) => Self::save_binding_ordered(&self.keeper, &mut held, app, l, marked, observer, None).await,
             None => Self::save_bound(&self.keeper, &mut held, marked).await.map(|_| true),
         }
     }

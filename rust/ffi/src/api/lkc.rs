@@ -326,8 +326,9 @@ impl LkcPersonalAuth {
 #[frb(opaque)]
 pub struct LkcSync {
     client: Arc<SyncClient<DartStore>>,
-    /// The listening going on, stopped when replaced: one connection at most.
-    listening: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    /// The listening going on, stopped when replaced: one connection at most,
+    /// shared with its [LkcSync::pinned] copies.
+    listening: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
     /// The session each call through this one goes under ([LkcSync::pinned]).
     pinned: Option<u64>,
 }
@@ -336,7 +337,7 @@ impl LkcSync {
     /// [app]: `serverbox`, `gptbox`, …
     #[frb(sync)]
     pub fn new(session: &LkcSession, app: String) -> LkcSync {
-        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: std::sync::Mutex::new(None), pinned: None }
+        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: Arc::default(), pinned: None }
     }
 
     /// The session signed in now, `None` signed out: what [LkcSync::pinned]
@@ -350,14 +351,17 @@ impl LkcSync {
     /// since is refused before anything is sent.
     #[frb(sync)]
     pub fn pinned(&self, identity: u64) -> LkcSync {
-        Self { client: self.client.clone(), listening: std::sync::Mutex::new(None), pinned: Some(identity) }
+        Self { client: self.client.clone(), listening: self.listening.clone(), pinned: Some(identity) }
     }
 
     async fn run<T>(&self, call: impl Future<Output = Result<T, SyncFailure>>) -> Result<T, SyncFailure> {
-        match self.pinned {
-            Some(identity) => self.client.under_session(identity, call).await,
-            None => call.await,
-        }
+        self.client.under_session(self.pinned, call).await
+    }
+
+    /// What the engine on this sync goes under ([LkcSync::pinned]).
+    #[frb(ignore)]
+    pub(crate) fn pinned_session(&self) -> Option<u64> {
+        self.pinned
     }
 
     /// Attaches personal-space signing and rollback protection.
@@ -471,9 +475,13 @@ impl LkcSync {
         }
         // On the bridge's runtime by name: a sync call runs on Dart's thread,
         // where no runtime is current for `tokio::spawn`.
+        // Pinned, every connection is made under that session: the stream
+        // ends once it is signed out instead of listening as another.
+        let client = self.client.clone();
+        let pinned = self.pinned;
         FLUTTER_RUST_BRIDGE_HANDLER
             .async_runtime()
-            .spawn(crate::lkc_bridge::forward(self.client.clone(), sink, stopped));
+            .spawn(async move { client.under_session(pinned, crate::lkc_bridge::forward(client.clone(), sink, stopped)).await });
     }
 
     /// Closes the connection [LkcSync::listen] holds.
@@ -487,7 +495,10 @@ impl LkcSync {
 
 impl Drop for LkcSync {
     fn drop(&mut self) {
-        self.stop_listening();
+        // The last of it and its pinned copies.
+        if Arc::strong_count(&self.listening) == 1 {
+            self.stop_listening();
+        }
     }
 }
 

@@ -346,6 +346,19 @@ final class SecureProp {
     }
   }
 
+  /// Removes what this device alone keeps of it. A value in [storage] stays
+  /// where that is iCloud Keychain, which removing would take from every
+  /// device: true then.
+  Future<bool> removeHere() async {
+    final legacy = _legacy;
+    if (legacy == null) {
+      await storage.delete(key: key);
+      return false;
+    }
+    await legacy.delete(key: key);
+    return inSyncedStore();
+  }
+
   /// Whether the value is only in [legacy], a store apart: set by an older
   /// build, or refused by [storage]. [write] moves it.
   Future<bool> inLegacyOnly() async {

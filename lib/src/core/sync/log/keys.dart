@@ -84,6 +84,10 @@ abstract final class SyncKeyring {
 
   static Future<T> _said<T>(Future<T> Function() run) async {
     try {
+      // The keys read the slots only once an import made without them is in.
+      for (var barrier = _importing; barrier != null; barrier = _importing) {
+        await barrier;
+      }
       return await syncCall(run);
     } finally {
       _syncNotifiers();
@@ -131,6 +135,11 @@ abstract final class SyncKeyring {
   /// they exist: that one checks and writes with none between.
   static Future<void> _slotLock = Future.value();
 
+  /// An import made before the keys exist, until it is in: every call to the
+  /// keys waits for it ([_said]), so none made meanwhile reads a slot before
+  /// it is written.
+  static Future<void>? _importing;
+
   static Future<T> _withSlotLock<T>(Future<T> Function() f) {
     final run = _slotLock.then((_) => f());
     _slotLock = run.then((_) {}, onError: (_) {});
@@ -159,8 +168,16 @@ abstract final class SyncKeyring {
         return;
       }
       // No keys here yet: checked against the slots as they are when written,
-      // none of the keys' writes between (they may be made meanwhile).
-      await _withSlotLock(() => _importWithoutKeys(canonical, expectEmptyBefore));
+      // none of the keys' reads or writes between (they may be made
+      // meanwhile, and wait).
+      final done = Completer<void>();
+      _importing = done.future;
+      try {
+        await _withSlotLock(() => _importWithoutKeys(canonical, expectEmptyBefore));
+      } finally {
+        _importing = null;
+        done.complete();
+      }
     });
   }
 
@@ -169,8 +186,14 @@ abstract final class SyncKeyring {
     return raw == null || raw.trim().isEmpty ? null : (normalizeSecretKey(raw) ?? raw.trim());
   }
 
+  /// Optional test hook awaited inside an import made before the keys
+  /// exist, once it has read the slots.
+  @visibleForTesting
+  static Future<void> Function()? debugDuringImport;
+
   static Future<void> _importWithoutKeys(String canonical, bool expectEmptyBefore) async {
     final current = await _heldSecretKey();
+    await debugDuringImport?.call();
     if (expectEmptyBefore && current != null && current != canonical) {
       throw StateError('A staged secret key already committed while importing');
     }
@@ -200,10 +223,8 @@ abstract final class SyncKeyring {
       throw StateError('A secret key has an unresolved remote write intent; refusing conflicting import');
     }
     if (staged != null && staged != canonical) {
-      // Keys made since this began may be sealing with it: asked again,
-      // the keys decide.
-      if (ready) throw StateError('A staged secret key is being committed; try again');
-      // Left by an earlier run: one a remote holds stays.
+      // Left by an earlier run (keys made since wait for this): one a remote
+      // holds stays.
       if (current == null && _decoded(_epochsProp.get()).keys.any((k) => k.startsWith('2fa:'))) {
         throw StateError('A staged secret key has a committed remote write; refusing conflicting import');
       }
@@ -244,6 +265,10 @@ abstract final class SyncKeyring {
     _accountKeySealedFor = account;
     _syncNotifiers();
   }
+
+  /// Whether [account]'s LK Cloud account key is sealed with a secret key
+  /// this device does not hold ([accountKeySealed]).
+  static bool accountKeySealedFor(String account) => _accountKeySealedFor == account;
 
   /// Clears [_accountKeySealedFor] when signed out (`account == null`) or when
   /// it was recorded for [account].
@@ -372,6 +397,40 @@ abstract final class SyncKeyring {
   /// password, so another Apple device of the person's has them.
   static SecureProp _kept(String id) => SecureProp('syncIdentity.$id', storage: SecureStore.synced, legacy: SecureStore.storage);
 
+  /// The remotes forgotten here whose keys stay in iCloud Keychain for the
+  /// person's other devices: not read here until written again (JSON list).
+  /// Device local. Key is permanent.
+  static const _keptHiddenProp = PrefProp<String>('sync_key_kept_hidden');
+
+  static Set<String> _keptHidden() {
+    final raw = _keptHiddenProp.get();
+    if (raw == null) return {};
+    try {
+      return {...(jsonDecode(raw) as List).cast<String>()};
+    } on Object {
+      return {};
+    }
+  }
+
+  static Future<void> _setKeptHidden(String id, bool hidden) async {
+    final all = _keptHidden();
+    if (!(hidden ? all.add(id) : all.remove(id))) return;
+    all.isEmpty ? await _keptHiddenProp.remove() : await _keptHiddenProp.set(jsonEncode(all.toList()));
+  }
+
+  static Future<String?> _readKept(String id) async =>
+      _keptHidden().contains(id) ? null : _kept(id).read(limited: false);
+
+  /// [identities] as [id]'s keys; none: forgotten here, the copy other
+  /// devices read kept.
+  static Future<void> _writeKept(String id, String identities) async {
+    if (identities.isNotEmpty) {
+      await _kept(id).write(identities, limited: false);
+      return _setKeptHidden(id, false);
+    }
+    await _setKeptHidden(id, await _kept(id).removeHere());
+  }
+
   /// Each key file's epoch as this device last opened it (JSON). Device
   /// local. Key is permanent.
   static const _epochsProp = PrefProp<String>('sync_key_epochs');
@@ -421,11 +480,8 @@ abstract final class SyncKeyring {
         await _pendingSecretKeyProp.write(staging, limited: false);
       })),
       'secrets.allowAutoGenerate' => syncReply(() async => allowAutoGenerateSecretKey?.call() ?? true),
-      'secrets.kept' => syncReply(() => _kept(a as String).read(limited: false)),
-      'secrets.setKept' => syncReply(() {
-        final ids = (a as Map)['identities'] as String;
-        return _kept(a['id'] as String).write(ids.isEmpty ? null : ids, limited: false);
-      }),
+      'secrets.kept' => syncReply(() => _readKept(a as String)),
+      'secrets.setKept' => syncReply(() => _writeKept((a as Map)['id'] as String, a['identities'] as String)),
       'secrets.epochs' => syncReply(() => _decoded(_epochsProp.get())),
       'secrets.setEpochs' => syncReply(() async {
         final all = a as Map;
@@ -461,8 +517,11 @@ abstract final class SyncKeyring {
     secretKeyGenerated.value = null;
     allowAutoGenerateSecretKey = null;
     debugOnExternalStage = null;
+    debugDuringImport = null;
     _accountKeySealedFor = null;
     _lastLkcAccount = (false, null);
     _secretKeyLock = Future.value();
+    _slotLock = Future.value();
+    _importing = null;
   }
 }

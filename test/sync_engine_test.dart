@@ -409,10 +409,33 @@ void main() {
     await PrefStore.shared.clear();
     await SyncKeyring.storeSecretKey(keyB);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+    expect(await SyncKeyring.pendingSecretKey(), isNull, reason: 'the staged key it replaced goes');
     // Written there under it (an epoch marked two-factor): it stays.
     FlutterSecureStorage.setMockInitialValues({'syncSecretKeyPending': keyA});
     await PrefStore.shared.set('sync_key_epochs', '{"2fa:account":1}');
     await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
+    expect(await SyncKeyring.pendingSecretKey(), keyA);
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
+  });
+
+  test('a key asked for while an import made before the keys runs reads the imported one', () async {
+    final keyA = SyncKeyring.generateSecretKey();
+    final keyB = SyncKeyring.generateSecretKey();
+    FlutterSecureStorage.setMockInitialValues({'bakPwd': 'pw', 'syncSecretKeyPending': keyA});
+    await PrefStore.shared.clear();
+    SyncKeyring.resetForTest();
+    Future<String?>? asked;
+    var answered = false;
+    SyncKeyring.debugDuringImport = () async {
+      // The keys made meanwhile, and asked for the one to seal with.
+      SyncKeyring.init(label: 'Test sync key');
+      asked = SyncKeyring.secretKeyCandidate()..whenComplete(() => answered = true);
+      await pumpEventQueue();
+      expect(answered, isFalse, reason: 'the slots are read once the import is in');
+    };
+    await SyncKeyring.storeSecretKey(keyB);
+    expect(await asked, keyB);
+    expect(await SyncKeyring.pendingSecretKey(), isNull);
   });
 
   group('FileLogSync WebDAV binding', () {

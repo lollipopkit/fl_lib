@@ -362,7 +362,10 @@ impl<S: Store> TeamClient<S> {
             };
             // The key before signs only when it is the chain's tail.
             let prev = key.previous.as_ref().filter(|p| p.verifying_key().to_bytes() == tail);
-            if refuse_reset && head.prev_signing_key.is_some() && prev.is_none() {
+            // A head of another key is followed only by a signature of the
+            // one before: a head without its tail is not reset either.
+            let other_head = head.signing_key.as_deref().is_some_and(|k| k != signing_key);
+            if refuse_reset && prev.is_none() && (head.prev_signing_key.is_some() || other_head) {
                 return Err(TeamError::Untrusted("remote signing key head differs from local account key; refusing silent reset".into()));
             }
             let message = crypto::user_key_message(key.user_id(), seq, &recipient, &key.signing_raw(), &tail);

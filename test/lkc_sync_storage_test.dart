@@ -415,6 +415,13 @@ void main() {
     final otherDevice = newClient();
     expect(await otherDevice.ensurePersonalAuth('test'), isFalse);
     expect(SyncKeyring.secretKeyMissing.value, isTrue);
+    // Nothing of the account goes unsigned from it, though it saw nothing signed.
+    final before = Map.of(files);
+    final unsigned = LkcRemoteStorage(otherDevice, 'test');
+    final local = File('${Directory.systemTemp.createTempSync('lkc-unsigned').path}/bak')..writeAsStringSync('x');
+    await expectLater(unsigned.upload(relativePath: 'bak', localPath: local.path), throwsA(isA<SyncSecretKeyMissing>()));
+    await expectLater(unsigned.delete('bak'), throwsA(isA<SyncSecretKeyMissing>()));
+    expect(files, before);
   });
 
   test('LkcLogSync suppresses stale opening failures and publishes current opening failures', () async {
@@ -923,9 +930,13 @@ void main() {
       entered.complete();
       await release.future;
     };
-    addTearDown(() => LkcClient.debugInPassphraseChange = null);
+    addTearDown(() {
+      LkcClient.debugInPassphraseChange = null;
+      // One held at the hook goes on, the test failing or not.
+      if (!release.isCompleted) release.complete();
+    });
     final firstChange = c1.changePersonalAuthPassphrase(old: 'newPw', newPassphrase: 'queuedPw');
-    await entered.future;
+    await _reach('the first change at its hook', entered.future, firstChange);
     final secondChange = c1.changePersonalAuthPassphrase(old: 'queuedPw', newPassphrase: 'finalPw');
     c1.user.value = LkcUser(id: 'u2', name: 'u2', group: 'user', createdAt: now, updatedAt: now);
     release.complete();

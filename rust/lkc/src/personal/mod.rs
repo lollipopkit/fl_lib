@@ -218,6 +218,10 @@ struct VersionState {
     /// per app, so a detached snapshot recovery probe cannot rewind a log
     /// binding already recorded under the same auth generation.
     recorded_log_ids: BTreeMap<String, String>,
+    /// Per app, a batch's log binding `(log, seq)` its save failed for, kept
+    /// apart from [data] (what was accepted) until it is saved while its log
+    /// is still the one observed ([PersonalAuth::flush_pending_versions]).
+    unsaved_bindings: BTreeMap<String, (String, i64)>,
 }
 
 /// Signs outgoing writes and verifies incoming reads for one user's personal
@@ -241,6 +245,7 @@ impl PersonalAuth {
                 dirty: false,
                 seen_signed_blobs: BTreeSet::new(),
                 recorded_log_ids: BTreeMap::new(),
+                unsaved_bindings: BTreeMap::new(),
             }),
             keeper,
             published: AsyncMutex::new(false),
@@ -309,10 +314,32 @@ impl PersonalAuth {
     }
 
     /// Retries persisting any committed write whose previous
-    /// [`VersionKeeper::save`] failed, without re-sending remote writes.
-    pub async fn flush_pending_versions(&self) -> Result<(), Error> {
+    /// [`VersionKeeper::save`] failed, without re-sending remote writes. A
+    /// batch's log binding is saved only while [observer] still takes its
+    /// log, and dropped once another is observed.
+    pub async fn flush_pending_versions(&self, observer: &impl LogObserver) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
-        Self::flush(&self.keeper, &mut held).await
+        Self::flush(&self.keeper, &mut held).await?;
+        let apps: Vec<String> = held.unsaved_bindings.keys().cloned().collect();
+        for app in apps {
+            let Some((log, seq)) = held.unsaved_bindings.get(&app).cloned() else { continue };
+            if !observer.confirm(&log)? {
+                held.unsaved_bindings.remove(&app);
+                continue;
+            }
+            let mut bound = held.data.clone();
+            bound.mark_log_signed_at(&app, Some(&log), seq);
+            Self::save_binding_ordered(&self.keeper, &mut held, &app, &log, bound, observer, Some(seq)).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs [observe], an observation of the live log made outside a
+    /// verification, in order with the binding saves: none moves the log
+    /// observed while one is confirmed and saved.
+    pub async fn ordered_observation<T>(&self, observe: impl FnOnce() -> T) -> T {
+        let _held = self.versions.lock().await;
+        observe()
     }
 
     async fn flush(keeper: &Arc<dyn VersionKeeper>, held: &mut VersionState) -> Result<(), Error> {
@@ -328,20 +355,23 @@ impl PersonalAuth {
     /// reset when `/v2/keys` already holds a different signing key: the
     /// account key is read again first, as another device may have rotated
     /// it.
-    pub async fn ensure_published<S: Store>(&self, session: &Arc<Session<S>>, force: bool) -> Result<(), Error> {
-        match self.publish(session, force).await {
-            Err(e) if e.kind == Kind::Untrusted && self.refresh_key().await == Refresh::Rotated => self.publish(session, true).await,
+    ///
+    /// Made under session [identity], the write's: a refusal answered late
+    /// ends that session only.
+    pub async fn ensure_published<S: Store>(&self, session: &Arc<Session<S>>, identity: u64, force: bool) -> Result<(), Error> {
+        match self.publish(session, identity, force).await {
+            Err(e) if e.kind == Kind::Untrusted && self.refresh_key().await == Refresh::Rotated => self.publish(session, identity, true).await,
             other => other,
         }
     }
 
-    async fn publish<S: Store>(&self, session: &Arc<Session<S>>, force: bool) -> Result<(), Error> {
+    async fn publish<S: Store>(&self, session: &Arc<Session<S>>, identity: u64, force: bool) -> Result<(), Error> {
         let mut done = self.published.lock().await;
         if *done && !force {
             return Ok(());
         }
         let key = self.key.read().await.clone();
-        TeamClient::new(session.clone()).publish_no_reset(&key).await.map_err(|e| match e {
+        TeamClient::under(session.clone(), identity).publish_no_reset(&key).await.map_err(|e| match e {
             TeamError::SignedOut => Error::new(Kind::SignedOut, e.to_string()),
             TeamError::Unreachable(d) => Error::new(Kind::Unreachable, d),
             TeamError::Refused(r) => Error::new(Kind::Refused(r), "publish signing key refused"),
@@ -423,7 +453,7 @@ impl PersonalAuth {
         }
         let mut bound = held.data.clone();
         bound.mark_log_signed_at(app, Some(log), seq);
-        Self::save_binding_ordered(&self.keeper, &mut held, app, log, bound, observer, true).await
+        Self::save_binding_ordered(&self.keeper, &mut held, app, log, bound, observer, Some(seq)).await
     }
 
     pub async fn record_snapshot_written(&self, app: &str, seq: i64) -> Result<(), Error> {
@@ -571,7 +601,7 @@ impl PersonalAuth {
         let mut bound = held.data.clone();
         bound.saw_snapshot(app, log, seq);
         match log {
-            Some(l) => Self::save_binding_ordered(keeper, held, app, l, bound, observer, false).await,
+            Some(l) => Self::save_binding_ordered(keeper, held, app, l, bound, observer, None).await,
             None => Self::save_bound(keeper, held, bound).await.map(|_| true),
         }
     }
@@ -590,30 +620,46 @@ impl PersonalAuth {
     /// with [observer]: staged until [observer] is seen still taking [log],
     /// then saved as it is and kept. Superseded meanwhile (or the auth
     /// changed), [held] stays as it was, saved so again, and `false`; a
-    /// restart before that save finds the stage and takes it back too. A
-    /// save that fails leaves [held] as it was, or, with [held_unsaved] and
-    /// [log] still observed, holds [bound] for [Self::flush_pending_versions].
+    /// restart before that save finds the stage and takes it back too.
+    ///
+    /// Called with the versions lock held, which every observation that can
+    /// move the log takes too ([Self::ordered_observation]): the log
+    /// confirmed is still the one observed when the binding is saved.
+    ///
+    /// A save that fails leaves [held] as it was; for a batch ([unsaved_seq])
+    /// whose [log] is still observed, the binding is kept apart for
+    /// [Self::flush_pending_versions], never as [held]'s own.
     async fn save_binding_ordered(
         keeper: &Arc<dyn VersionKeeper>,
         held: &mut VersionState,
         app: &str,
         log: &str,
-        bound: PersonalVersions,
+        mut bound: PersonalVersions,
         observer: &impl LogObserver,
-        held_unsaved: bool,
+        unsaved_seq: Option<i64>,
     ) -> Result<bool, Error> {
+        // One kept unsaved on this log goes with it; on another, it is
+        // superseded once this one is confirmed.
+        let unsaved = held.unsaved_bindings.get(app).cloned();
+        if let Some((l, seq)) = &unsaved
+            && l == log
+        {
+            bound.mark_log_signed_at(app, Some(log), *seq);
+        }
+        let keep_unsaved = |held: &mut VersionState| {
+            if let Some(seq) = unsaved_seq
+                && matches!(observer.confirm(log), Ok(true))
+            {
+                let seq = match held.unsaved_bindings.get(app) {
+                    Some((l, s)) if l == log => seq.min(*s),
+                    _ => seq,
+                };
+                held.unsaved_bindings.insert(app.to_string(), (log.to_string(), seq));
+            }
+        };
         if bound != held.data || held.dirty {
-            // Held for a later flush only while [log] is still the one
-            // observed: no binding stands for a log replaced meanwhile.
-            let hold_unsaved = |held: &mut VersionState, bound: PersonalVersions| {
-                if held_unsaved && matches!(observer.confirm(log), Ok(true)) {
-                    held.data = bound;
-                    held.recorded_log_ids.insert(app.to_string(), log.to_string());
-                    held.dirty = true;
-                }
-            };
             if let Err(e) = keeper.save(bound.to_json_staged(app, &held.data)).await {
-                hold_unsaved(held, bound);
+                keep_unsaved(held);
                 return Err(not_saved(e));
             }
             // What is saved now is the stage: [held] is to be saved again.
@@ -624,7 +670,7 @@ impl PersonalAuth {
                 return confirmed.map(|_| false);
             }
             if let Err(e) = keeper.save(bound.to_json()).await {
-                hold_unsaved(held, bound);
+                keep_unsaved(held);
                 return Err(not_saved(e));
             }
             held.data = bound;
@@ -632,6 +678,7 @@ impl PersonalAuth {
         } else if !observer.confirm(log)? {
             return Ok(false);
         }
+        held.unsaved_bindings.remove(app);
         held.recorded_log_ids.insert(app.to_string(), log.to_string());
         Ok(true)
     }

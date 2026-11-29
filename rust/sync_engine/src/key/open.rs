@@ -288,6 +288,11 @@ impl SyncKey {
                 // checked; retry immediately so the body can be opened with it.
                 continue;
             }
+            if !Arc::ptr_eq(&self.file(), &file) {
+                // Bound to another store meanwhile (signed in again, another
+                // server): that one is checked, this one's refusal not kept.
+                continue;
+            }
             let missing_sk = sk.is_none();
             self.lock().refused = Some((tag, missing_sk));
             {

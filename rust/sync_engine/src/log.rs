@@ -202,16 +202,24 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
         let read = self.pull_in(&run).await;
-        let pending = if read.is_ok() { self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+        let pending = if read.is_ok() { self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
         let defer_sweep = match pending {
             Some(pending)
                 if pending.log.is_some() && self.core.get(LOG).await? == pending.log && self.core.get_int(CURSOR).await? <= pending.seq =>
             {
+                {
+                    let mut held = self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner());
+                    if held.as_ref().is_some_and(|h| h.log == pending.log && h.seq == pending.seq) {
+                        *held = None;
+                    }
+                }
                 self.core.sweep_blobs_as_of(pending.named, pending.created_at).await;
                 false
             }
             // Batches followed `pending.seq` or the log was recreated: the
-            // sweep waits for a fresh snapshot covering them.
+            // sweep waits for a fresh snapshot covering them, and stays
+            // until one is written and flushed ([Self::write_snapshot],
+            // [Self::flush_pending_snapshot]), a failure meanwhile included.
             Some(_) => true,
             None => false,
         };
@@ -583,6 +591,8 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         match put {
             Ok(false) => {
                 core.host.warn(format!("Sync snapshot at {cursor}: another is there already"));
+                // That one covers the log now: no sweep waits on this device's.
+                *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Ok(true);
             }
             Ok(true) => {}

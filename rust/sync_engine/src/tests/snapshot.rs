@@ -85,7 +85,8 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
                     let (k, v) = l.split_once(':')?;
                     k.eq_ignore_ascii_case("x-signature").then(|| v.trim().to_string())
                 });
-            let req_body = buf[header_end..header_end + content_len].to_vec();
+            // Cut short: the connection goes, the listener takes a retry.
+            let Some(req_body) = buf.get(header_end..header_end + content_len).map(<[u8]>::to_vec) else { continue };
 
             let (status, extra_headers, body_bytes): (&str, String, Vec<u8>) = match (method, path) {
                 ("GET", "/v2/keys") => (
@@ -155,7 +156,7 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
     let key = d.key(&file).await.unwrap();
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
 
-    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into() });
+    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into(), session: None });
     let log_sync = LogSync::new(d.host.clone(), transport, key);
 
     // 1. Append commits seq 1 (compact=true) -> snapshot PUT commits remotely,
@@ -436,7 +437,7 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     sync_client.set_personal(Some(auth));
 
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
-    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into() });
+    let transport = Arc::new(crate::lkc::LkcLog { client: sync_client, account: "u1".into(), session: None });
     let log_sync = LogSync::new(d.host.clone(), transport, key);
 
     // 1. Snapshot at seq 1 commits remotely, local save fails -> deferred.
@@ -602,6 +603,8 @@ struct ResolvingLog {
     puts: AtomicU64,
     /// Fails the next read.
     fail_read: AtomicBool,
+    /// Fails the next snapshot put before it is sent.
+    fail_send: AtomicBool,
 }
 
 impl BlobStore for ResolvingLog {
@@ -636,6 +639,9 @@ impl LogTransport for ResolvingLog {
 
     async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
         self.puts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_send.swap(false, Ordering::SeqCst) {
+            return Err(Error::Remote("unreachable".into()));
+        }
         let written = self.inner.put_snapshot(seq, body).await?;
         match self.fail_put.lock().unwrap().take() {
             Some(log) => Err(Error::SnapshotPersistFailed { log, seq, detail: "watermark save failed".into() }),
@@ -655,12 +661,12 @@ impl LogTransport for ResolvingLog {
 /// Snapshot puts after recovery, and whether the stale blob was swept by the
 /// recovered snapshot (without writing a fresh one).
 async fn recover_snapshot(captured: Option<&str>, resolved: Option<&str>) -> (u64, bool) {
-    recover_snapshot_after(captured, resolved, false).await
+    recover_snapshot_after(captured, resolved, false, false).await
 }
 
 /// [recover_snapshot], the first read after the flush failing when
-/// [read_fails].
-async fn recover_snapshot_after(captured: Option<&str>, resolved: Option<&str>, read_fails: bool) -> (u64, bool) {
+/// [read_fails], the first snapshot put after it when [replacement_fails].
+async fn recover_snapshot_after(captured: Option<&str>, resolved: Option<&str>, read_fails: bool, replacement_fails: bool) -> (u64, bool) {
     let file = Arc::new(MemKeyFile::default());
     let d = Device::new("pw");
     let inner = MemLog::new();
@@ -671,12 +677,20 @@ async fn recover_snapshot_after(captured: Option<&str>, resolved: Option<&str>, 
         resolved: resolved.map(str::to_string),
         puts: AtomicU64::new(0),
         fail_read: AtomicBool::new(false),
+        fail_send: AtomicBool::new(false),
     });
     let sync = LogSync::new(d.host.clone(), transport.clone(), d.key(&file).await.unwrap());
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
     assert!(matches!(sync.sync().await, Err(Error::Host(_))));
     assert_eq!(transport.puts.load(Ordering::SeqCst), 1);
     inner.lock().blobs.insert("op-dead.age".into(), (b"x".to_vec(), 0));
+    if replacement_fails {
+        // The snapshot taking the deferred sweep's place fails: the sweep
+        // still waits on one, written by the next sync.
+        transport.fail_send.store(true, Ordering::SeqCst);
+        assert!(sync.sync().await.is_err());
+        assert_eq!(transport.puts.load(Ordering::SeqCst), 2);
+    }
     if read_fails {
         transport.fail_read.store(true, Ordering::SeqCst);
         assert!(sync.sync().await.is_err());
@@ -697,7 +711,10 @@ async fn recovered_snapshot_prefers_resolved_log_over_captured() {
     // No resolved binding: the captured one is kept.
     assert_eq!(recover_snapshot(Some("log-1"), None).await, (1, true));
     // A read failing after the flush keeps the sweep for the next.
-    assert_eq!(recover_snapshot_after(Some("log-1"), None, true).await, (1, true));
+    assert_eq!(recover_snapshot_after(Some("log-1"), None, true, false).await, (1, true));
+    // A replacement snapshot failing keeps the deferred sweep: the next sync
+    // writes one again.
+    assert_eq!(recover_snapshot_after(Some("log-1"), Some("log-recreated"), false, true).await, (3, false));
 }
 
 struct BlobLockedLog {

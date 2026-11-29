@@ -37,8 +37,11 @@ final class LkcRemoteStorage
     try {
       if (account != null) {
         final authed = await client.ensurePersonalAuth(app);
+        // An account whose key is sealed with a secret key not here signs
+        // its files: nothing goes unsigned, whatever this device saw so far.
         if (!authed &&
             (client.user.value == null ||
+                SyncKeyring.accountKeySealedFor(account) ||
                 await client.personalRequiresSignature(app, name: relativePath.isEmpty ? null : relativePath))) {
           throw await client.personalAuthUnavailable();
         }

@@ -271,6 +271,28 @@ final class LkcClient {
   static SecureProp _accountKeyProp(String uid) =>
       SecureProp('lkcAccountKey.$uid', storage: SecureStore.synced, legacy: SecureStore.storage);
 
+  /// Device-local: [_accountKeyProp] cleared here while the copy in iCloud
+  /// Keychain stays for the person's other devices; not read here until
+  /// written again.
+  static SecureProp _accountKeyHiddenProp(String uid) => SecureProp('lkcAccountKeyHidden.$uid');
+
+  static Future<String?> _readAccountKey(String uid) async {
+    if (await _accountKeyHiddenProp(uid).read(limited: false) != null) return null;
+    return _accountKeyProp(uid).read(limited: false);
+  }
+
+  static Future<void> _writeAccountKey(String uid, String text) async {
+    await _accountKeyProp(uid).write(text, limited: false);
+    await _accountKeyHiddenProp(uid).write(null, limited: false);
+  }
+
+  /// The account key kept here goes; one other devices read stays.
+  static Future<void> _clearAccountKeyHere(String uid) async {
+    if (await _accountKeyProp(uid).removeHere()) {
+      await _accountKeyHiddenProp(uid).write('1', limited: false);
+    }
+  }
+
   /// Device-local marker set once `lkc/identity.age` has been opened or sealed
   /// with two-factor `(passphrase, secretKey)`, rejecting later passphrase-only
   /// downgrades.
@@ -306,7 +328,7 @@ final class LkcClient {
       s.clearPersonalAuth();
     }
     if (clearCachedKey && uid != null) {
-      await _accountKeyProp(uid).write(null, limited: false);
+      await _clearAccountKeyHere(uid);
     }
   }
 
@@ -405,21 +427,13 @@ final class LkcClient {
     final gen = _personalAuthGen;
     bool stillValid() => gen == _personalAuthGen && user.value?.id == uid;
 
-    final keyProp = _accountKeyProp(uid);
     // Flush any deferred passphrase change on `lkc/identity.age` when online.
     await _flushPendingAccountKeyPassphrase(uid);
     if (!stillValid()) return false;
     LkcAccountKey? key;
-    final cached = await keyProp.read(limited: false);
+    final cached = await _readAccountKey(uid);
     if (!stillValid()) return false;
-    if (cached != null && cached.isNotEmpty) {
-      try {
-        final parsed = LkcAccountKey.fromText(text: cached);
-        if (parsed.userId() == uid) key = parsed;
-      } catch (e) {
-        Loggers.app.warning('Ignoring unreadable cached account key', e);
-      }
-    }
+    if (_parsedAccountKey(cached) case final parsed? when parsed.userId() == uid) key = parsed;
     if (key == null) {
       final pwd = await SecureStoreProps.bakPwd.read(limited: false);
       if (!stillValid()) return false;
@@ -430,7 +444,7 @@ final class LkcClient {
           ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
           : await _accountKeyWith(uid, pwd, secretKey, stillValid);
       if (key == null || !stillValid()) return false;
-      await keyProp.write(key.toText(), limited: false);
+      await _writeAccountKey(uid, key.toText());
     }
     // Verify the open was not invalidated while awaiting storage or network.
     if (!stillValid()) return false;
@@ -736,15 +750,27 @@ final class LkcClient {
       if (!stillValid()) return null;
       final text = key.toText();
       // Kept only as the signer takes it: a rotation of the key held.
-      final held = await _accountKeyProp(uid).read(limited: false);
+      final held = await _readAccountKey(uid);
       await debugOnAccountKeyHeldRead?.call(uid);
       if (!stillValid()) return null;
-      if (held != null && held.isNotEmpty && !key.follows(earlier: LkcAccountKey.fromText(text: held))) return null;
+      if (_parsedAccountKey(held) case final earlier? when !key.follows(earlier: earlier)) return null;
       if (!stillValid()) return null;
-      await _accountKeyProp(uid).write(text, limited: false);
+      await _writeAccountKey(uid, text);
       return stillValid() ? text : null;
     } catch (e, s) {
       Loggers.app.warning('Account key not read again', e, s);
+      return null;
+    }
+  }
+
+  /// [text] as an account key; null when there is none or it cannot be read,
+  /// which a key read from the file then replaces.
+  static LkcAccountKey? _parsedAccountKey(String? text) {
+    if (text == null || text.isEmpty) return null;
+    try {
+      return LkcAccountKey.fromText(text: text);
+    } catch (e) {
+      Loggers.app.warning('Ignoring unreadable cached account key', e);
       return null;
     }
   }
@@ -892,9 +918,11 @@ final class LkcClient {
     });
   }
 
-  Future<void> _flushPendingAccountKeyPassphrase(String uid) {
-    final existing = _passphraseFlushes[uid];
-    if (existing != null) return existing;
+  Future<void> _flushPendingAccountKeyPassphrase(String uid) async {
+    if (_passphraseFlushes[uid] case final existing?) return existing;
+    // None deferred: every call goes on without queueing behind a change.
+    if (await _pendingAccountKeyPwdProp(uid).read(limited: false) == null) return;
+    if (_passphraseFlushes[uid] case final existing?) return existing;
     late final Future<void> job;
     job = _serializePassphrase(uid, () => _flushPendingAccountKeyPassphraseUnlocked(uid)).whenComplete(() {
       if (identical(_passphraseFlushes[uid], job)) {
@@ -904,6 +932,7 @@ final class LkcClient {
     _passphraseFlushes[uid] = job;
     return job;
   }
+
 
   Future<void> _flushPendingAccountKeyPassphraseUnlocked(String uid, {String? targetPassphrase}) async {
     if (user.value?.id != uid) return;
