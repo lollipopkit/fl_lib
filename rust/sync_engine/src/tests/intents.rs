@@ -863,6 +863,7 @@ async fn a_rotation_committed_before_its_watermark_failed_is_finished_not_made_a
 
     // The keychain refusing the new identities as well: finished, and kept,
     // by the next rotation.
+    let kept_before = d.secrets.kept.lock().unwrap().get("account").cloned().unwrap();
     kf.fail_persist.store(true, Ordering::SeqCst);
     d.secrets.fail_set_kept.store(true, Ordering::SeqCst);
     assert!(key.rotate().await.is_err());
@@ -873,6 +874,9 @@ async fn a_rotation_committed_before_its_watermark_failed_is_finished_not_made_a
     key.rotate().await.unwrap();
     assert_eq!(kf.writes.load(Ordering::SeqCst), 4, "no other key-file write");
     let kept = d.secrets.kept.lock().unwrap().get("account").cloned().unwrap();
-    assert!(kept.lines().count() > 1, "the identities kept: {}", kept.lines().count());
+    assert_ne!(kept, kept_before, "the new identities kept");
+    // What is kept opens what the rotation sealed: a restart reads it.
+    let opens = kept.lines().filter_map(|l| l.parse::<age::x25519::Identity>().ok()).any(|i| age::decrypt(&i, &sealed).is_ok_and(|p| p == b"fourth"));
+    assert!(opens, "the kept identities open what was sealed under the rotation");
     assert_eq!(key.open(&sealed).unwrap(), b"fourth");
 }

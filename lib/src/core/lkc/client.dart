@@ -301,8 +301,10 @@ final class LkcClient {
     _detachPersonalAuth();
     if (clearCachedKey && uid != null) {
       await LkcAccountKeyStore.clearHere(uid);
-      // Again: an open begun meanwhile read the key before it went.
-      _detachPersonalAuth();
+      // Again: an open begun meanwhile read the key before it went. Not one
+      // of another account signed in since: that key is not this one.
+      final now = user.value?.id;
+      if (now == null || now == uid) _detachPersonalAuth();
     }
   }
 
