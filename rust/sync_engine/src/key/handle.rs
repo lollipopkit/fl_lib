@@ -359,6 +359,9 @@ impl SyncKey {
             // The key made last time is the file's: once its watermark is
             // saved (the check saves a committed write's), it is the rotation.
             self.check_locked(true, true).await?;
+            // Its identities kept too, a save of them that failed made again.
+            let identities = self.lock().identities.clone();
+            self.use_identities(identities, true).await?;
             self.lock().rotation_unsettled = false;
             return Ok(());
         }
@@ -405,9 +408,13 @@ impl SyncKey {
             s.opened = None;
             s.checked_at = None;
         }
+        // Marked before the identities are saved: a save that fails too
+        // leaves the next rotation to finish this one.
+        if persist_err.is_some() {
+            self.lock().rotation_unsettled = true;
+        }
         self.use_identities(identities, true).await?;
         if let Some(detail) = persist_err {
-            self.lock().rotation_unsettled = true;
             return Err(Error::Host(detail));
         }
         self.opened_at(epoch, &version, &pwd, &sk).await

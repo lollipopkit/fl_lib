@@ -22,7 +22,7 @@ impl<S: Store> SyncClient<S> {
 
     /// [name] written to [to], unless its version is [known].
     pub async fn download(&self, name: &str, to: &Path, known: Option<&str>) -> Result<Fetched, Error> {
-        self.fetch_file(&self.file_path(name)?, name, to, known, true).await
+        self.fetch_file(&self.file_path(name)?, name, to, known, None).await
     }
 
     /// [name]'s bytes, version and its writer's signature (when signed);
@@ -93,7 +93,7 @@ impl<S: Store> SyncClient<S> {
         if !etag.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::new(Kind::Invalid, "not a version"));
         }
-        self.fetch_file(&format!("{}/versions/{etag}", self.file_path(name)?), name, to, None, false).await
+        self.fetch_file(&format!("{}/versions/{etag}", self.file_path(name)?), name, to, None, Some(etag)).await
     }
 
     /// [from] as [name]'s new version, if [condition] still holds. Answers the
@@ -513,7 +513,17 @@ impl<S: Store> SyncClient<S> {
         self.json(response).await
     }
 
-    async fn fetch_file(&self, path: &str, name: &str, to: &Path, known: Option<&str>, enforce_monotonic: bool) -> Result<Fetched, Error> {
+    /// [version]: the kept version asked for; `None` for the latest, held to
+    /// the file's watermark. An answer of another version is refused before
+    /// anything is put in [to]'s place.
+    async fn fetch_file(&self, path: &str, name: &str, to: &Path, known: Option<&str>, version: Option<&str>) -> Result<Fetched, Error> {
+        let enforce_monotonic = version.is_none();
+        let not_asked = |fetched: &Fetched| match (fetched, version) {
+            (Fetched::Saved(got), Some(want)) if got != want => {
+                Err(Error::new(Kind::Untrusted, format!("{name}: version {got} answered for {want}")))
+            }
+            _ => Ok(()),
+        };
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
             // Unsigned as it began: put in place only while no signing came
             // since, so it never replaces what a later, verified read put there.
@@ -523,6 +533,7 @@ impl<S: Store> SyncClient<S> {
             let mut part = None;
             let mut digest = [0u8; 32];
             let fetched = self.fetch_with(path, Target::FileHashed(&to, &mut part, &mut digest), known, |_| {}).await?;
+            not_asked(&fetched)?;
             if let Fetched::Saved(_) = &fetched {
                 let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged file"))?;
                 self.publish_unsigned(start_gen, staged, &to)?;
@@ -556,6 +567,7 @@ impl<S: Store> SyncClient<S> {
                 _ => break fetched,
             }
         };
+        not_asked(&fetched)?;
         if let Fetched::Saved(etag) = &fetched {
             auth.verify_file_digest(&self.app, name, &digest, signed.as_ref(), enforce_monotonic).await?;
             self.ensure_personal_gen(auth_gen)?;

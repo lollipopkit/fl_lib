@@ -298,14 +298,21 @@ final class LkcClient {
   /// account key, e.g. after replacing the client-side secret key).
   Future<void> resetPersonalAuth({bool clearCachedKey = false}) async {
     final uid = user.value?.id ?? _personalAuth?.$1;
+    _detachPersonalAuth();
+    if (clearCachedKey && uid != null) {
+      await LkcAccountKeyStore.clearHere(uid);
+      // Again: an open begun meanwhile read the key before it went.
+      _detachPersonalAuth();
+    }
+  }
+
+  /// Personal auth off every sync, and any open under way stale.
+  void _detachPersonalAuth() {
     _personalAuthGen++;
     _personalAuth = null;
     _personalAuthPending = null;
     for (final s in _resolvedSyncs.values) {
       s.clearPersonalAuth();
-    }
-    if (clearCachedKey && uid != null) {
-      await LkcAccountKeyStore.clearHere(uid);
     }
   }
 
@@ -361,12 +368,7 @@ final class LkcClient {
         return false;
       }
       // Signed-in account changed without passing through `_clear`.
-      _personalAuthGen++;
-      _personalAuth = null;
-      _personalAuthPending = null;
-      for (final s in _resolvedSyncs.values) {
-        s.clearPersonalAuth();
-      }
+      _detachPersonalAuth();
     }
     final pending = _personalAuthPending;
     final Future<bool> job;
@@ -417,19 +419,12 @@ final class LkcClient {
       final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
       if (!stillValid()) return false;
       // Its passphrase record stays while a key it may make is not settled.
-      _creatingAccountKey[uid] = (_creatingAccountKey[uid] ?? 0) + 1;
-      try {
-        key = secretKey == null || secretKey.isEmpty
-            ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
-            : await _accountKeyWith(uid, pwd, secretKey, stillValid);
-      } finally {
-        final left = _creatingAccountKey[uid]! - 1;
-        if (left == 0) {
-          _creatingAccountKey.remove(uid);
-        } else {
-          _creatingAccountKey[uid] = left;
-        }
-      }
+      key = await LkcAccountKeyStore.creating(
+        uid,
+        () => secretKey == null || secretKey.isEmpty
+            ? SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
+            : _accountKeyWith(uid, pwd, secretKey, stillValid),
+      );
       if (key == null || !stillValid()) return false;
       key = await LkcAccountKeyStore.keep(uid, key, stillValid: stillValid);
       if (key == null) return false;
@@ -440,8 +435,18 @@ final class LkcClient {
     final savedVersions =
         await _serializeVersions(uid, () => versionsProp.read(limited: false)) ?? '';
     if (!stillValid()) return false;
+    // A key rotated, reset or opened here since it was read: signed with that
+    // one. Nothing awaited after the last check: one kept later finds this
+    // auth attached ([updatePersonalAuthKey]).
+    var signer = key;
+    for (var seen = keyChanges; seen != _accountKeyChanges;) {
+      seen = _accountKeyChanges;
+      final held = await LkcAccountKeyStore.held(uid);
+      if (!stillValid()) return false;
+      if (held != null) signer = held;
+    }
     final auth = LkcPersonalAuth.open(
-      key: key,
+      key: signer,
       versions: savedVersions,
       save: (json) => _serializeVersions(uid, () async {
         if (!stillValid()) return false;
@@ -455,14 +460,6 @@ final class LkcClient {
       }),
       fetchKey: () => _refetchAccountKey(uid, stillValid),
     );
-    // A key rotated or opened here since it was read: signed with that one.
-    for (var seen = keyChanges; seen != _accountKeyChanges;) {
-      seen = _accountKeyChanges;
-      final held = await LkcAccountKeyStore.held(uid);
-      if (!stillValid()) return false;
-      if (held != null && held.toText() != key.toText()) await auth.updateKey(key: held);
-    }
-    if (!stillValid()) return false;
     _personalAuth = (uid, auth);
     return true;
   }
@@ -796,17 +793,22 @@ final class LkcClient {
 
   /// Updates the active personal-space signing key after an account key
   /// rotation here.
-  /// Accounts whose key an open here may be making now, and how many opens.
-  final _creatingAccountKey = <String, int>{};
-
   /// Counts [updatePersonalAuthKey]: an open under way takes a key kept
   /// meanwhile.
   var _accountKeyChanges = 0;
 
+  /// [key] signs from now on: a rotation of the one held takes its place, a
+  /// key of another chain (a reset) opens personal auth anew with it.
   Future<void> updatePersonalAuthKey(LkcAccountKey key) async {
     _accountKeyChanges++;
     if (_personalAuth case (final uid, final auth) when uid == key.userId()) {
-      await auth.updateKey(key: key);
+      try {
+        await auth.updateKey(key: key);
+      } on LkcSyncError catch (e) {
+        if (e.kind != LkcSyncErrorKind.untrusted) rethrow;
+        Loggers.app.info('Personal auth opened anew for another account key: $e');
+        await resetPersonalAuth();
+      }
     }
   }
 
@@ -989,12 +991,13 @@ final class LkcClient {
     try {
       final t = await teams();
       if (!sameAccount()) return;
+      final creations = LkcAccountKeyStore.creationsMark(uid);
       final hasKey = await t.hasAccountKey();
       if (!sameAccount()) return;
       if (!hasKey) {
-        // None made yet: nothing to seal again, unless one is being made here
-        // (with a password the record may name).
-        if (!_creatingAccountKey.containsKey(uid)) await pendingProp.write(null, limited: false);
+        // None made yet: nothing to seal again, unless one was being made here
+        // or made since it was asked (with a password the record may name).
+        if (!LkcAccountKeyStore.creationsSince(uid, creations)) await pendingProp.write(null, limited: false);
         return;
       }
 
@@ -1204,12 +1207,7 @@ final class LkcClient {
   void _clear() {
     // Of the account signed in: another's teams and signing auth are not this one's.
     _teams = null;
-    _personalAuthGen++;
-    _personalAuth = null;
-    _personalAuthPending = null;
-    for (final s in _resolvedSyncs.values) {
-      s.clearPersonalAuth();
-    }
+    _detachPersonalAuth();
     SyncKeyring.syncLkcAccount(null);
     _refreshedAt = null;
     usage.value = null;

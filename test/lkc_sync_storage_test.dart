@@ -1024,7 +1024,7 @@ void main() {
 
     // An older build's file: the old password alone; the password here
     // changed since, recorded.
-    await (await client.teams()).accountKey(passphrase: 'oldPw', allowLegacy: true);
+    final original = (await (await client.teams()).accountKey(passphrase: 'oldPw', allowLegacy: true)).key();
     await const SecureProp('lkcAccountKeyPendingPwd.u1').write(jsonEncode({'sources': ['oldPw'], 'target': 'newPw'}), limited: false);
 
     expect(await client.ensurePersonalAuth('test'), isTrue);
@@ -1034,6 +1034,7 @@ void main() {
     expect(secretKey, isNotNull);
     final opened = await (await client.teams()).fetchAccountKey(passphrase: 'newPw', secretKey: secretKey, allowLegacy: false);
     expect(opened?.twoFactor(), isTrue);
+    expect(opened?.key().fingerprint(), original.fingerprint(), reason: 'the same key, sealed anew');
   });
 
   test('a passphrase record holding only its target seals the key again with the password here', () async {

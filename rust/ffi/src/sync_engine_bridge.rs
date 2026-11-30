@@ -315,9 +315,9 @@ impl LogTransport for DartLog {
         Ok(Page::Batches { log, batches, more: page.get("more").and_then(Value::as_bool).unwrap_or(false) })
     }
 
-    /// A log Dart keeps signs nothing: [_log] is not sent.
-    async fn put_snapshot(&self, _log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
-        self.0.call_with("log.putSnapshot", json!(seq), body).await
+    /// False (nothing written) as well when [log] is no longer the store's.
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+        self.0.call_with("log.putSnapshot", json!({ "log": log, "seq": seq }), body).await
     }
 
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {

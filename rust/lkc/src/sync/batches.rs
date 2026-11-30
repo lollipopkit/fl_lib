@@ -7,6 +7,8 @@ impl<S: Store> SyncClient<S> {
     /// [key] (16 to 64 of `[A-Za-z0-9_-]`): a retry is answered the seq given.
     pub async fn append(&self, key: &str, body: Vec<u8>) -> Result<Appended, Error> {
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
+        // Refused before anything is flushed, published or signed for it.
+        appendable(key, body.len())?;
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
             return self.append_signed(key, body, None).await;
         };
@@ -162,12 +164,7 @@ impl<S: Store> SyncClient<S> {
         body: bytes::Bytes,
         sig: Option<&WriteSig>,
     ) -> Result<Appended, Error> {
-        if !(16..=64).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err(Error::new(Kind::Invalid, "not an idempotency key"));
-        }
-        if body.len() > BATCH_MAX {
-            return Err(Error::new(Kind::TooLarge, format!("{} bytes", body.len())));
-        }
+        appendable(key, body.len())?;
         let path = format!("{}/log", self.app_path()?);
         let response = self
             .send_for(bound, Method::POST, &path, |r| {
@@ -276,4 +273,16 @@ impl<S: Store> SyncClient<S> {
         }
         Ok((LogRead::Page { log: page.log, batches, head: page.head, snapshot_seq: page.snapshot_seq, more: page.more }, auth.is_some()))
     }
+}
+
+/// [key] an idempotency key (16 to 64 of `[A-Za-z0-9_-]`) and [len] bytes
+/// up to [`BATCH_MAX`]: else a batch is not sent.
+fn appendable(key: &str, len: usize) -> Result<(), Error> {
+    if !(16..=64).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(Error::new(Kind::Invalid, "not an idempotency key"));
+    }
+    if len > BATCH_MAX {
+        return Err(Error::new(Kind::TooLarge, format!("{len} bytes")));
+    }
+    Ok(())
 }

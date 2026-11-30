@@ -721,6 +721,11 @@ impl<S: Store> SyncClient<S> {
         if slot.generation != auth_gen || pending.generation != auth_gen || pending.session == Some(session) {
             return;
         }
+        // A session ended since it was captured: the receipts of the one now
+        // stay, no write of the old one goes on to keep any.
+        if self.session.identity() != Some(session) {
+            return;
+        }
         pending.session = Some(session);
         pending.files.clear();
         pending.recovered_files.clear();

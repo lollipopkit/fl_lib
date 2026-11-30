@@ -293,6 +293,12 @@ impl PersonalAuth {
         if key.user_id() != current.user_id() {
             return Err(untrusted("account key belongs to a different user"));
         }
+        // A rotation of the key held, which signs on from it: one that does not
+        // follow it (a reset) is a signer opened anew, not swapped in here.
+        let held = current.signing_public();
+        if !key.signing_history().any(|k| k == held) {
+            return Err(untrusted("account key does not follow the one held"));
+        }
         *current = key;
         *published = false;
         Ok(())

@@ -58,10 +58,10 @@ final class LkcTeamAccount {
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       final t = await client.teams();
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      final opened = await t.accountKey(
-        passphrase: passphrase,
-        secretKey: secretKey,
-        allowLegacy: !upgraded,
+      // Made now if no device has: a passphrase record stays meanwhile.
+      final opened = await LkcAccountKeyStore.creating(
+        uid,
+        () => t.accountKey(passphrase: passphrase, secretKey: secretKey, allowLegacy: !upgraded),
       );
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);

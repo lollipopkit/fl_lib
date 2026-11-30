@@ -18,6 +18,35 @@ abstract final class LkcAccountKeyStore {
 
   static final _changes = <String, Future<void>>{};
 
+  /// Per account: how many key creations are under way here, and how many
+  /// ever began.
+  static final _creating = <String, int>{};
+  static final _creationsBegun = <String, int>{};
+
+  /// [make], which may make [uid]'s key file: a passphrase record is kept
+  /// while it runs ([creationsSince]).
+  static Future<T> creating<T>(String uid, Future<T> Function() make) async {
+    _creationsBegun[uid] = (_creationsBegun[uid] ?? 0) + 1;
+    _creating[uid] = (_creating[uid] ?? 0) + 1;
+    try {
+      return await make();
+    } finally {
+      final left = _creating[uid]! - 1;
+      if (left == 0) {
+        _creating.remove(uid);
+      } else {
+        _creating[uid] = left;
+      }
+    }
+  }
+
+  /// A mark of [uid]'s creations so far, for [creationsSince].
+  static int creationsMark(String uid) => _creationsBegun[uid] ?? 0;
+
+  /// Whether a creation of [uid]'s key file is under way, or began after
+  /// [mark]: a file found missing before may be there now.
+  static bool creationsSince(String uid, int mark) => _creating.containsKey(uid) || creationsMark(uid) != mark;
+
   static Future<T> _serial<T>(String uid, Future<T> Function() f) {
     final run = (_changes[uid] ?? Future.value()).then((_) => f());
     _changes[uid] = run.then((_) {}, onError: (_) {});

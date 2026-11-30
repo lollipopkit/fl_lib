@@ -93,7 +93,7 @@ impl<S: Store> SyncClient<S> {
                     return Ok((compatible, compatible.then_some(resolved_log)));
                 }
                 FlushAction::Reconcile(entry_id, expected_etag, session) => {
-                    match self.reconcile_snapshot_commit(&auth, auth_gen, session, commit_key, entry_id, &expected_etag).await? {
+                    match self.reconcile_snapshot_commit(&auth, auth_gen, session, log, commit_key, entry_id, &expected_etag).await? {
                         ReconciledSnapshot::Hit(_, resolved_log) => return Ok((true, Some(resolved_log))),
                         ReconciledSnapshot::Conflicted => return Ok((false, None)),
                         ReconciledSnapshot::Replaced(_) => continue,

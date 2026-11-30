@@ -76,8 +76,8 @@ final class _Log extends _Folder implements SyncLogStore {
   );
 
   @override
-  Future<bool> putSnapshot(int seq, Uint8List body) async {
-    if ((snap?.$1 ?? 0) >= seq) return false;
+  Future<bool> putSnapshot(String log, int seq, Uint8List body) async {
+    if (log != 'l' || (snap?.$1 ?? 0) >= seq) return false;
     snap = (seq, body);
     return true;
   }

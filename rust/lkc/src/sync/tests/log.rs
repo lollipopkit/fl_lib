@@ -164,3 +164,13 @@ async fn a_malformed_log_id_is_refused_before_it_is_kept() {
     assert_eq!(sync.append(KEY, b"b".to_vec()).await.unwrap_err().kind, Kind::Invalid);
     assert_eq!(sync.pending_commits.lock().unwrap().observed_log, None);
 }
+
+#[tokio::test]
+async fn a_batch_refused_here_is_refused_before_anything_is_asked() {
+    let key = AccountKey::generate("u1");
+    let (fake, sync) = homebase(|_| Response::status(404)).await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()))));
+    assert_eq!(sync.append("short", b"b".to_vec()).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(sync.append(KEY, vec![0; BATCH_MAX + 1]).await.unwrap_err().kind, Kind::TooLarge);
+    assert!(fake.requests("/v2/keys").is_empty(), "no key published for it");
+}

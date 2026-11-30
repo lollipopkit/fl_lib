@@ -23,8 +23,9 @@ pub trait LogTransport: BlobStore {
     /// The batches after [after] of [log].
     fn read(&self, after: i64, log: Option<String>) -> impl Future<Output = Result<Page>> + Send;
 
-    /// [body] as [log]'s snapshot up to [seq]; false when one at or past it
-    /// is there already.
+    /// [body] as [log]'s snapshot up to [seq]; false, nothing written, when
+    /// one at or past it is there already or [log] is no longer the log:
+    /// final either way, the snapshot no longer pending.
     fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> impl Future<Output = Result<bool>> + Send;
 
     /// Persists the local watermark for a snapshot that already committed

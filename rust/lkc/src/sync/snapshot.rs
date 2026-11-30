@@ -56,6 +56,12 @@ impl<S: Store> SyncClient<S> {
                                 if guard.generation == auth_gen {
                                     match guard.snapshots.get(&commit_key) {
                                         Some((cur_id, _, _)) if *cur_id != entry_id => CacheCheck::Replaced(*cur_id),
+                                        // Committed as another log's than this write asks
+                                        // for: not this one's, which is sent.
+                                        Some((_, SnapshotLogBinding::Confirmed(k) | SnapshotLogBinding::Assumed(k), _)) if k != log => {
+                                            guard.snapshots.remove(&commit_key);
+                                            CacheCheck::Gone
+                                        }
                                         // Its log replaced since: gone. Else its binding and
                                         // marker are recorded again before its receipt is
                                         // taken, nothing sent again.
@@ -162,7 +168,7 @@ impl<S: Store> SyncClient<S> {
                             CacheCheck::NeedReconcile(expected_etag) => {
                                 self.ensure_personal_gen(auth_gen)?;
                                 match self
-                                    .reconcile_snapshot_commit(&auth, auth_gen, session, commit_key, entry_id, &expected_etag)
+                                    .reconcile_snapshot_commit(&auth, auth_gen, session, Some(log), commit_key, entry_id, &expected_etag)
                                     .await?
                                 {
                                     ReconciledSnapshot::Hit(etag, _) => return Ok(etag),
@@ -236,7 +242,6 @@ impl<S: Store> SyncClient<S> {
         self.same_session(session)?;
         auth.ensure_published(&self.session, session, false).await?;
         self.ensure_personal_gen(auth_gen)?;
-        let log_before = auth.signed_log_id(&self.app).await;
         let sig = auth.sign_snapshot(&self.app, log, seq, &body).await;
         let mut ticket = self.observation_ticket(auth_gen);
         let (etag, resp_log) = match self.put_snapshot_signed_bytes(bound, seq, body.clone(), Some(&sig)).await {
@@ -269,15 +274,11 @@ impl<S: Store> SyncClient<S> {
                     return Err(e);
                 }
                 let committed_log = resp_log.clone();
+                // Unanswered, it is of the log it was signed for, which a
+                // retry checks before taking it.
                 let binding = match resp_log {
                     Some(log_id) => SnapshotLogBinding::Confirmed(log_id),
-                    None => {
-                        let log_after = auth.signed_log_id(&self.app).await;
-                        match (log_before, log_after) {
-                            (Some(before), Some(after)) if before == after => SnapshotLogBinding::Assumed(before),
-                            _ => SnapshotLogBinding::Unknown,
-                        }
-                    }
+                    None => SnapshotLogBinding::Assumed(log.to_string()),
                 };
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.generation == auth_gen {
@@ -299,12 +300,15 @@ impl<S: Store> SyncClient<S> {
     /// Reconciles an uncommitted-log snapshot recovery entry against `/snapshot`
     /// before reusing it. A `Gone` entry stays for the caller to settle after
     /// its durability barrier; network or persistence errors retain it too, so
-    /// the committed snapshot remains recoverable on retry.
+    /// the committed snapshot remains recoverable on retry. [log]: the log the
+    /// write was signed for, when known: one on another log is not its.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_snapshot_commit(
         &self,
         auth: &PersonalAuth,
         auth_gen: u64,
         session: u64,
+        log: Option<&str>,
         commit_key: (i64, [u8; 32]),
         entry_id: u64,
         expected_etag: &str,
@@ -347,7 +351,10 @@ impl<S: Store> SyncClient<S> {
                 let Some(snap) = found else {
                     return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
                 };
-                let same_snapshot = remote_etag == expected_etag && snap.seq == seq && &digest == expected_digest;
+                let same_snapshot = remote_etag == expected_etag
+                    && snap.seq == seq
+                    && &digest == expected_digest
+                    && log.is_none_or(|l| l == snap.log);
                 let verified = auth
                     .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer(auth_gen))
                     .await;

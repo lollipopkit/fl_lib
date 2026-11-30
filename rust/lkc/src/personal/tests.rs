@@ -787,3 +787,12 @@ async fn a_snapshot_signed_for_one_log_is_refused_as_another_s() {
     assert_eq!(err.kind, Kind::Untrusted);
     assert_eq!(auth.signed_log_id("serverbox").await, None, "nothing bound to the log it was relabeled as");
 }
+
+#[tokio::test]
+async fn only_a_rotation_of_the_key_held_replaces_it() {
+    let key = AccountKey::generate("u1");
+    let (auth, _) = auth_for(key.clone());
+    assert_eq!(auth.update_key(AccountKey::generate("u1")).await.unwrap_err().kind, Kind::Untrusted, "a key of another chain");
+    auth.update_key(key.rotated()).await.unwrap();
+    auth.update_key(key.clone()).await.unwrap_err();
+}

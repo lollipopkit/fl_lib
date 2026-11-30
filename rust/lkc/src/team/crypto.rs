@@ -336,6 +336,10 @@ pub fn sync_batch_message(owner: &str, app: &str, epoch: i64, digest: &[u8; KEY_
 /// What a log snapshot signs: [epoch], the [log] it is of, the [seq] it
 /// covers, the body's blake3. The log signed too: a server cannot say it is
 /// another log's.
+///
+/// No release signed a snapshot without its log (LK Cloud sync was not open
+/// yet), so none is read the older way: one that fails this is untrusted,
+/// and a device holding the data writes the log a new snapshot.
 pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, log: &str, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
     let mut m = sync_head(b"lkc sync v1 snapshot\0", owner, app);
     m.raw(&epoch.to_be_bytes()).str(log).raw(&seq.to_be_bytes()).raw(digest);

@@ -577,3 +577,12 @@ async fn an_unsigned_download_begun_before_signing_never_lands() {
     assert_eq!(old.await.unwrap().unwrap_err().kind, Kind::SignedOut);
     assert_eq!(std::fs::read(&to).unwrap(), b"verified");
 }
+
+#[tokio::test]
+async fn a_kept_version_answered_as_another_is_refused() {
+    let (_fake, sync) = homebase(|_| Response::status(200).header("ETag", "\"bbbb\"").body("other")).await;
+    let dir = tempdir::Dir::new();
+    let to = file(&dir, "bak.age", b"held");
+    assert_eq!(sync.download_version(NAME, "aaaa", &to).await.unwrap_err().kind, Kind::Untrusted);
+    assert_eq!(std::fs::read(&to).unwrap(), b"held");
+}
