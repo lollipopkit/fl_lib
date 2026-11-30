@@ -167,9 +167,9 @@ abstract final class SyncKeyring {
         await _said(() => _ring.storeSecretKey(key: canonical, expectEmptyBefore: expectEmptyBefore));
         return;
       }
-      // No keys here yet: checked against the slots as they are when written,
-      // none of the keys' reads or writes between (they may be made
-      // meanwhile, and wait).
+      // No keys here yet ([init] not called): checked against the slots as
+      // they are when written, none of the keys' reads or writes between
+      // (an [init] meanwhile makes them, and they wait).
       final done = Completer<void>();
       _importing = done.future;
       try {

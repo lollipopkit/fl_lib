@@ -301,6 +301,10 @@ final class SecureProp {
   @visibleForTesting
   static bool? legacyApart;
 
+  /// Whether [storage] is iCloud Keychain, apart from this device's store:
+  /// [SecureStore.synced], or whatever is given a [legacy] beside it.
+  bool get _inICloud => (legacyApart ?? (isIOS || isMacOS)) && (legacy != null || identical(storage, SecureStore.synced));
+
   FlutterSecureStorage? get _legacy =>
       (legacyApart ?? (isIOS || isMacOS)) ? legacy : null;
 
@@ -338,7 +342,7 @@ final class SecureProp {
   /// iOS and macOS, in iCloud Keychain, where removing it removes it from
   /// every device. False with no value, or one kept on this device only.
   Future<bool> inSyncedStore() async {
-    if (_legacy == null) return false;
+    if (!_inICloud) return false;
     try {
       return await storage.read(key: key) != null;
     } catch (_) {
@@ -350,12 +354,11 @@ final class SecureProp {
   /// where that is iCloud Keychain, which removing would take from every
   /// device: true then, and when it cannot be read whether one is there.
   Future<bool> removeHere() async {
-    final legacy = _legacy;
-    if (legacy == null) {
+    if (!_inICloud) {
       await storage.delete(key: key);
       return false;
     }
-    await legacy.delete(key: key);
+    await _legacy?.delete(key: key);
     // Not known to be absent there: kept, as far as this device can tell.
     try {
       return await storage.read(key: key) != null;

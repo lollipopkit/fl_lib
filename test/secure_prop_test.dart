@@ -113,6 +113,13 @@ void main() {
     expect(synced.values, isEmpty, reason: 'on this device only');
   });
 
+  test('removed here with no device-only store: iCloud Keychain keeps it', () async {
+    const prop = SecureProp('trust', storage: SecureStore.synced);
+    FlutterSecureStorage.setMockInitialValues({'trust': 'shared'});
+    expect(await prop.removeHere(), isTrue);
+    expect(await prop.read(limited: false), 'shared');
+  });
+
   test('one store underneath: a write is not deleted after it', () async {
     SecureProp.legacyApart = false;
     final same = _Vault();

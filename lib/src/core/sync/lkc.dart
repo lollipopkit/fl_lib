@@ -49,7 +49,8 @@ final class LkcRemoteStorage
       if (client.user.value?.id != account) {
         throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
       }
-      return await f(session == null ? sync : sync.pinned(identity: session));
+      if (session == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+      return await f(sync.pinned(identity: session));
     } on LkcSyncError catch (e) {
       if (e.kind == LkcSyncErrorKind.changed) {
         _known.remove(relativePath);

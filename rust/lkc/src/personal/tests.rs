@@ -754,5 +754,5 @@ async fn an_unsaved_batch_binding_holds_nothing_once_another_log_is_bound() {
     let on_b = signed_snapshot(&auth, &key, "log-b", 4, b"b").await;
     auth.verify_snapshot_digest("serverbox", &on_b, &digest(b"b")).await.unwrap();
     let unsigned = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
-    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.is_ok(), "B's history below its floor stays readable");
+    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.unwrap(), "B's history below its floor stays readable");
 }

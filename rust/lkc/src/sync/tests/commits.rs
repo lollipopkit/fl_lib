@@ -686,3 +686,63 @@ async fn a_read_page_stands_while_a_batch_binding_cannot_be_saved() {
     assert!(sync.append(KEY, b"b1".to_vec()).await.unwrap_err().committed.is_some());
     assert!(sync.read_log(1, Some("6f1c"), None).await.is_ok(), "read on, the binding kept for later");
 }
+
+#[tokio::test]
+async fn a_snapshot_committed_on_a_log_a_later_read_replaced_keeps_no_receipt() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let put_arrived = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let release_slot = Arc::new(StdMutex::new(Some(release_rx)));
+    let (arrived, held) = (put_arrived.clone(), release_slot.clone());
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "7a2b", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        ("GET", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "8c3d", "batches": [], "head": 0, "snapshot_seq": 0, "more": false } })),
+        ("PUT", "/v2/sync/serverbox/snapshot") => {
+            arrived.notify_one();
+            let resp = written("s-committed").header("Sync-Log", "7a2b");
+            match held.lock().unwrap().take() {
+                Some(rx) => resp.hold(rx),
+                None => resp,
+            }
+        }
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    sync.append(KEY, b"b1".to_vec()).await.unwrap();
+    let s1 = sync.clone();
+    let mut put = tokio::spawn(async move { s1.put_snapshot_bytes(2, b"snap".to_vec()).await });
+    reach("PUT at the fixture", &put_arrived, &mut put).await;
+    // Log 8c3d observed by a read sent after the PUT, then its answer on
+    // 7a2b is not saved.
+    sync.read_log(0, None, None).await.unwrap();
+    keeper.fail.store(true, Ordering::SeqCst);
+    release_tx.send(()).unwrap();
+    assert!(put.await.unwrap().unwrap_err().committed.is_none());
+    keeper.fail.store(false, Ordering::SeqCst);
+    sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap();
+    assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2, "sent again");
+}
+
+#[tokio::test]
+async fn a_compaction_answer_stands_while_a_batch_binding_cannot_be_saved() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "seq": 1, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        ("GET", "/v2/sync/serverbox/log") => Response::status(410).header("Sync-Log", "6f1c").header("Sync-Snapshot-Seq", "1"),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(sync.append(KEY, b"b1".to_vec()).await.unwrap_err().committed.is_some());
+    assert!(matches!(sync.read_log(1, Some("6f1c"), None).await.unwrap(), LogRead::Compacted { .. }));
+}

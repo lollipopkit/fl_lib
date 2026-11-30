@@ -250,3 +250,11 @@ async fn a_session_is_said_ended_once_another_signs_in_or_it_signs_out() {
     session.forget("gone".into()).await;
     tokio::time::timeout(Duration::from_secs(5), session.ended(second)).await.expect("signed out");
 }
+
+#[tokio::test]
+async fn sessions_of_two_clients_never_share_an_identity() {
+    let fake = idp(|_| granted()).await;
+    let a = Session::restore(client(&fake), Memory::default(), Some(stored(3600))).await;
+    let b = Session::restore(client(&fake), Memory::default(), Some(stored(3600))).await;
+    assert_ne!(a.identity().unwrap(), b.identity().unwrap());
+}

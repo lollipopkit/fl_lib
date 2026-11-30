@@ -51,22 +51,15 @@ impl<S: Store> SyncClient<S> {
                                 if guard.generation == auth_gen {
                                     match guard.snapshots.get(&commit_key) {
                                         Some((cur_id, _, _)) if *cur_id != entry_id => CacheCheck::Replaced(*cur_id),
-                                        // Bound to its log already: done. Its log replaced
-                                        // since: gone. Else (its binding not saved yet,
-                                        // its log still the one observed) the binding is
-                                        // recorded again, nothing sent again.
-                                        Some((_, SnapshotLogBinding::Confirmed(k), _)) => {
-                                            if current_log.as_deref() == Some(k.as_str()) {
-                                                let etag = guard.snapshots.get(&commit_key).expect("entry present").2.clone();
-                                                guard.recovered_snapshot(commit_key, entry_id, &etag);
-                                                CacheCheck::Hit(etag)
-                                            } else if guard.observed_log.as_deref().is_some_and(|o| o != k) {
+                                        // Its log replaced since: gone. Else its binding and
+                                        // marker are recorded again before its receipt is
+                                        // taken, nothing sent again.
+                                        Some((_, SnapshotLogBinding::Confirmed(k), etag)) => {
+                                            if guard.observed_log.as_deref().is_some_and(|o| o != k) {
                                                 guard.snapshots.remove(&commit_key);
                                                 CacheCheck::Gone
                                             } else {
-                                                let k = k.clone();
-                                                let etag = guard.snapshots.get(&commit_key).expect("entry present").2.clone();
-                                                CacheCheck::HitAndRecordLog(k, etag)
+                                                CacheCheck::HitAndRecordLog(k.clone(), etag.clone())
                                             }
                                         }
                                         Some((_, SnapshotLogBinding::Assumed(k), _)) => {
@@ -263,9 +256,12 @@ impl<S: Store> SyncClient<S> {
         if let Err(e) = recorded {
             if e.kind == Kind::Invalid {
                 // Answered on its log whatever is saved: observed in its
-                // request's place, so a retry finds it still current.
-                if let Some(log_id) = resp_log.as_deref() {
-                    auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(log_id), ticket)).await;
+                // request's place, so a retry finds it still current. A log a
+                // later request observed replaced keeps no receipt.
+                if let Some(log_id) = resp_log.as_deref()
+                    && !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(log_id), ticket)).await
+                {
+                    return Err(e);
                 }
                 let committed_log = resp_log.clone();
                 let binding = match resp_log {

@@ -224,8 +224,16 @@ impl<S: Store> SyncClient<S> {
                 {
                     return Err(superseded_log());
                 }
-                auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await?;
+                // A binding not saved yet is saved now, or kept for a later
+                // try; the answer stands either way, unless another log was
+                // observed meanwhile.
+                let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
                 self.ensure_personal_gen(*auth_gen)?;
+                if let Some(ref log_id) = compacted_log
+                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await
+                {
+                    return Err(superseded_log());
+                }
             }
             return Ok((LogRead::Compacted { log: compacted_log, snapshot_seq }, auth.is_some()));
         }
@@ -249,9 +257,13 @@ impl<S: Store> SyncClient<S> {
                 return Err(superseded_log());
             }
             // Its log read on: a batch binding not saved yet is saved now, or
-            // kept for a later try; the page stands either way.
+            // kept for a later try; the page stands either way, unless
+            // another log was observed meanwhile.
             let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
             self.ensure_personal_gen(*auth_gen)?;
+            if !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await {
+                return Err(superseded_log());
+            }
         }
         Ok((LogRead::Page { log: page.log, batches, head: page.head, snapshot_seq: page.snapshot_seq, more: page.more }, auth.is_some()))
     }

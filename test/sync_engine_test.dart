@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -214,6 +215,34 @@ void main() {
     expect(SyncKeyring.normalizeSecretKey('  ${key.toLowerCase().replaceAll('-', ' ')}  '), key);
     final bad = '${key.substring(0, key.length - 1)}${key.endsWith('0') ? '1' : '0'}';
     expect(SyncKeyring.normalizeSecretKey(bad), isNull);
+  });
+
+  test('an opening binds the log state once what went on before is over, and never after a newer one', () async {
+    await _freshDevice();
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    final client = LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: Uri.parse('http://127.0.0.1:9/auth/v1/')),
+      baseUrl: Uri.parse('http://127.0.0.1:9'),
+      cache: LkcMemoryCache(),
+    );
+    client.user.value = LkcUser(id: 'a', name: 'a', group: 'user', createdAt: now, updatedAt: now);
+    final enabled = ValueNotifier(false);
+    addTearDown(enabled.dispose);
+    final sync = LkcLogSync(client: client, app: 'test', enabled: enabled);
+    String? bound() => SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.account';").firstOrNull?['v'] as String?;
+
+    final running = Completer<void>();
+    unawaited(sync.debugTracked(() => running.future));
+    var olderCurrent = true;
+    final older = sync.debugBind('a', current: () => olderCurrent);
+    final newer = sync.debugBind('b', current: () => true);
+    await pumpEventQueue();
+    expect(bound(), isNull, reason: 'a run going on is waited for');
+    olderCurrent = false;
+    running.complete();
+    await expectLater(older, throwsA(isA<LkcException>()));
+    await newer;
+    expect(bound(), 'b');
   });
 
   test('a log Dart keeps carries the edits, and its snapshot covers them', () async {

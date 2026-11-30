@@ -9,6 +9,7 @@
 //! (`monitor/src/lkc.rs`).
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,12 @@ pub struct Session<S: Store> {
     refreshing: tokio::sync::Mutex<()>,
 }
 
+/// A session identity no other has had in this process.
+fn next_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl<S: Store> Session<S> {
     /// The session [stored] last saved. One saved marked lost its refresh's
     /// answer: it is over, and [store] is told so.
@@ -81,7 +88,7 @@ impl<S: Store> Session<S> {
             Some(s) => Some(Tokens::stored(s.access, s.refresh, s.expires_at)),
             None => None,
         };
-        let generation = u64::from(tokens.is_some());
+        let generation = next_identity();
         Self {
             client,
             store,
@@ -99,9 +106,9 @@ impl<S: Store> Session<S> {
         self.current().is_some()
     }
 
-    /// Monotonic session identity while signed in; `None` when signed out.
-    /// Advances whenever a session is signed in or ended, while staying stable
-    /// across ordinary token refreshes of the same session.
+    /// The session's identity while signed in, `None` when signed out: unique
+    /// in the process, every [Session]'s included, and new whenever a session
+    /// is signed in or ended; a refresh keeps it.
     pub fn identity(&self) -> Option<u64> {
         let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         state.1.as_ref().map(|_| state.0)
@@ -114,7 +121,7 @@ impl<S: Store> Session<S> {
     fn replace_session(&self, tokens: Option<Tokens>) {
         {
             let mut state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-            state.0 = state.0.wrapping_add(1);
+            state.0 = next_identity();
             state.1 = tokens;
         }
         self.replaced.send_replace(());

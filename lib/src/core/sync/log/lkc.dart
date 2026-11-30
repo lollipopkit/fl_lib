@@ -39,6 +39,13 @@ final class LkcLogSync {
   Future<_Opened>? _opening;
   Timer? _soon;
 
+  /// Binds the host's log state to an account, one opening at a time.
+  Future<void> _binding = Future.value();
+
+  /// What goes on with an engine on the host's log state: waited for before
+  /// another opening binds it.
+  final _inFlight = <Future<void>>{};
+
   /// The account whose key was read last.
   String? _account;
 
@@ -100,14 +107,14 @@ final class LkcLogSync {
   void _carriedChanged() {
     final opening = _opening;
     if (opening == null) {
-      unawaited(SyncLogEngine.forget(host: _host.call));
+      unawaited(_forget());
       return;
     }
     unawaited(
-      opening.then((o) => o.engine.reset()).then(
+      opening.then((o) => _tracked(o.engine.reset)).then(
         (_) => sync(),
         onError: (Object _) {
-          if (identical(_opening, opening) || _opening == null) return SyncLogEngine.forget(host: _host.call);
+          if (identical(_opening, opening) || _opening == null) return _forget();
           _carriedChanged();
         },
       ),
@@ -135,16 +142,36 @@ final class LkcLogSync {
     await sync();
   }
 
+  /// The opening in use, begun if there is none.
+  Future<_Opened> _current() {
+    if (_opening case final opening?) return opening;
+    late final Future<_Opened> opening;
+    opening = _open(current: () => identical(_opening, opening));
+    return _opening = opening;
+  }
+
+  /// Signed in again (as the same account) since [opened] was.
+  static bool _stale(_Opened opened) => opened.sync.sessionIdentity() != opened.session;
+
+  /// [f], waited for by an opening binding the host's state meanwhile.
+  Future<T> _tracked<T>(Future<T> Function() f) {
+    final run = f();
+    final done = run.then((_) {}, onError: (_) {});
+    _inFlight.add(done);
+    unawaited(done.whenComplete(() => _inFlight.remove(done)));
+    return run;
+  }
+
   Future<void> _run(Future<void> Function(SyncLogEngine) run) async {
     if (!_wanted) return;
     final SyncLogEngine engine;
-    final opening = _opening ??= _open();
+    final opening = _current();
     try {
       final opened = await opening;
       if (!identical(_opening, opening)) return;
       // Signed in again as the same account: what the session before
       // opened goes, and the run opens anew under this one.
-      if (opened.sync.sessionIdentity() != opened.session) {
+      if (_stale(opened)) {
         _opening = null;
         return await _run(run);
       }
@@ -167,9 +194,11 @@ final class LkcLogSync {
     }
     if (!identical(_opening, opening)) return;
     _activeRuns++;
+    // Tracked before anyone is told: a listener opening anew waits for it.
+    final done = _tracked(() => syncCall(() => run(engine)));
     running.value = true;
     try {
-      await syncCall(() => run(engine));
+      await done;
       if (identical(_opening, opening)) {
         lastFailure.value = null;
         lastSyncAt.value = DateTime.now();
@@ -211,7 +240,8 @@ final class LkcLogSync {
     return (sync.pinned(identity: session), session);
   }
 
-  Future<_Opened> _open() async {
+  /// Opens an engine while [current] says this opening is the one in use.
+  Future<_Opened> _open({required bool Function() current}) async {
     final user = client.user.value;
     if (user == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     final uid = user.id;
@@ -220,11 +250,40 @@ final class LkcLogSync {
     final (sync, session) = await _pinned(uid);
     final k = await key(on: sync);
     _ensureAccount(uid, actual: k.id(), releaseOnMismatch: true);
-    await syncCall(() => SyncLogEngine.bind(account: uid, host: _host.call));
+    await _bind(uid, current);
     _ensureAccount(uid, releaseOnMismatch: true);
     final engine = await syncCall(() async => SyncLogEngine(lkc: sync, key: k, host: _host.call));
     return (account: uid, session: session, sync: sync, engine: engine);
   }
+
+  /// [f] on the host's log state with no engine on it: once what went on
+  /// with it before is over, one at a time.
+  Future<void> _exclusive(Future<void> Function() f) {
+    final run = _binding.then((_) async {
+      await Future.wait(_inFlight.toList());
+      await f();
+    });
+    _binding = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  /// The host's log state bound to [uid] while [current]: never after
+  /// another opening bound it.
+  Future<void> _bind(String uid, bool Function() current) => _exclusive(() async {
+    if (!current()) {
+      throw const LkcException(code: LkcCode.perm, reason: 'account_changed', message: 'Opening superseded');
+    }
+    await syncCall(() => SyncLogEngine.bind(account: uid, host: _host.call));
+  });
+
+  /// The log forgotten with no engine open: read from its start by the next.
+  Future<void> _forget() => _exclusive(() => syncCall(() => SyncLogEngine.forget(host: _host.call)));
+
+  @visibleForTesting
+  Future<void> debugBind(String uid, {required bool Function() current}) => _bind(uid, current);
+
+  @visibleForTesting
+  Future<T> debugTracked<T>(Future<T> Function() f) => _tracked(f);
 
   /// The account's sync key, opened with the password here: what the log,
   /// the backup and any blobs are sealed with. Without [create], none is made
@@ -251,13 +310,18 @@ final class LkcLogSync {
   /// is written from now on is sealed to a new one.
   Future<void> rotateKey() async {
     if (!_wanted) throw StateError('LK Cloud sync is off');
-    final opening = _opening ??= _open();
+    final opening = _current();
     final opened = await opening;
+    // As in [_run]: a stale opening is never rotated on.
+    if (identical(_opening, opening) && _stale(opened)) {
+      _opening = null;
+      return rotateKey();
+    }
     final k = await key(on: opened.sync);
     // Turned off or opened anew meanwhile: this engine is not the one in use.
     if (!_wanted || !identical(_opening, opening)) throw StateError('LK Cloud sync changed during key rotation');
     _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
-    await syncCall(() => opened.engine.rotate(key: k));
+    await _tracked(() => syncCall(() => opened.engine.rotate(key: k)));
   }
 
   /// Off, signed out or in as someone else: opened again for the next.
