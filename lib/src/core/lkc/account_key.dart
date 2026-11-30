@@ -1,8 +1,13 @@
+import 'dart:async';
+
+import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/secure.dart';
+import 'package:fl_lib/src/rust/api/team.dart';
 
 /// The account key kept on this device: in the synced keychain, per
 /// account, with a device-local marker hiding a copy other devices still
-/// read. Every reader and writer of it goes through here.
+/// read. Every reader and writer of it goes through here, each change one
+/// at a time per account.
 abstract final class LkcAccountKeyStore {
   static SecureProp _prop(String uid) =>
       SecureProp('lkcAccountKey.$uid', storage: SecureStore.synced, legacy: SecureStore.storage);
@@ -11,22 +16,66 @@ abstract final class LkcAccountKeyStore {
   /// stays for the person's other devices; not read here until written again.
   static SecureProp _hidden(String uid) => SecureProp('lkcAccountKeyHidden.$uid');
 
-  static Future<String?> read(String uid) async {
-    if (await _hidden(uid).read(limited: false) != null) return null;
-    return _prop(uid).read(limited: false);
+  static final _changes = <String, Future<void>>{};
+
+  static Future<T> _serial<T>(String uid, Future<T> Function() f) {
+    final run = (_changes[uid] ?? Future.value()).then((_) => f());
+    _changes[uid] = run.then((_) {}, onError: (_) {});
+    return run;
   }
 
-  static Future<void> write(String uid, String text) async {
-    await _prop(uid).write(text, limited: false);
+  /// The key of [uid] kept here; null when there is none or it cannot be
+  /// read, which a key read from the file then replaces.
+  static Future<LkcAccountKey?> held(String uid) async {
+    if (await _hidden(uid).read(limited: false) != null) return null;
+    final text = await _prop(uid).read(limited: false);
+    if (text == null || text.isEmpty) return null;
+    try {
+      final key = LkcAccountKey.fromText(text: text);
+      return key.userId() == uid ? key : null;
+    } catch (e) {
+      Loggers.app.warning('Ignoring unreadable cached account key', e);
+      return null;
+    }
+  }
+
+  /// [key] kept here, unless the one held is newer (one [key] does not
+  /// follow): what is held after. Null, nothing written, when [stillValid]
+  /// says no once the held one is read.
+  static Future<LkcAccountKey?> keep(
+    String uid,
+    LkcAccountKey key, {
+    required bool Function() stillValid,
+    FutureOr<void> Function()? afterRead,
+  }) => _serial(uid, () async {
+    final earlier = await held(uid);
+    await afterRead?.call();
+    if (!stillValid()) return null;
+    if (earlier != null && !key.follows(earlier: earlier)) return earlier;
+    await _write(uid, key);
+    return key;
+  });
+
+  /// [key], opened from the account's key file or made there now, in place
+  /// of whatever is held: after any change begun before, none between.
+  /// False, nothing written, when [stillValid] says no by then.
+  static Future<bool> put(String uid, LkcAccountKey key, {required bool Function() stillValid}) => _serial(uid, () async {
+    if (!stillValid()) return false;
+    await _write(uid, key);
+    return true;
+  });
+
+  static Future<void> _write(String uid, LkcAccountKey key) async {
+    await _prop(uid).write(key.toText(), limited: false);
     await _hidden(uid).write(null, limited: false);
   }
 
   /// The account key kept here goes; one other devices read stays.
   /// Hidden here only while a copy stays there (or may: it could not be
   /// read), so one another device writes later is read.
-  static Future<void> clearHere(String uid) async {
+  static Future<void> clearHere(String uid) => _serial(uid, () async {
     if (await _prop(uid).removeHere()) {
       await _hidden(uid).write('1', limited: false);
     }
-  }
+  });
 }

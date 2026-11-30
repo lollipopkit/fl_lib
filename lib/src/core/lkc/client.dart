@@ -406,10 +406,8 @@ final class LkcClient {
     // Flush any deferred passphrase change on `lkc/identity.age` when online.
     await _flushPendingAccountKeyPassphrase(uid);
     if (!stillValid()) return false;
-    LkcAccountKey? key;
-    final cached = await LkcAccountKeyStore.read(uid);
+    var key = await LkcAccountKeyStore.held(uid);
     if (!stillValid()) return false;
-    if (_parsedAccountKey(cached) case final parsed? when parsed.userId() == uid) key = parsed;
     if (key == null) {
       final pwd = await SecureStoreProps.bakPwd.read(limited: false);
       if (!stillValid()) return false;
@@ -420,7 +418,8 @@ final class LkcClient {
           ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
           : await _accountKeyWith(uid, pwd, secretKey, stillValid);
       if (key == null || !stillValid()) return false;
-      await LkcAccountKeyStore.write(uid, key.toText());
+      key = await LkcAccountKeyStore.keep(uid, key, stillValid: stillValid);
+      if (key == null) return false;
     }
     // Verify the open was not invalidated while awaiting storage or network.
     if (!stillValid()) return false;
@@ -725,28 +724,17 @@ final class LkcClient {
       if (opened.twoFactor()) await markAccountKey2fa(uid);
       if (!stillValid()) return null;
       final text = key.toText();
-      // Kept only as the signer takes it: a rotation of the key held.
-      final held = await LkcAccountKeyStore.read(uid);
-      await debugOnAccountKeyHeldRead?.call(uid);
-      if (!stillValid()) return null;
-      if (_parsedAccountKey(held) case final earlier? when !key.follows(earlier: earlier)) return null;
-      if (!stillValid()) return null;
-      await LkcAccountKeyStore.write(uid, text);
-      return stillValid() ? text : null;
+      // Kept only as the signer takes it: a rotation of the key held, the
+      // check and the write with no other change to it between.
+      final kept = await LkcAccountKeyStore.keep(
+        uid,
+        key,
+        stillValid: stillValid,
+        afterRead: () => debugOnAccountKeyHeldRead?.call(uid),
+      );
+      return kept?.toText() == text && stillValid() ? text : null;
     } catch (e, s) {
       Loggers.app.warning('Account key not read again', e, s);
-      return null;
-    }
-  }
-
-  /// [text] as an account key; null when there is none or it cannot be read,
-  /// which a key read from the file then replaces.
-  static LkcAccountKey? _parsedAccountKey(String? text) {
-    if (text == null || text.isEmpty) return null;
-    try {
-      return LkcAccountKey.fromText(text: text);
-    } catch (e) {
-      Loggers.app.warning('Ignoring unreadable cached account key', e);
       return null;
     }
   }

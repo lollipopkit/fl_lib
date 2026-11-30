@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
+import 'package:fl_lib/src/core/lkc/account_key.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1004,6 +1005,36 @@ void main() {
     final syncU1Valid = await c1Valid.sync('test');
     await syncU1Valid.download(name: 'rotated.age', to: dstFile.path);
     expect(await const SecureProp('lkcAccountKey.u1').read(limited: false), rotatedKey.toText());
+    // The key before it, kept after (an unlock or a refetch that read it
+    // before the rotation), never takes its place; one held while another
+    // change reads it waits.
+    final older = LkcAccountKey.fromText(text: initialCachedKey!);
+    final reading = Completer<void>();
+    final releaseKeep = Completer<void>();
+    final stale = LkcAccountKeyStore.keep('u1', older, stillValid: () => true, afterRead: () {
+      reading.complete();
+      return releaseKeep.future;
+    });
+    await reading.future;
+    var rotatedKept = false;
+    final newer = LkcAccountKeyStore.keep('u1', rotatedKey, stillValid: () => true).then((k) => rotatedKept = true);
+    await pumpEventQueue();
+    expect(rotatedKept, isFalse, reason: 'the second change waits for the first');
+    releaseKeep.complete();
+    expect((await stale)!.toText(), rotatedKey.toText());
+    await newer;
+    expect(await const SecureProp('lkcAccountKey.u1').read(limited: false), rotatedKey.toText());
+    // From the key file itself (an unlock after a reset elsewhere): in its
+    // place whatever is held.
+    expect(await LkcAccountKeyStore.put('u1', older, stillValid: () => true), isTrue);
+    expect((await LkcAccountKeyStore.held('u1'))?.toText(), older.toText());
+    expect(await LkcAccountKeyStore.put('u1', rotatedKey, stillValid: () => false), isFalse);
+    expect((await LkcAccountKeyStore.held('u1'))?.toText(), older.toText());
+    // Hidden here, then kept again: read here once more.
+    await const SecureProp('lkcAccountKeyHidden.u1').write('1', limited: false);
+    expect(await LkcAccountKeyStore.held('u1'), isNull);
+    await LkcAccountKeyStore.keep('u1', rotatedKey, stillValid: () => true);
+    expect((await LkcAccountKeyStore.held('u1'))?.toText(), rotatedKey.toText());
 
     // 3. `syncLkcAccount`: invalidates in-flight probe & clears Rust missing-key status for u1
     //    while preserving missing-key status for folder remotes!

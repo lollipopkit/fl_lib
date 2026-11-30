@@ -39,9 +39,9 @@ final class LkcTeamAccount {
   /// The teams with the account key kept here; null until [unlock].
   Future<LkcTeamKeys?> open() => _serial(() async {
     if (_open case (final account, final open) when account == _account) return open;
-    final text = await LkcAccountKeyStore.read(_account);
-    if (text == null) return null;
-    return _opened(LkcAccountKey.fromText(text: text));
+    final key = await LkcAccountKeyStore.held(_account);
+    if (key == null) return null;
+    return _opened(key);
   });
 
   /// The account key opened with [passphrase] (made now if no device of the
@@ -66,7 +66,7 @@ final class LkcTeamAccount {
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);
       final key = opened.key();
-      await LkcAccountKeyStore.write(uid, key.toText());
+      await _put(uid, key);
       await client.updatePersonalAuthKey(key);
       return _opened(key);
     });
@@ -91,11 +91,18 @@ final class LkcTeamAccount {
       );
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
-      await LkcAccountKeyStore.write(uid, key.toText());
+      await _put(uid, key);
       await client.updatePersonalAuthKey(key);
       return _opened(key);
     });
     return (teams, await teams.rewrapTeams());
+  }
+
+  /// [key], from the key file itself, kept for [uid].
+  Future<void> _put(String uid, LkcAccountKey key) async {
+    if (!await LkcAccountKeyStore.put(uid, key, stillValid: () => client.user.value?.id == uid)) {
+      throw StateError('LK Cloud: account changed');
+    }
   }
 
   /// Forgets the account key here; it stays on LK Cloud, and in iCloud

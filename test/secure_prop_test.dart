@@ -1,10 +1,8 @@
 import 'package:fl_lib/fl_lib.dart';
-import 'package:fl_lib/src/core/lkc/account_key.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  _accountKeyTests();
   late _Vault synced;
   late _Vault local;
   late SecureProp prop;
@@ -188,19 +186,3 @@ final class _Vault implements FlutterSecureStorage {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-void _accountKeyTests() {
-  group('the account key kept here', () {
-    setUp(() {
-      SecureProp.resetRateLimits();
-      SecureProp.legacyApart = false;
-    });
-    tearDown(() => SecureProp.legacyApart = null);
-
-    test('hidden here until written again', () async {
-      FlutterSecureStorage.setMockInitialValues({'lkcAccountKey.u1': 'k1', 'lkcAccountKeyHidden.u1': '1'});
-      expect(await LkcAccountKeyStore.read('u1'), isNull);
-      await LkcAccountKeyStore.write('u1', 'k2');
-      expect(await LkcAccountKeyStore.read('u1'), 'k2');
-    });
-  });
-}
