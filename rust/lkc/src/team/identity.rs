@@ -230,6 +230,12 @@ impl<S: Store> AccountKeyFile<S> {
         Self { sync: SyncClient::new(session, APP), user_id: user_id.to_string() }
     }
 
+    /// [call] with every request it makes of the file under session
+    /// [identity] only ([SyncClient::under_session]).
+    pub async fn under<T>(&self, identity: u64, call: impl Future<Output = T>) -> T {
+        self.sync.under_session(Some(identity), call).await
+    }
+
     /// Whether a device of the account made its key: one to open, not to set.
     pub async fn exists(&self) -> Result<bool, TeamError> {
         Ok(self.sync.head(FILE).await?.is_some())
@@ -472,5 +478,57 @@ mod tests {
         assert_eq!(opened.key.signing_public(), key.signing_public());
         assert!(!opened.two_factor);
         assert_eq!(opened.etag, "e1");
+    }
+
+    #[tokio::test]
+    async fn a_key_made_under_one_session_is_never_written_under_the_next() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::fake::{Fake, Response};
+        use crate::session::{Session, Stored};
+        use crate::{Client, Tokens};
+
+        #[derive(Clone)]
+        struct Kept;
+        impl Store for Kept {
+            async fn save(&self, _: Option<Stored>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let held = Mutex::new(Some((asked_tx, release_rx)));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let w = writes.clone();
+        let fake = Fake::start(move |r| match r.method.as_str() {
+            "GET" | "HEAD" => match held.lock().unwrap().take() {
+                Some((asked, release)) => {
+                    let _ = asked.send(());
+                    Response::status(404).hold(release)
+                }
+                None => Response::status(404),
+            },
+            _ => {
+                w.fetch_add(1, Ordering::SeqCst);
+                Response::status(204)
+            }
+        })
+        .await;
+        let client = Arc::new(Client::with(&fake.issuer(), "app", &fake.base).unwrap());
+        let stored = Stored { access: "a1".into(), refresh: Some("r".into()), expires_at: crate::now_ms() + 3_600_000, refreshing: false };
+        let session = Arc::new(Session::restore(client, Kept, Some(stored)).await);
+        let identity = session.identity().unwrap();
+        let files = Arc::new(AccountKeyFile::new(session.clone(), "u1"));
+
+        let f = files.clone();
+        let made = tokio::spawn(async move { f.under(identity, f.load_or_create_with("pw", Some(&SecretKey::generate()), true)).await });
+        asked_rx.await.unwrap();
+        // Another account signed in while the file was read: none there either.
+        session.sign_in(Tokens::received("a2".into(), Some("r2".into()), crate::now_ms() + 3_600_000)).await.unwrap();
+        release_tx.send(()).unwrap();
+        assert!(matches!(made.await.unwrap(), Err(TeamError::Sync(Kind::SignedOut, _))));
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "nothing written");
     }
 }

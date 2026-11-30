@@ -101,6 +101,7 @@ Object syncException(SyncEngineError e) => switch (e.kind) {
   SyncEngineErrorKind.keyNotHere => SyncKeyNotHere(e.detail),
   SyncEngineErrorKind.passwordMissing => const SyncPasswordMissing(),
   SyncEngineErrorKind.secretKeyMissing => const SyncSecretKeyMissing(),
+  SyncEngineErrorKind.secretKeyChanged => SyncSecretKeyChanged(e.detail),
   SyncEngineErrorKind.untrusted => SyncUntrusted(e.detail),
   SyncEngineErrorKind.tooNew => SyncLogTooNew(e.detail),
   SyncEngineErrorKind.refused => SyncRefused(e.detail),

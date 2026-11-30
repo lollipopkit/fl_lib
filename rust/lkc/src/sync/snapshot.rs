@@ -450,6 +450,7 @@ impl<S: Store> SyncClient<S> {
         let mut found = None;
         let mut digest = [0u8; 32];
         let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
+        let start_gen = self.personal_generation();
         let fetched = self
             .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::FileHashed(to, &mut part, &mut digest), None, |response| {
                 found = answered_snapshot(response);
@@ -464,10 +465,9 @@ impl<S: Store> SyncClient<S> {
                 let Some(snap) = found else {
                     return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
                 };
-                let mut staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged snapshot file"))?;
+                let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged snapshot file"))?;
                 let Some((auth_gen, auth)) = auth else {
-                    tokio::fs::rename(staged.path(), to).await.map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
-                    staged.disarm();
+                    self.publish_unsigned(start_gen, staged, to)?;
                     return Ok(Some(snap));
                 };
                 // One on a log a later request observed replaced is not taken.

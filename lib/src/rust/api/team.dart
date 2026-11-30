@@ -8,7 +8,7 @@ import 'lkc.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `api`, `inner`, `parse_secret_key`
+// These functions are ignored because they are not marked as `pub`: `api`, `inner`, `on`, `parse_secret_key`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`, `fmt`, `fmt`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<LkcAccountKey>>
@@ -198,6 +198,9 @@ abstract class LkcTeams implements RustOpaqueInterface {
   });
 
   Future<String> create({required String name});
+
+  /// Whether the session these were made under is still the one signed in.
+  bool current();
 
   Future<void> delete({required String id});
 

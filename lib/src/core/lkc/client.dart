@@ -999,11 +999,17 @@ final class LkcClient {
 
   /// The signed-in account's teams and its key ([LkcTeams]), on this
   /// session; see [LkcTeamAccount].
-  Future<LkcTeams> teams() {
+  Future<LkcTeams> teams() async {
     final id = user.value?.id;
-    if (id == null) return Future.error(StateError('LK Cloud: not signed in'));
+    if (id == null) throw StateError('LK Cloud: not signed in');
     if (_teams case (final cachedId, final job)) {
-      if (cachedId == id) return job;
+      if (cachedId == id) {
+        // Made under a session since ended (signed in again): made anew.
+        final made = await job;
+        if (made.current()) return made;
+        if (identical(_teams?.$2, job)) _teams = null;
+        return teams();
+      }
       _teams = null;
     }
     late final Future<LkcTeams> created;
@@ -1017,7 +1023,7 @@ final class LkcClient {
           Error.throwWithStackTrace(e, s);
         });
     _teams = (id, created);
-    return created;
+    return await created;
   }
 
   (String, Future<LkcTeams>)? _teams;

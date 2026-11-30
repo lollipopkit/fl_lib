@@ -61,6 +61,9 @@ pub enum Error {
     PasswordMissing,
     /// Remote key file exists, but this device has no secret key to open it.
     SecretKeyMissing,
+    /// A secret key other than the one the person was shown is held here now
+    /// (iCloud Keychain brought it): [0], kept. Never written in [Display].
+    SecretKeyChanged(String),
     /// Server response failed Ed25519 signature or rollback verification.
     Untrusted(String),
     /// Signed out, or in as someone the run was not for.
@@ -96,6 +99,7 @@ impl std::fmt::Display for Error {
             Error::KeyNotHere(id) => write!(f, "the sync key of {id} is not here yet"),
             Error::PasswordMissing => f.write_str("no backup password"),
             Error::SecretKeyMissing => f.write_str("no secret key"),
+            Error::SecretKeyChanged(_) => f.write_str("another secret key is held here now"),
             Error::Untrusted(e) => write!(f, "untrusted: {e}"),
             Error::SignedOut => f.write_str("signed out"),
             Error::Pending(what) => write!(f, "{what} is not here yet"),

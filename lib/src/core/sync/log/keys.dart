@@ -161,11 +161,10 @@ abstract final class SyncKeyring {
       throw ArgumentError('Invalid sync secret key', 'key');
     }
     final shown = replacing == null || replacing.trim().isEmpty ? null : (normalizeSecretKey(replacing) ?? replacing.trim());
-    final expectEmptyBefore = shown == null;
     return withSecretKeyLock(() async {
       if (ready) {
-        _checkHeld(await _heldSecretKey(), canonical, shown);
-        await _said(() => _ring.storeSecretKey(key: canonical, expectEmptyBefore: expectEmptyBefore));
+        // Checked as it is written, under the lock of every write of the slots.
+        await _said(() => _ring.storeSecretKey(key: canonical, replacing: shown));
         return;
       }
       // No keys here yet ([init] not called): checked against the slots as

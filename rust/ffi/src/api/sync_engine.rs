@@ -44,6 +44,8 @@ pub enum SyncEngineErrorKind {
     PasswordMissing,
     /// Remote key file exists, but this device has no client-side secret key.
     SecretKeyMissing,
+    /// Another secret key is held here than the one shown ([SyncEngineError::detail]).
+    SecretKeyChanged,
     /// Server response failed Ed25519 signature or rollback verification.
     Untrusted,
     SignedOut,
@@ -71,6 +73,7 @@ impl From<Error> for SyncEngineError {
             Error::KeyNotHere(id) => (K::KeyNotHere, id),
             Error::PasswordMissing => (K::PasswordMissing, String::new()),
             Error::SecretKeyMissing => (K::SecretKeyMissing, String::new()),
+            Error::SecretKeyChanged(held) => (K::SecretKeyChanged, held),
             Error::Untrusted(d) => (K::Untrusted, d),
             Error::SignedOut => (K::SignedOut, String::new()),
             Error::Pending(what) => (K::Remote, format!("{what} is not here yet")),
@@ -223,8 +226,9 @@ impl SyncKeys {
 
     /// Imports [key] as this device's secret key, coordinated with all remote
     /// key-file staging/write/promotion operations on this ring.
-    pub async fn store_secret_key(&self, key: String, expect_empty_before: bool) -> R<()> {
-        Ok(self.0.store_secret_key_with_prior(&key, expect_empty_before).await?)
+    /// [replacing] is the key the person was shown as held here (none: null).
+    pub async fn store_secret_key(&self, key: String, replacing: Option<String>) -> R<()> {
+        Ok(self.0.store_secret_key_replacing(&key, replacing.as_deref()).await?)
     }
 
     #[frb(sync)]

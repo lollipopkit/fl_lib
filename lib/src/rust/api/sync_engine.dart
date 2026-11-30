@@ -147,10 +147,8 @@ abstract class SyncKeys implements RustOpaqueInterface {
 
   /// Imports [key] as this device's secret key, coordinated with all remote
   /// key-file staging/write/promotion operations on this ring.
-  Future<void> storeSecretKey({
-    required String key,
-    required bool expectEmptyBefore,
-  });
+  /// [replacing] is the key the person was shown as held here (none: null).
+  Future<void> storeSecretKey({required String key, String? replacing});
 
   /// Synchronizes the active LK Cloud account (`None` when signed out),
   /// invalidating in-flight missing-key probes for any previous LK Cloud
@@ -292,6 +290,9 @@ enum SyncEngineErrorKind {
 
   /// Remote key file exists, but this device has no client-side secret key.
   secretKeyMissing,
+
+  /// Another secret key is held here than the one shown ([SyncEngineError::detail]).
+  secretKeyChanged,
 
   /// Server response failed Ed25519 signature or rollback verification.
   untrusted,

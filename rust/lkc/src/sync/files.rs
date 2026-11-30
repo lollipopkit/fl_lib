@@ -513,7 +513,19 @@ impl<S: Store> SyncClient<S> {
 
     async fn fetch_file(&self, path: &str, name: &str, to: &Path, known: Option<&str>, enforce_monotonic: bool) -> Result<Fetched, Error> {
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
-            return self.fetch_with(path, Target::File(to), known, |_| {}).await;
+            // Unsigned as it began: put in place only while no signing came
+            // since, so it never replaces what a later, verified read put there.
+            let start_gen = self.personal_generation();
+            let (lock, to) = self.dest_lock(to);
+            let _guard = lock.lock().await;
+            let mut part = None;
+            let mut digest = [0u8; 32];
+            let fetched = self.fetch_with(path, Target::FileHashed(&to, &mut part, &mut digest), known, |_| {}).await?;
+            if let Fetched::Saved(_) = &fetched {
+                let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged file"))?;
+                self.publish_unsigned(start_gen, staged, &to)?;
+            }
+            return Ok(fetched);
         };
         let (lock, to) = self.dest_lock(to);
         let to = to.as_path();
@@ -568,6 +580,19 @@ impl<S: Store> SyncClient<S> {
     /// slot is a std mutex and the rename (one metadata write beside the
     /// file) is made synchronously under it: neither an await nor
     /// `block_in_place` (which a current-thread runtime refuses) fits there.
+    /// [staged], read with no personal auth under [start_gen], in [to]'s
+    /// place while that is still so (as [Self::publish_verified]).
+    pub(super) fn publish_unsigned(&self, start_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
+        let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.generation != start_gen || (self.team.is_none() && slot.auth.is_some()) {
+            return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
+        }
+        std::fs::rename(staged.path(), to).map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
+        drop(slot);
+        staged.disarm();
+        Ok(())
+    }
+
     pub(super) fn publish_verified(&self, auth_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
         if slot.generation != auth_gen || slot.auth.is_none() {
@@ -654,11 +679,6 @@ impl<S: Store> SyncClient<S> {
             response
         };
         match into {
-            Target::File(to) => {
-                let (lock, to) = self.dest_lock(to);
-                let _guard = lock.lock().await;
-                save(body, &to).await?
-            }
             Target::FileHashed(to, part, digest) => {
                 let (file, guard) = create_part(to).await?;
                 let part_path = guard.path().to_path_buf();
@@ -742,17 +762,6 @@ impl Drop for PartGuard {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// [response]'s body into [to], through a unique file beside it renamed into
-/// place: a download cut short leaves the old file and removes the temp file.
-pub(super) async fn save(response: reqwest::Response, to: &Path) -> Result<(), Error> {
-    let (file, mut part) = create_part(to).await?;
-    let part_path = part.path().to_path_buf();
-    save_hashed(response, file, &part_path).await?;
-    tokio::fs::rename(part.path(), to).await.map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
-    part.disarm();
-    Ok(())
 }
 
 /// Streams [response]'s body into an already-created [file] at [part] and

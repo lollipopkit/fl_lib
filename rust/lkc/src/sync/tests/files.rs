@@ -501,3 +501,51 @@ async fn one_destination_named_two_ways_takes_one_lock() {
     let (d, dt) = sync.dest_lock(&dir.path().join("later/out.age"));
     assert!(Arc::ptr_eq(&c, &d), "{} {}", ct.display(), dt.display());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_over_a_link_replaces_the_link_not_what_it_points_to() {
+    let (_fake, sync) = homebase(|r| match r.path() {
+        "/v2/sync/serverbox/small.age" => Response::status(200).header("ETag", "\"s1\"").body(b"new".to_vec()),
+        _ => Response::status(404),
+    })
+    .await;
+    let dir = tempdir::Dir::new();
+    let outside = tempdir::Dir::new();
+    let target = file(&outside, "kept", b"theirs");
+    let to = dir.path().join("bak");
+    std::os::unix::fs::symlink(&target, &to).unwrap();
+    sync.download("small.age", &to, None).await.unwrap();
+    assert!(!std::fs::symlink_metadata(&to).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn an_unsigned_download_begun_before_signing_never_lands() {
+    let arrived = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let held = Arc::new(StdMutex::new(Some(release_rx)));
+    let (at, slot) = (arrived.clone(), held.clone());
+    let (_fake, sync) = homebase(move |r| match r.path() {
+        "/v2/sync/serverbox/small.age" => {
+            at.notify_one();
+            let resp = Response::status(200).header("ETag", "\"s1\"").body(b"unsigned".to_vec());
+            match slot.lock().unwrap().take() {
+                Some(rx) => resp.hold(rx),
+                None => resp,
+            }
+        }
+        _ => Response::status(404),
+    })
+    .await;
+    let dir = tempdir::Dir::new();
+    let to = file(&dir, "bak", b"verified");
+    let (s1, t1) = (sync.clone(), to.clone());
+    let mut old = tokio::spawn(async move { s1.download("small.age", &t1, None).await });
+    reach("the unsigned download at the fixture", &arrived, &mut old).await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(AccountKey::generate("u1"), PersonalVersions::default(), TestKeeper::new()))));
+    release_tx.send(()).unwrap();
+    assert_eq!(old.await.unwrap().unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(std::fs::read(&to).unwrap(), b"verified");
+}

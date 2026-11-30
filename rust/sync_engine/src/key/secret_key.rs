@@ -311,23 +311,28 @@ impl KeyRing {
     /// a remote (either in-flight in this process or recorded durably before
     /// promotion finished), preserving that staged key so recovery can finish.
     pub async fn store_secret_key(&self, key: &str) -> Result<()> {
-        let expect_empty_before = self.0.secret_key().await?.is_none();
-        self.store_secret_key_with_prior(key, expect_empty_before).await
+        let held = self.0.secret_key().await?.map(|k| k.format().to_string());
+        self.store_secret_key_replacing(key, held.as_deref()).await
     }
 
-    /// Like [`Self::store_secret_key`], accepting whether the caller already
-    /// observed an empty secret-key slot before acquiring external locks so an
-    /// intervening concurrent commit between Dart and Rust cannot be overwritten.
-    pub async fn store_secret_key_with_prior(&self, key: &str, expect_empty_before: bool) -> Result<()> {
+    /// Like [`Self::store_secret_key`], over [replacing], the key the person
+    /// was shown as held here (none: `None`) when they chose [key]: another
+    /// held by the time it is written, under the lock every write of the
+    /// slots takes, stays ([`Error::SecretKeyChanged`]).
+    pub async fn store_secret_key_replacing(&self, key: &str, replacing: Option<&str>) -> Result<()> {
         let parsed = SecretKey::parse(key).map_err(|e| Error::Unreadable(e.to_string()))?;
         let formatted = parsed.format().to_string();
+        let shown = match replacing.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => Some(SecretKey::parse(r).map_err(|e| Error::Unreadable(e.to_string()))?.format().to_string()),
+            None => None,
+        };
         let mut init = self.0.secret_key_init.lock().await;
         let existing = self.0.secret_key().await?;
-        if expect_empty_before
-            && let Some(ref cur) = existing
-            && cur.format().as_str() != formatted.as_str()
-        {
-            return Err(Error::Host("a staged secret key committed while importing".into()));
+        if let Some(ref cur) = existing {
+            let cur = cur.format();
+            if cur.as_str() != formatted.as_str() && shown.as_deref() != Some(cur.as_str()) {
+                return Err(Error::SecretKeyChanged(cur.to_string()));
+            }
         }
         if let Some(ref committed) = init.committed_staged
             && committed.as_str() != formatted.as_str()

@@ -378,11 +378,24 @@ struct PersonalSlot {
     generation: u64,
 }
 
-/// [to] with what of it exists resolved (`..`, links), the rest after it
-/// as given: one name for the file before its directory is made and after.
+/// [to]'s directory with what of it exists resolved (`..`, links), the
+/// rest and the file's name as given: one name for the file before its
+/// directory is made and after. A link at the name itself is replaced, as a
+/// rename does, never what it points to.
 fn resolved_dest(to: &Path) -> PathBuf {
+    match (to.parent(), to.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            resolved_dir(parent).join(name)
+        }
+        _ => to.to_path_buf(),
+    }
+}
+
+/// [dir] with its symlinks resolved, as far as it exists.
+fn resolved_dir(dir: &Path) -> PathBuf {
     let mut rest = Vec::new();
-    let mut at = to;
+    let mut at = dir;
     loop {
         if let Ok(found) = at.canonicalize() {
             return rest.iter().rev().fold(found, |path, part| path.join(part));
@@ -392,7 +405,7 @@ fn resolved_dest(to: &Path) -> PathBuf {
                 rest.push(name.to_os_string());
                 at = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
             }
-            _ => return to.to_path_buf(),
+            _ => return dir.to_path_buf(),
         }
     }
 }
@@ -874,7 +887,6 @@ enum DownloadVerify<'a> {
 
 /// Where a download goes.
 enum Target<'a> {
-    File(&'a Path),
     /// Exclusively creates a unique temporary file beside the destination and
     /// streams into it while computing its blake3 digest; caller verifies
     /// signatures before renaming that same file into place.

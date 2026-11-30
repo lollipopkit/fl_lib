@@ -787,99 +787,25 @@ void main() {
   test('pending passphrase record is retained across secret-key mismatch and syncLkcAccount isolates probes', () async {
     SecureProp.legacyApart = false;
     const currentUid = 'u1';
-    final files = <String, (String etag, List<int> body, ({String signer, String pk, String sig, String? ver})? signed)>{};
-    final userKeys = <String, Map<String, Object?>>{};
-    var version = 0;
     Completer<void>? probeStarted;
     Completer<void>? releaseProbe;
-
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() {
       SecureProp.legacyApart = null;
       LkcClient.debugOnAccountKeyHeldRead = null;
-      return server.close(force: true);
     });
-    server.listen((r) async {
-      final body = await r.fold<List<int>>([], (a, b) => a..addAll(b));
-      final res = r.response;
-      final path = r.uri.path;
-      if (path == '/v2/keys') {
-        res.headers.contentType = ContentType.json;
-        if (r.method == 'GET') {
-          final existing = userKeys[currentUid] ?? {'recipient': null, 'signing_key': null, 'next_seq': 1, 'prev_signing_key': null};
-          res.write(jsonEncode({'data': existing}));
-        } else if (r.method == 'PUT') {
-          final parsed = jsonDecode(utf8.decode(body)) as Map<String, dynamic>;
-          final prev = userKeys[currentUid]?['signing_key'] ?? parsed['signing_key'];
-          userKeys[currentUid] = {
-            'recipient': parsed['recipient'],
-            'signing_key': parsed['signing_key'],
-            'prev_signing_key': prev,
-            'next_seq': (parsed['seq'] as int) + 1,
-          };
-          res.write(jsonEncode({'data': null}));
-        } else {
-          res.write(jsonEncode({'code': 0}));
+    final homebase = await _SignedHomebase.start(
+      currentUid,
+      beforeGet: (rest) async {
+        final started = probeStarted;
+        final release = releaseProbe;
+        if (rest == 'test/identity.age' && started != null && release != null && !started.isCompleted) {
+          started.complete();
+          await release.future;
         }
-        await res.close();
-        return;
-      }
-      const prefix = '/v2/sync/';
-      if (path.startsWith(prefix)) {
-        final rest = path.substring(prefix.length);
-        final key = '$currentUid:$rest';
-        final entry = files[key];
-        switch (r.method) {
-          case 'HEAD':
-            if (entry == null) {
-              res.statusCode = 404;
-            } else {
-              res
-                ..statusCode = 200
-                ..headers.set('ETag', '"${entry.$1}"');
-            }
-          case 'GET':
-            final started = probeStarted;
-            final release = releaseProbe;
-            if (rest == 'test/identity.age' && started != null && release != null && !started.isCompleted) {
-              started.complete();
-              await release.future;
-            }
-            if (entry == null) {
-              res.statusCode = 404;
-            } else {
-              res.headers.set('ETag', '"${entry.$1}"');
-              if (entry.$3 case final s?) {
-                res.headers
-                  ..set('X-Signer', s.signer)
-                  ..set('X-Signing-Key', s.pk)
-                  ..set('X-Signature', s.sig);
-                if (s.ver != null) res.headers.set('X-Sync-Version', s.ver!);
-              }
-              res.add(entry.$2);
-            }
-          case 'PUT':
-            final etag = 'e${++version}';
-            final sigHdr = r.headers.value('x-signature');
-            final pk = userKeys[currentUid]?['signing_key'] as String?;
-            final signed = (sigHdr != null && pk != null)
-                ? (signer: currentUid, pk: pk, sig: sigHdr, ver: r.headers.value('x-sync-version'))
-                : null;
-            files[key] = (etag, body, signed);
-            res
-              ..statusCode = 204
-              ..headers.set('ETag', '"$etag"');
-          default:
-            res.statusCode = 404;
-        }
-        await res.close();
-        return;
-      }
-      res.statusCode = 404;
-      await res.close();
-    });
-
-    final base = Uri.parse('http://127.0.0.1:${server.port}');
+      },
+    );
+    final files = homebase.files;
+    final base = homebase.base;
     final tokenJson = jsonEncode({
       'access': 'a1',
       'refresh': 'r1',
@@ -1073,6 +999,44 @@ void main() {
     SyncKeyring.release('folder-1');
     expect(SyncKeyring.secretKeyMissing.value, isFalse);
   });
+
+  test('a passphrase record holding only its target seals the key again with the password here', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() => SecureProp.legacyApart = null);
+    final homebase = await _SignedHomebase.start('u1');
+    final secretKey = SyncKeyring.generateSecretKey();
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': jsonEncode({
+        'access': 'a1',
+        'refresh': 'r1',
+        'expires_at': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      }),
+      'bakPwd': 'targetPw',
+      'syncSecretKey': secretKey,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    LkcClient clientFor() => LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: homebase.base.resolve('/auth/v1/')),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    )..user.value = LkcUser(id: 'u1', name: 'u1', group: 'user', createdAt: now, updatedAt: now);
+
+    // The key file sealed with the target an earlier change recorded; the
+    // password here changed again since.
+    expect(await clientFor().ensurePersonalAuth('test'), isTrue);
+    await const SecureProp('lkcAccountKey.u1').write(null, limited: false);
+    await SecureStoreProps.bakPwd.write('newPw', limited: false);
+    await const SecureProp('lkcAccountKeyPendingPwd.u1').write(jsonEncode({'target': 'targetPw'}), limited: false);
+
+    expect(await clientFor().ensurePersonalAuth('test'), isTrue);
+    expect(await const SecureProp('lkcAccountKeyPendingPwd.u1').read(limited: false), isNull);
+    // Sealed with the password here now.
+    await const SecureProp('lkcAccountKey.u1').write(null, limited: false);
+    expect(await clientFor().ensurePersonalAuth('test'), isTrue);
+  });
 }
 
 /// Waits for the fixture's [arrived], failing with [what] when [op] ends
@@ -1107,3 +1071,97 @@ final class _ReadOnlyKeyFile implements SyncKeyFile {
 /// shown.
 Future<void> _storeOverHeld(String key) async =>
     SyncKeyring.storeSecretKey(key, replacing: await SecureStoreProps.syncSecretKey.read(limited: false));
+
+/// Homebase's keys and sync files of [uid], in memory, on loopback.
+final class _SignedHomebase {
+  _SignedHomebase._(this.base);
+
+  final Uri base;
+  final files = <String, (String etag, List<int> body, ({String signer, String pk, String sig, String? ver})? signed)>{};
+  final userKeys = <String, Map<String, Object?>>{};
+  var _version = 0;
+
+  /// Closed at the test's end; [beforeGet] is awaited before each file read
+  /// is answered.
+  static Future<_SignedHomebase> start(String uid, {Future<void> Function(String rest)? beforeGet}) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final h = _SignedHomebase._(Uri.parse('http://127.0.0.1:${server.port}'));
+    server.listen((r) async {
+      final body = await r.fold<List<int>>([], (a, b) => a..addAll(b));
+      final res = r.response;
+      final path = r.uri.path;
+      if (path == '/v2/keys') {
+        res.headers.contentType = ContentType.json;
+        if (r.method == 'GET') {
+          final existing = h.userKeys[uid] ?? {'recipient': null, 'signing_key': null, 'next_seq': 1, 'prev_signing_key': null};
+          res.write(jsonEncode({'data': existing}));
+        } else if (r.method == 'PUT') {
+          final parsed = jsonDecode(utf8.decode(body)) as Map<String, dynamic>;
+          final prev = h.userKeys[uid]?['signing_key'] ?? parsed['signing_key'];
+          h.userKeys[uid] = {
+            'recipient': parsed['recipient'],
+            'signing_key': parsed['signing_key'],
+            'prev_signing_key': prev,
+            'next_seq': (parsed['seq'] as int) + 1,
+          };
+          res.write(jsonEncode({'data': null}));
+        } else {
+          res.write(jsonEncode({'code': 0}));
+        }
+        await res.close();
+        return;
+      }
+      const prefix = '/v2/sync/';
+      if (path.startsWith(prefix)) {
+        final rest = path.substring(prefix.length);
+        final key = '$uid:$rest';
+        final entry = h.files[key];
+        switch (r.method) {
+          case 'HEAD':
+            if (entry == null) {
+              res.statusCode = 404;
+            } else {
+              res
+                ..statusCode = 200
+                ..headers.set('ETag', '"${entry.$1}"');
+            }
+          case 'GET':
+            await beforeGet?.call(rest);
+            final entry = h.files[key];
+            if (entry == null) {
+              res.statusCode = 404;
+            } else {
+              res.headers.set('ETag', '"${entry.$1}"');
+              if (entry.$3 case final s?) {
+                res.headers
+                  ..set('X-Signer', s.signer)
+                  ..set('X-Signing-Key', s.pk)
+                  ..set('X-Signature', s.sig);
+                if (s.ver != null) res.headers.set('X-Sync-Version', s.ver!);
+              }
+              res.add(entry.$2);
+            }
+          case 'PUT':
+            final etag = 'e${++h._version}';
+            final sigHdr = r.headers.value('x-signature');
+            final pk = h.userKeys[uid]?['signing_key'] as String?;
+            final signed = (sigHdr != null && pk != null)
+                ? (signer: uid, pk: pk, sig: sigHdr, ver: r.headers.value('x-sync-version'))
+                : null;
+            h.files[key] = (etag, body, signed);
+            res
+              ..statusCode = 204
+              ..headers.set('ETag', '"$etag"');
+          default:
+            res.statusCode = 404;
+        }
+        await res.close();
+        return;
+      }
+      res.statusCode = 404;
+      await res.close();
+    });
+    return h;
+  }
+}

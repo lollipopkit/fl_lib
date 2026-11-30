@@ -601,3 +601,22 @@ async fn a_stage_less_settlement_resolves_its_account_s_writes_from_before_a_res
     restarted.clear_external_secret_key_commit_for(&key, None, Some("u2")).await.unwrap();
     assert!(owners().is_empty());
 }
+
+#[tokio::test]
+async fn a_secret_key_other_than_the_one_shown_is_never_replaced() {
+    let d = Device::new("pw");
+    let make = || fl_lkc::secret_key::SecretKey::generate().format().to_string();
+    let (shown, arrived, typed) = (make(), make(), make());
+    // Shown A, iCloud Keychain brought C before B was written: C stays.
+    *d.secrets.secret_key.lock().unwrap() = Some(arrived.clone());
+    let err = d.ring.store_secret_key_replacing(&typed, Some(&shown)).await.unwrap_err();
+    assert!(matches!(&err, Error::SecretKeyChanged(held) if *held == arrived));
+    assert!(!err.to_string().contains(&arrived), "never in what is logged");
+    assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(arrived.as_str()));
+    // Shown none, and one came: the same.
+    assert!(matches!(d.ring.store_secret_key_replacing(&typed, None).await, Err(Error::SecretKeyChanged(_))));
+    // C shown, confirmed: replaced; the same key again is no change.
+    d.ring.store_secret_key_replacing(&typed, Some(&arrived)).await.unwrap();
+    assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(typed.as_str()));
+    d.ring.store_secret_key_replacing(&typed, None).await.unwrap();
+}

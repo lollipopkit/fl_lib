@@ -326,29 +326,43 @@ pub struct LkcReencryption {
 pub struct LkcTeams {
     client: Arc<Session<DartStore>>,
     files: AccountKeyFile<DartStore>,
+    /// The session signed in as it was made: every request, of the key file
+    /// and of the teams API, goes under it, none under one signed in since.
+    identity: u64,
 }
 
 impl LkcTeams {
     /// Account [user_id]'s.
     #[frb(sync)]
-    pub fn new(session: &LkcSession, user_id: String) -> LkcTeams {
-        Self { client: session.0.clone(), files: AccountKeyFile::new(session.0.clone(), &user_id) }
+    pub fn new(session: &LkcSession, user_id: String) -> Result<LkcTeams, LkcTeamError> {
+        let identity = session.0.identity().ok_or(TeamError::SignedOut)?;
+        Ok(Self { client: session.0.clone(), files: AccountKeyFile::new(session.0.clone(), &user_id), identity })
+    }
+
+    /// Whether the session these were made under is still the one signed in.
+    #[frb(sync)]
+    pub fn current(&self) -> bool {
+        self.client.identity() == Some(self.identity)
     }
 
     fn api(&self) -> TeamClient<DartStore> {
-        TeamClient::new(self.client.clone())
+        TeamClient::under(self.client.clone(), self.identity)
+    }
+
+    async fn on<T>(&self, call: impl Future<Output = T>) -> T {
+        self.files.under(self.identity, call).await
     }
 
     /// Whether a device of the account made its key: asked for, not set.
     pub async fn has_account_key(&self) -> Result<bool, LkcTeamError> {
-        Ok(self.files.exists().await?)
+        Ok(self.on(self.files.exists()).await?)
     }
 
     /// The account key opened with the LK Cloud key password (and optional
     /// client-side secret key); `None` before any device made one.
     pub async fn fetch_account_key(&self, passphrase: String, secret_key: Option<String>, allow_legacy: bool) -> Result<Option<LkcOpenedAccountKey>, LkcTeamError> {
         let sk = parse_secret_key(secret_key)?;
-        Ok(self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy).await?.map(Into::into))
+        Ok(self.on(self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy)).await?.map(Into::into))
     }
 
     /// The account key, made now if no device has, and published without
@@ -356,7 +370,9 @@ impl LkcTeams {
     /// requires confirmed two-factor sealing before publishing or returning.
     pub async fn account_key(&self, passphrase: String, secret_key: Option<String>, allow_legacy: bool) -> Result<LkcOpenedAccountKey, LkcTeamError> {
         let sk = parse_secret_key(secret_key)?;
-        let opened = self.files.load_or_create_with(&passphrase, sk.as_ref(), allow_legacy).await?;
+        // Read, made and published under one session: one signed in meanwhile
+        // (another account) is never written the key made for this one.
+        let opened = self.on(self.files.load_or_create_with(&passphrase, sk.as_ref(), allow_legacy)).await?;
         if sk.is_some() && !opened.two_factor {
             return Err(TeamError::Unreachable("account key two-factor sealing not confirmed".into()).into());
         }
@@ -368,15 +384,15 @@ impl LkcTeams {
     /// lost trust. Then open them and [LkcTeamKeys::rewrap_teams].
     pub async fn rotate_account_key(&self, passphrase: String, secret_key: Option<String>, allow_legacy: bool) -> Result<LkcAccountKey, LkcTeamError> {
         let sk = parse_secret_key(secret_key)?;
-        let Opened { key: old, etag, .. } = self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy).await?.ok_or(TeamError::NotFound)?;
-        let next = self.files.rotate_with(&old, &etag, &passphrase, sk.as_ref()).await?;
+        let Opened { key: old, etag, .. } = self.on(self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy)).await?.ok_or(TeamError::NotFound)?;
+        let next = self.on(self.files.rotate_with(&old, &etag, &passphrase, sk.as_ref())).await?;
         self.api().publish(&next).await?;
         Ok(LkcAccountKey(next))
     }
 
     pub async fn change_key_passphrase(&self, old: String, new: String, secret_key: Option<String>, allow_legacy: bool) -> Result<(), LkcTeamError> {
         let sk = parse_secret_key(secret_key)?;
-        Ok(self.files.change_passphrase_with(&old, &new, sk.as_ref(), allow_legacy).await?)
+        Ok(self.on(self.files.change_passphrase_with(&old, &new, sk.as_ref(), allow_legacy)).await?)
     }
 
     pub async fn list(&self) -> Result<Vec<LkcTeam>, LkcTeamError> {
