@@ -29,6 +29,17 @@ async fn log_refusals_carry_their_reason() {
 }
 
 #[tokio::test]
+async fn a_page_leaving_out_a_batch_is_refused() {
+    let (_fake, sync) = homebase(|r| match r.target.as_str() {
+        "/v2/sync/serverbox/log?after=0" => page(&[(1, b"one"), (3, b"three")], 3, false),
+        _ => page(&[(4, b"four")], 4, false),
+    })
+    .await;
+    assert_eq!(sync.read_log(0, None, None).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(sync.read_log(2, Some("6f1c"), None).await.unwrap_err().kind, Kind::Invalid, "the first one after the cursor");
+}
+
+#[tokio::test]
 async fn a_page_is_read_from_the_cursor_with_its_digests_checked() {
     let (fake, sync) = homebase(|r| match r.target.as_str() {
         "/v2/sync/serverbox/log?after=0" => page(&[(1, b"one"), (2, b"two")], 3, true),

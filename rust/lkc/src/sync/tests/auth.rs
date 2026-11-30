@@ -611,6 +611,21 @@ async fn a_head_of_another_key_without_its_tail_is_not_reset() {
 }
 
 #[tokio::test]
+async fn a_chain_with_no_head_key_is_not_reset() {
+    let key = AccountKey::generate("u1");
+    let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": null, "signing_key": null, "next_seq": 3, "prev_signing_key": null } })),
+        ("PUT", "/v2/keys") => Response::json(200, json!({ "code": 0, "data": null })),
+        _ => Response::status(404),
+    })
+    .await;
+    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()))));
+    let err = sync.append("idempotency-key-1234", b"batch".to_vec()).await.unwrap_err();
+    assert_eq!(err.kind, Kind::Untrusted, "{err:?}");
+    assert!(fake.requests("/v2/keys").iter().all(|r| r.method == "GET"), "no unchained PUT");
+}
+
+#[tokio::test]
 async fn a_late_refusal_of_a_key_publish_ends_only_its_own_session() {
     let key = AccountKey::generate("u1");
     let keys_started = Arc::new(Notify::new());

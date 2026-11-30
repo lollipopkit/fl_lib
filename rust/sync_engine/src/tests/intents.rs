@@ -786,3 +786,78 @@ async fn a_refusal_through_a_released_handle_leaves_the_pending_password() {
     assert!(matches!(old.check(true, true).await, Err(Error::PasswordMismatch(_))));
     assert_eq!(d.secrets.pending.lock().unwrap().get("account").map(String::as_str), Some("older"), "the replacement's to settle");
 }
+
+#[tokio::test]
+async fn a_refusal_drops_only_the_pending_password_it_tried() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw1");
+    d.key(&file).await.unwrap();
+    // Tried with pw0; pw2 set as pending before the refusal settles.
+    d.secrets.pending.lock().unwrap().insert("account".into(), "pw2".into());
+    d.ring.refused_for_test("account", Some("pw0")).await.unwrap();
+    assert_eq!(d.secrets.pending.lock().unwrap().get("account").map(String::as_str), Some("pw2"));
+    // The one it tried goes.
+    d.ring.refused_for_test("account", Some("pw2")).await.unwrap();
+    assert!(!d.secrets.pending.lock().unwrap().contains_key("account"));
+}
+
+#[tokio::test]
+async fn a_rotation_committed_before_its_watermark_failed_is_finished_not_made_again() {
+    struct PersistToggleKeyFile {
+        inner: Arc<MemKeyFile>,
+        writes: AtomicUsize,
+        fail_persist: AtomicBool,
+    }
+    impl KeyFile for PersistToggleKeyFile {
+        fn id(&self) -> String {
+            "account".into()
+        }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async { Ok(self.inner.file.lock().unwrap().clone()) })
+        }
+        fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move {
+                let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut f = self.inner.file.lock().unwrap();
+                if f.as_ref().map(|(_, v)| v) != if_version.as_ref() {
+                    return Ok(None);
+                }
+                let ver = format!("v{n}");
+                *f = Some((body, ver.clone()));
+                if self.fail_persist.load(Ordering::SeqCst) {
+                    return Err(Error::KeyFilePersistFailed { version: ver, sync_version: None, detail: "watermark save failed".into() });
+                }
+                Ok(Some(ver))
+            })
+        }
+        fn flush_committed_write(&self, _version: String, _sync_version: Option<i64>) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                if self.fail_persist.load(Ordering::SeqCst) {
+                    return Err(Error::Host("still failing".into()));
+                }
+                Ok(())
+            })
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let kf = Arc::new(PersistToggleKeyFile { inner: Arc::new(MemKeyFile::default()), writes: AtomicUsize::new(0), fail_persist: AtomicBool::new(false) });
+    let d = Device::new("pw");
+    let key = d.ring.of(kf.clone(), true).await.unwrap();
+    let before = key.seal(b"before").unwrap();
+    kf.fail_persist.store(true, Ordering::SeqCst);
+    assert!(matches!(key.rotate().await, Err(Error::Host(_))));
+    let rotated = key.seal(b"rotated").unwrap();
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 2);
+    // Retried once the watermark saves: finished, no other key made.
+    kf.fail_persist.store(false, Ordering::SeqCst);
+    key.rotate().await.unwrap();
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 2, "no other key-file write");
+    assert_eq!(key.open(&rotated).unwrap(), b"rotated");
+    assert_eq!(key.open(&before).unwrap(), b"before");
+    // A rotation after it makes a new key again.
+    key.rotate().await.unwrap();
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 3);
+}

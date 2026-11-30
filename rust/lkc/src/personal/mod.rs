@@ -190,8 +190,13 @@ pub enum RetainedBinding<'a> {
 
 impl RetainedBinding<'_> {
     pub fn holds(&self, body: &[u8]) -> bool {
+        self.holds_digested(body, &digest(body))
+    }
+
+    /// [Self::holds], [body_digest] being [body]'s, hashed already.
+    pub fn holds_digested(&self, body: &[u8], body_digest: &[u8; KEY_LEN]) -> bool {
         match self {
-            Self::Digest(d) => digest(body) == *d,
+            Self::Digest(d) => body_digest == d,
             Self::Content(matches) => matches(body),
         }
     }
@@ -428,6 +433,14 @@ impl PersonalAuth {
     pub async fn file_watermark(&self, app: &str, name: &str) -> (i64, bool) {
         let held = self.versions.lock().await;
         (held.data.file_version(app, name), held.data.requires_signature(app, Some(name)))
+    }
+
+    /// [then] with [name]'s watermark and whether it is signed only, no
+    /// watermark moved meanwhile: what it puts in place is checked against
+    /// the one it stands under.
+    pub async fn under_file_watermark<T>(&self, app: &str, name: &str, then: impl FnOnce(i64, bool) -> T) -> T {
+        let held = self.versions.lock().await;
+        then(held.data.file_version(app, name), held.data.requires_signature(app, Some(name)))
     }
 
     pub async fn record_file_version(&self, app: &str, name: &str, version: i64) -> Result<(), Error> {

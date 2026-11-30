@@ -109,7 +109,8 @@ final class LkcTeamAccount {
   /// Keychain for the person's other devices.
   Future<void> forget() => _serial(() async {
     _open = null;
-    await LkcAccountKeyStore.clearHere(_account);
+    // The signer it opened goes with it.
+    await client.resetPersonalAuth(clearCachedKey: true);
   });
 
   /// [key] open: under the keys already open for its account when there

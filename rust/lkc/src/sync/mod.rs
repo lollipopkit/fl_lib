@@ -471,6 +471,9 @@ struct PendingCommits {
     /// holding the same entry answers that ETag instead of sending the PUT
     /// again. Dropped once another log is observed, where a fresh write is due.
     recovered_snapshots: HashMap<SnapshotCommitKey, (u64, String)>,
+    /// The session the receipts here were kept under: another's are not
+    /// answered ([SyncClient::receipts_for]).
+    session: Option<u64>,
     /// Log identifier already observed and recorded under this `generation`,
     /// used to order live observations ahead of detached snapshot recovery.
     observed_log: Option<String>,
@@ -709,6 +712,23 @@ impl<S: Store> SyncClient<S> {
     /// cached per-account commit recovery state and SSE own-write markers so
     /// another auth instance or in-flight write from a previous auth never
     /// inherits or pollutes them.
+    /// The receipts of writes made under [session] only, from a write
+    /// beginning there under [auth_gen]: any kept under another session go
+    /// before it looks for its own.
+    pub(super) fn receipts_for(&self, auth_gen: u64, session: u64) {
+        let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.generation != auth_gen || pending.generation != auth_gen || pending.session == Some(session) {
+            return;
+        }
+        pending.session = Some(session);
+        pending.files.clear();
+        pending.recovered_files.clear();
+        pending.batches.clear();
+        pending.snapshots.clear();
+        pending.recovered_snapshots.clear();
+    }
+
     pub fn set_personal(&self, auth: Option<Arc<PersonalAuth>>) {
         if self.team.is_none() {
             let mut slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());

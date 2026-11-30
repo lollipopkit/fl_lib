@@ -25,6 +25,10 @@ final class _FakeRemote extends RemoteStorage<String> {
   String? tag;
   var versionTagCalls = 0;
   var existsCalls = 0;
+
+  /// Syncs asking for the version at once, and the most there were.
+  var _asking = 0;
+  var mostAsking = 0;
   var uploadCalls = 0;
 
   /// Whether there is a backup there to download and merge.
@@ -38,6 +42,10 @@ final class _FakeRemote extends RemoteStorage<String> {
   @override
   Future<String?> versionTag(String relativePath) async {
     versionTagCalls++;
+    _asking++;
+    if (_asking > mostAsking) mostAsking = _asking;
+    await Future<void>.delayed(Duration.zero);
+    _asking--;
     final base = tag;
     return base == null ? null : '$base/$_uploads';
   }
@@ -175,6 +183,21 @@ void main() {
 
   // `throttleMilli: 0` runs the cycle now instead of behind the debounce.
   Future<void> runSync() => syncer.sync(throttleMilli: 0);
+
+  test('a sync asked for by what the starting one tells its listeners joins it', () async {
+    remote.tag = 'etag-1';
+    final joined = <Future<void>>[];
+    void listener() {
+      if (joined.isEmpty) joined.add(syncer.sync(throttleMilli: 0, rs: remote));
+    }
+    syncer.lastFailure.value = 'before';
+    syncer.lastFailure.addListener(listener);
+    addTearDown(() => syncer.lastFailure.removeListener(listener));
+    await syncer.sync(throttleMilli: 0, rs: remote);
+    await Future.wait(joined);
+    expect(joined, hasLength(1));
+    expect(remote.mostAsking, 1, reason: 'one drain at a time');
+  });
 
   test('the first sync has no checkpoint and does the full cycle', () async {
     remote.tag = 'etag-1';

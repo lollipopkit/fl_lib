@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class RateLimitExceededException implements Exception {
@@ -77,10 +78,14 @@ abstract final class SecureStoreProps {
 
   /// Client-only 128-bit secret key (`S1-XXXXX-…`) combined with [bakPwd]
   /// before sealing remote sync keys. Never uploaded to any server.
+  ///
+  /// [SecureProp.strict]: a key iCloud Keychain may hold, unread for now, is
+  /// never taken for none, nor one kept on this device alone in its place.
   static const syncSecretKey = SecureProp(
     'syncSecretKey',
     storage: SecureStore.synced,
     legacy: SecureStore.storage,
+    strict: true,
   );
 
   /// Password of [HiveStore].
@@ -294,8 +299,18 @@ final class SecureProp {
   /// The key of the property.
   final String key;
 
+  /// Where [storage] is a store apart that fails for now (locked, iCloud
+  /// Keychain unreachable), its failure is said instead of answering from
+  /// [legacy] or writing there: what it holds is not known. Only a build
+  /// never entitled to it ([_unavailable]) keeps the value on this device.
+  final bool strict;
+
   /// Creates a [SecureProp] with the given [key] and optional [storage].
-  const SecureProp(this.key, {this.storage = SecureStore.storage, this.legacy});
+  const SecureProp(this.key, {this.storage = SecureStore.storage, this.legacy, this.strict = false});
+
+  /// [e] says this build is not entitled to [SecureStore.synced]
+  /// (`errSecMissingEntitlement`): it never holds anything for it.
+  static bool _unavailable(Object e) => e is PlatformException && e.details == -34018;
 
   /// Whether [legacy] is a store apart from [storage]; a test sets it.
   @visibleForTesting
@@ -331,7 +346,8 @@ final class SecureProp {
     try {
       final value = await storage.read(key: key);
       if (value != null) return value;
-    } catch (e) {
+    } catch (e, s) {
+      if (strict && !_unavailable(e)) Error.throwWithStackTrace(e, s);
       // Not entitled to iCloud Keychain, say: [write] kept it in [legacy].
       dprint('SecureProp $key not read from its store: $e');
     }
@@ -401,6 +417,7 @@ final class SecureProp {
       // removes it from every device. Nothing changes, and the caller hears
       // so. With none there (iCloud Keychain off, or a build not entitled to
       // it), on this device only rather than not at all.
+      if (strict && !_unavailable(e)) Error.throwWithStackTrace(e, s);
       String? held;
       try {
         held = await storage.read(key: key);

@@ -66,7 +66,7 @@ impl PersonalAuth {
             if let Some((binding, body)) = retained {
                 // Checked unlocked: a content binding opens and parses the bytes.
                 drop(held);
-                if !binding.holds(body) {
+                if !binding.holds_digested(body, body_digest) {
                     return Err(untrusted(format!("{app}/{name}: {RETAINED_MISMATCH}")));
                 }
                 held = self.versions.lock().await;

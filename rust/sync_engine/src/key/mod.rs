@@ -298,6 +298,9 @@ struct State {
     /// a remote that does not need one imported (none there, or sealed with
     /// the password alone).
     awaiting_secret_key: bool,
+    /// A rotation committed to the file and taken here, its watermark not
+    /// saved: the next rotation finishes it, making no other key.
+    rotation_unsettled: bool,
 }
 
 #[cfg(test)]

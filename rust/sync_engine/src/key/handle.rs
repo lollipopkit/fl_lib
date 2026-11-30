@@ -355,6 +355,13 @@ impl SyncKey {
         F: FnOnce() -> BoxFuture<'static, Result<()>>,
     {
         let _checking = self.checking.lock().await;
+        if self.lock().rotation_unsettled {
+            // The key made last time is the file's: once its watermark is
+            // saved (the check saves a committed write's), it is the rotation.
+            self.check_locked(true, true).await?;
+            self.lock().rotation_unsettled = false;
+            return Ok(());
+        }
         // The store the version checked is read from: a write goes there only.
         let file = self.file();
         // Seal with the exact `(pwd, sk)` that opened the version validated by
@@ -400,6 +407,7 @@ impl SyncKey {
         }
         self.use_identities(identities, true).await?;
         if let Some(detail) = persist_err {
+            self.lock().rotation_unsettled = true;
             return Err(Error::Host(detail));
         }
         self.opened_at(epoch, &version, &pwd, &sk).await

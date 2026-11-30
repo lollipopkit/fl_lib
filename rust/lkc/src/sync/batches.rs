@@ -12,6 +12,7 @@ impl<S: Store> SyncClient<S> {
         };
         // Each attempt, retries too, goes under the session and auth it began with.
         let session = self.call_session()?;
+        self.receipts_for(auth_gen, session);
         let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
         let commit_key = (key.to_string(), *blake3::hash(&body).as_bytes());
@@ -136,7 +137,7 @@ impl<S: Store> SyncClient<S> {
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.generation == auth_gen {
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == auth_gen {
+                    if guard.generation == auth_gen && guard.session == Some(session) {
                         let id = guard.next_id();
                         guard.batches.insert(commit_key, (id, res.clone()));
                     }
@@ -205,7 +206,10 @@ impl<S: Store> SyncClient<S> {
         }
         let auth = self.personal_auth_with_gen();
         let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
-        let response = self.send(Method::GET, &format!("{}/log?{query}", self.app_path()?), |r| r).await?;
+        // Sent, and answered, under the session and auth it began with.
+        let generation = auth.as_ref().map_or_else(|| self.personal_generation(), |(g, _)| *g);
+        let bound = Some((self.call_session()?, generation, auth.is_some()));
+        let response = self.send_for(bound, Method::GET, &format!("{}/log?{query}", self.app_path()?), |r| r).await?;
         if response.status() == StatusCode::GONE {
             // Validated before anything is invalidated: a malformed 410 must
             // not drop recovery entries.
@@ -220,7 +224,7 @@ impl<S: Store> SyncClient<S> {
             if let Some((auth_gen, auth)) = &auth {
                 self.ensure_personal_gen(*auth_gen)?;
                 if let Some(ref log_id) = compacted_log
-                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await
+                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await?
                 {
                     return Err(superseded_log());
                 }
@@ -230,7 +234,7 @@ impl<S: Store> SyncClient<S> {
                 let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
                 self.ensure_personal_gen(*auth_gen)?;
                 if let Some(ref log_id) = compacted_log
-                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await
+                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await?
                 {
                     return Err(superseded_log());
                 }
@@ -245,6 +249,11 @@ impl<S: Store> SyncClient<S> {
             if blake3::hash(&body).to_hex().as_str() != b.digest {
                 return Err(Error::new(Kind::Invalid, format!("batch {}: digest mismatch", b.seq)));
             }
+            // Each the one after the last: none left out of what is applied.
+            let expected = after + 1 + batches.len() as i64;
+            if b.seq != expected {
+                return Err(Error::new(Kind::Invalid, format!("batch {} where {expected} was due", b.seq)));
+            }
             batches.push(Batch { seq: b.seq, body, epoch: b.epoch, idempotency_key: b.idempotency_key, signed: b.signed });
         }
         if let Some((auth_gen, auth)) = &auth {
@@ -253,7 +262,7 @@ impl<S: Store> SyncClient<S> {
             // and is not taken: the log is read again from there.
             let bound = auth.verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at(*auth_gen, ticket)).await?;
             self.ensure_personal_gen(*auth_gen)?;
-            if !bound || !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await {
+            if !bound || !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
             // Its log read on: a batch binding not saved yet is saved now, or
@@ -261,7 +270,7 @@ impl<S: Store> SyncClient<S> {
             // another log was observed meanwhile.
             let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
             self.ensure_personal_gen(*auth_gen)?;
-            if !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await {
+            if !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
         }

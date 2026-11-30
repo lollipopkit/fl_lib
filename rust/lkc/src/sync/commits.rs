@@ -63,7 +63,8 @@ impl<S: Store> SyncClient<S> {
             let current_log = auth.signed_log_id(&self.app).await;
             enum FlushAction {
                 Direct(String),
-                Reconcile(u64, String),
+                /// The entry, its ETag and the session it was kept under.
+                Reconcile(u64, String, u64),
                 Missing,
             }
             let action = {
@@ -73,9 +74,10 @@ impl<S: Store> SyncClient<S> {
                     if guard.generation == auth_gen {
                         match guard.snapshots.get(&commit_key) {
                             Some((_, SnapshotLogBinding::Confirmed(k), _)) => FlushAction::Direct(k.clone()),
-                            Some((id, SnapshotLogBinding::Assumed(_) | SnapshotLogBinding::Unknown, etag)) => {
-                                FlushAction::Reconcile(*id, etag.clone())
-                            }
+                            Some((id, SnapshotLogBinding::Assumed(_) | SnapshotLogBinding::Unknown, etag)) => match guard.session {
+                                Some(session) => FlushAction::Reconcile(*id, etag.clone(), session),
+                                None => FlushAction::Missing,
+                            },
                             None => FlushAction::Missing,
                         }
                     } else {
@@ -90,8 +92,8 @@ impl<S: Store> SyncClient<S> {
                     let compatible = self.flush_committed_snapshot(expected_user, Some(&resolved_log), seq).await?;
                     return Ok((compatible, compatible.then_some(resolved_log)));
                 }
-                FlushAction::Reconcile(entry_id, expected_etag) => {
-                    match self.reconcile_snapshot_commit(&auth, auth_gen, commit_key, entry_id, &expected_etag).await? {
+                FlushAction::Reconcile(entry_id, expected_etag, session) => {
+                    match self.reconcile_snapshot_commit(&auth, auth_gen, session, commit_key, entry_id, &expected_etag).await? {
                         ReconciledSnapshot::Hit(_, resolved_log) => return Ok((true, Some(resolved_log))),
                         ReconciledSnapshot::Conflicted => return Ok((false, None)),
                         ReconciledSnapshot::Replaced(_) => continue,
@@ -262,20 +264,18 @@ impl<S: Store> SyncClient<S> {
     /// Records what a request sent at [ticket] ([Self::observation_ticket])
     /// observed: [observed_log], or none (the log gone, its entries with it).
     /// False, changing nothing, when one sent later observed another log:
-    /// that one is newer and keeps what is bound to it.
-    pub(super) fn retain_log_commits(&self, auth_gen: u64, observed_log: Option<&str>, ticket: u64) -> bool {
+    /// that one is newer and keeps what is bound to it. Personal auth
+    /// replaced since [auth_gen]: what it observed is not taken.
+    pub(super) fn retain_log_commits(&self, auth_gen: u64, observed_log: Option<&str>, ticket: u64) -> Result<bool, Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.generation != auth_gen {
-            return true;
-        }
         let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation != auth_gen {
-            return true;
+        if slot.generation != auth_gen || guard.generation != auth_gen {
+            return Err(Error::new(Kind::SignedOut, "personal signing auth changed during request"));
         }
-        match observed_log {
+        Ok(match observed_log {
             Some(log_id) => guard.observe_at(log_id, ticket),
             None => guard.observe_none(ticket),
-        }
+        })
     }
 
     /// The place of a request about to be sent in the order observations are

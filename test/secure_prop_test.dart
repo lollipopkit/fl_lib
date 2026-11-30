@@ -1,4 +1,5 @@
 import 'package:fl_lib/fl_lib.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -120,6 +121,23 @@ void main() {
     expect(await prop.read(limited: false), 'shared');
   });
 
+  test('a strict one says the synced store failing rather than answering or writing on this device', () async {
+    prop = SecureProp('pwd', storage: synced, legacy: local, strict: true);
+    local.values['pwd'] = 'mine';
+    synced
+      ..failReads = true
+      ..failWrites = true;
+    await expectLater(prop.read(), throwsStateError);
+    await expectLater(prop.write('made'), throwsStateError);
+    expect(local.values, {'pwd': 'mine'}, reason: 'what iCloud Keychain holds is not known');
+
+    // A build never entitled to it: this device's store is the one.
+    synced.error = PlatformException(code: 'Unexpected security result code', details: -34018);
+    expect(await prop.read(), 'mine');
+    await prop.write('made');
+    expect(local.values, {'pwd': 'made'});
+  });
+
   test('one store underneath: a write is not deleted after it', () async {
     SecureProp.legacyApart = false;
     final same = _Vault();
@@ -135,6 +153,9 @@ final class _Vault implements FlutterSecureStorage {
   var failWrites = false;
   var failDeletes = false;
 
+  /// What a failing read or write throws.
+  Object error = StateError('keychain');
+
   @override
   Future<String?> read({
     required String key,
@@ -145,7 +166,7 @@ final class _Vault implements FlutterSecureStorage {
     AppleOptions? mOptions,
     WindowsOptions? wOptions,
   }) async {
-    if (failReads) throw StateError('keychain');
+    if (failReads) throw error;
     return values[key];
   }
 
@@ -160,7 +181,7 @@ final class _Vault implements FlutterSecureStorage {
     AppleOptions? mOptions,
     WindowsOptions? wOptions,
   }) async {
-    if (failWrites) throw StateError('keychain');
+    if (failWrites) throw error;
     if (value == null) {
       values.remove(key);
     } else {

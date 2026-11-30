@@ -620,3 +620,29 @@ async fn a_secret_key_other_than_the_one_shown_is_never_replaced() {
     assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(typed.as_str()));
     d.ring.store_secret_key_replacing(&typed, None).await.unwrap();
 }
+
+#[tokio::test]
+async fn committing_one_key_leaves_another_s_staging_for_recovery() {
+    let d = Device::new("pw");
+    let make = || fl_lkc::secret_key::SecretKey::generate().format().to_string();
+    let (held, staged) = (make(), make());
+    *d.secrets.secret_key.lock().unwrap() = Some(held.clone());
+    *d.secrets.pending_secret_key.lock().unwrap() = Some(staged.clone());
+    d.ring.commit_secret_key(&held, None).await.unwrap();
+    assert_eq!(d.secrets.pending_secret_key.lock().unwrap().as_deref(), Some(staged.as_str()), "another key's staging stays");
+    // Its own commit settles it.
+    *d.secrets.secret_key.lock().unwrap() = None;
+    d.ring.commit_secret_key(&staged, None).await.unwrap();
+    assert!(d.secrets.pending_secret_key.lock().unwrap().is_none());
+    assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(staged.as_str()));
+}
+
+#[tokio::test]
+async fn a_held_value_no_longer_a_key_is_replaced_once_the_person_saw_it() {
+    let d = Device::new("pw");
+    *d.secrets.secret_key.lock().unwrap() = Some("S1-not-a-key".into());
+    let typed = fl_lkc::secret_key::SecretKey::generate().format().to_string();
+    assert!(matches!(d.ring.store_secret_key_replacing(&typed, None).await, Err(Error::SecretKeyChanged(_))));
+    d.ring.store_secret_key_replacing(&typed, Some("  S1-not-a-key ")).await.unwrap();
+    assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(typed.as_str()));
+}

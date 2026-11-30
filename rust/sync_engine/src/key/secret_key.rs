@@ -201,11 +201,16 @@ impl RingInner {
                 self.secrets.set_secret_key(formatted.clone()).await?;
             }
         }
-        init.committed_staged = None;
+        // What another key left to recover stays: only [candidate]'s goes.
+        if init.committed_staged.as_deref() == Some(formatted.as_str()) {
+            init.committed_staged = None;
+        }
         if let Some((stage_id, account)) = settle_external {
             self.settle_external_commit_locked(init, &formatted, stage_id, account).await?;
         }
-        let _ = self.secrets.set_pending_secret_key(None).await;
+        if self.pending_secret_key().await?.is_some_and(|k| k.format().as_str() == formatted.as_str()) {
+            let _ = self.secrets.set_pending_secret_key(None).await;
+        }
         self.bump_recheck_gen();
         Ok(())
     }
@@ -322,17 +327,16 @@ impl KeyRing {
     pub async fn store_secret_key_replacing(&self, key: &str, replacing: Option<&str>) -> Result<()> {
         let parsed = SecretKey::parse(key).map_err(|e| Error::Unreadable(e.to_string()))?;
         let formatted = parsed.format().to_string();
-        let shown = match replacing.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(r) => Some(SecretKey::parse(r).map_err(|e| Error::Unreadable(e.to_string()))?.format().to_string()),
-            None => None,
-        };
+        let shown = replacing.and_then(held_text);
         let mut init = self.0.secret_key_init.lock().await;
-        let existing = self.0.secret_key().await?;
-        if let Some(ref cur) = existing {
-            let cur = cur.format();
-            if cur.as_str() != formatted.as_str() && shown.as_deref() != Some(cur.as_str()) {
-                return Err(Error::SecretKeyChanged(cur.to_string()));
-            }
+        // As held, a value no longer a key included: one the person was shown
+        // is replaced, whatever it holds.
+        let existing = self.0.secrets.secret_key().await?.as_deref().and_then(held_text);
+        if let Some(ref cur) = existing
+            && cur.as_str() != formatted.as_str()
+            && shown.as_deref() != Some(cur.as_str())
+        {
+            return Err(Error::SecretKeyChanged(cur.to_string()));
         }
         if let Some(ref committed) = init.committed_staged
             && committed.as_str() != formatted.as_str()
@@ -351,7 +355,7 @@ impl KeyRing {
             }
         }
         let staged = self.0.pending_secret_key().await?;
-        let replacing_different_key = existing.as_ref().is_some_and(|k| k.format().as_str() != formatted.as_str())
+        let replacing_different_key = existing.as_ref().is_some_and(|k| k.as_str() != formatted.as_str())
             || staged.as_ref().is_some_and(|k| k.format().as_str() != formatted.as_str());
         if replacing_different_key {
             if pending.keys().any(|k| k.starts_with(WRITE_INTENT_PREFIX)) {
@@ -381,4 +385,14 @@ impl KeyRing {
         Ok(())
     }
 
+}
+
+/// A held secret key's text to compare: its canonical form, or (one no
+/// longer a key) as it is, trimmed; `None` when empty.
+fn held_text(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(SecretKey::parse(raw).map_or_else(|_| raw.to_string(), |k| k.format().to_string()))
 }

@@ -18,6 +18,7 @@ impl<S: Store> SyncClient<S> {
         // Every request of the write, an upload's too, goes under the session
         // and auth it began with.
         let session = self.call_session()?;
+        self.receipts_for(auth_gen, session);
         let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
         let commit_key = (seq, *blake3::hash(&body).as_bytes());
@@ -157,7 +158,7 @@ impl<S: Store> SyncClient<S> {
                             CacheCheck::NeedReconcile(expected_etag) => {
                                 self.ensure_personal_gen(auth_gen)?;
                                 match self
-                                    .reconcile_snapshot_commit(&auth, auth_gen, commit_key, entry_id, &expected_etag)
+                                    .reconcile_snapshot_commit(&auth, auth_gen, session, commit_key, entry_id, &expected_etag)
                                     .await?
                                 {
                                     ReconciledSnapshot::Hit(etag, _) => return Ok(etag),
@@ -259,7 +260,7 @@ impl<S: Store> SyncClient<S> {
                 // request's place, so a retry finds it still current. A log a
                 // later request observed replaced keeps no receipt.
                 if let Some(log_id) = resp_log.as_deref()
-                    && !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(log_id), ticket)).await
+                    && !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(log_id), ticket)).await?
                 {
                     return Err(e);
                 }
@@ -279,7 +280,7 @@ impl<S: Store> SyncClient<S> {
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                     // One recorded meanwhile by another write of the same
                     // snapshot stays: a retry holding it still finds it.
-                    if guard.generation == auth_gen && !guard.snapshots.contains_key(&commit_key) {
+                    if guard.generation == auth_gen && guard.session == Some(session) && !guard.snapshots.contains_key(&commit_key) {
                         let id = guard.next_id();
                         guard.snapshots.insert(commit_key, (id, binding, etag.clone()));
                     }
@@ -299,6 +300,7 @@ impl<S: Store> SyncClient<S> {
         &self,
         auth: &PersonalAuth,
         auth_gen: u64,
+        session: u64,
         commit_key: (i64, [u8; 32]),
         entry_id: u64,
         expected_etag: &str,
@@ -306,11 +308,18 @@ impl<S: Store> SyncClient<S> {
         let (seq, ref expected_digest) = commit_key;
         let mut digest = [0u8; 32];
         let mut found = None;
+        // Asked under the write's session, and answered while it still is:
+        // another's answer (a 404 too) settles none of its receipts.
+        let path = format!("{}/snapshot", self.app_path()?);
         let fetched = self
-            .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::HashOnly(&mut digest), None, |response| {
-                found = answered_snapshot(response);
-            })
+            .under_session(
+                Some(session),
+                self.fetch_with(&path, Target::HashOnly(&mut digest), None, |response| {
+                    found = answered_snapshot(response);
+                }),
+            )
             .await?;
+        self.same_session(session)?;
         self.ensure_personal_gen(auth_gen)?;
         match fetched {
             Fetched::Missing => {
@@ -472,7 +481,7 @@ impl<S: Store> SyncClient<S> {
                 };
                 // One on a log a later request observed replaced is not taken.
                 if !auth.verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_at(auth_gen, ticket)).await?
-                    || !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(&snap.log), ticket)).await
+                    || !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(&snap.log), ticket)).await?
                 {
                     return Err(superseded_log());
                 }
@@ -506,7 +515,7 @@ impl<S: Store> SyncClient<S> {
             self.ensure_personal_gen(auth_gen)?;
             let digest = *blake3::hash(&body).as_bytes();
             if !auth.verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_at(auth_gen, ticket)).await?
-                || !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(&snap.log), ticket)).await
+                || !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(&snap.log), ticket)).await?
             {
                 return Err(superseded_log());
             }

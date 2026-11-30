@@ -222,11 +222,14 @@ abstract class SyncIface<T extends Mergeable, I> {
     final running = _syncInFlight;
     if (running != null) return running;
 
-    final future = _drainSyncQueue();
-    _syncInFlight = future;
-    // After: a listener that syncs on it joins this one.
+    // In flight before the drain begins: what it tells its listeners
+    // synchronously (`running`, `lastFailure`) and what they sync join it,
+    // never a second drain beside it.
+    final done = Completer<void>();
+    _syncInFlight = done.future;
     this.running.value = true;
-    return future;
+    _drainSyncQueue().then(done.complete, onError: done.completeError);
+    return done.future;
   }
 
   Future<void> _drainSyncQueue() async {

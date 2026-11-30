@@ -244,8 +244,10 @@ impl RingInner {
     /// intent's opens: drops `pending[id]`, and the intents dispatched longer than the settle
     /// window before it began, which never took effect there. A more recent
     /// one stays: it may still land.
-    pub(super) async fn refused_password_for(&self, id: &str, expected_forget_gen: u64, read: Read, current: impl Fn() -> bool) -> Result<()> {
-        self.settle_unheld(id, expected_forget_gen, read, true, current).await
+    /// [tested] is the pending password the read was tried with: one set
+    /// since (`password_changed`) stays, and its notice.
+    pub(super) async fn refused_password_for(&self, id: &str, expected_forget_gen: u64, tested: Option<&str>, read: Read, current: impl Fn() -> bool) -> Result<()> {
+        self.settle_unheld(id, expected_forget_gen, read, Some(tested), current).await
     }
 
     /// Once [read] found no file on a store that orders its writes, so none
@@ -253,28 +255,35 @@ impl RingInner {
     /// began never landed. `pending[id]` stays: a device may still put a file
     /// there sealed under it.
     pub(super) async fn absent_for(&self, id: &str, expected_forget_gen: u64, read: Read, current: impl Fn() -> bool) -> Result<()> {
-        self.settle_unheld(id, expected_forget_gen, read, false, current).await
+        self.settle_unheld(id, expected_forget_gen, read, None, current).await
     }
 
     /// Settles nothing unless [current] says, under the pending lock, that
     /// the handle that read and the store it read from still stand: one
     /// replaced meanwhile leaves its replacement's pending state alone.
-    async fn settle_unheld(&self, id: &str, expected_forget_gen: u64, read: Read, refused: bool, current: impl Fn() -> bool) -> Result<()> {
+    /// [refused]: `Some` with the pending password a refusal tested.
+    async fn settle_unheld(&self, id: &str, expected_forget_gen: u64, read: Read, refused: Option<Option<&str>>, current: impl Fn() -> bool) -> Result<()> {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
         if !current() {
             return Ok(());
         }
         let mut all = self.secrets.pending().await?;
-        let removed_pwd = refused && all.remove(id).is_some();
+        let tested = refused.flatten();
+        let removed_pwd = tested.is_some() && all.get(id).map(String::as_str) == tested && all.remove(id).is_some();
         let mut intents = WriteIntent::all_of(&all, id);
         intents.retain(|i| !st.over_by(id, i, read.began, read.settles.window));
         st.keep_since(id, &intents);
         if WriteIntent::put_all(&mut all, id, &intents) || removed_pwd {
             self.secrets.set_pending(all).await?;
         }
-        if refused {
-            st.notified.remove(id);
+        if let Some(tested) = tested
+            && let Some(list) = st.notified.get_mut(id)
+        {
+            list.retain(|p| p != tested);
+            if list.is_empty() {
+                st.notified.remove(id);
+            }
         }
         Ok(())
     }
@@ -424,6 +433,15 @@ impl RingInner {
 impl KeyRing {
     /// When the attempt behind [id]'s write intent `(epoch, pwd)` starts its
     /// settle window.
+    /// A refusal of [id]'s file, read now from an ordered store, that tried
+    /// [tested].
+    #[cfg(test)]
+    pub(crate) async fn refused_for_test(&self, id: &str, tested: Option<&str>) -> Result<()> {
+        let forget_gen = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).forget_gen_of(id);
+        let read = Read { began: MonoInstant::now(), settles: Settles { ordered: true, window: SETTLE_WINDOW } };
+        self.0.refused_password_for(id, forget_gen, tested, read, || true).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn intent_since(&self, id: &str, epoch: i64, pwd: &str) -> Option<MonoInstant> {
         let intent = WriteIntent { epoch, pwd: pwd.to_string() };

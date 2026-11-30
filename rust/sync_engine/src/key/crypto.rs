@@ -19,8 +19,8 @@ pub(super) fn lines(text: Option<&str>, comments: bool) -> Vec<String> {
 /// when [pwd] does not open it. A file with no epoch line is epoch 0.
 pub(super) fn read(sealed: &[u8], pwd: &str) -> Result<Option<(i64, Vec<String>)>> {
     let Some(plain) = open_with_password(sealed, pwd)? else { return Ok(None) };
-    let text = Zeroizing::new(String::from_utf8((*plain).clone()).map_err(|_| Error::Unreadable("identity.age is not text".into()))?);
-    let all = lines(Some(&text), true);
+    let text = std::str::from_utf8(&plain).map_err(|_| Error::Unreadable("identity.age is not text".into()))?;
+    let all = lines(Some(text), true);
     let epoch = all.first().filter(|l| l.starts_with('#')).and_then(|l| epoch_of(l)).unwrap_or(0);
     let identities: Vec<String> = all.into_iter().filter(|l| !l.starts_with('#')).collect();
     if identities.is_empty() {

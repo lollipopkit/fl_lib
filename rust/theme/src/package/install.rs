@@ -69,7 +69,7 @@ pub(super) fn install_assets(assets: &Assets, installation_id: String) -> Result
             themes.push(theme);
         }
     } else {
-        let (theme, theme_used) = prepare(&data, assets)?;
+        let (theme, theme_used) = prepare(&data, &view_of(assets))?;
         used.extend(theme_used);
         themes.push(theme);
     }
@@ -111,7 +111,7 @@ fn install_icon_pack(data: &Table, assets: &Assets, installation_id: String) -> 
         None => &empty,
         raw => map(raw, "icon colors")?,
     };
-    let checked = check_icons(images, colors, assets)?;
+    let checked = check_icons(images, colors, &view_of(assets))?;
     if assets.keys().any(|path| !is_directory_entry(path) && path != "manifest.toml" && !checked.used.contains(path)) {
         return fail("Unexpected theme asset");
     }
@@ -127,7 +127,7 @@ struct CheckedIcons {
     used: HashSet<String>,
 }
 
-fn check_icons(images: &Table, colors: &Table, assets: &Assets) -> Result<CheckedIcons> {
+fn check_icons(images: &Table, colors: &Table, assets: &AssetView<'_>) -> Result<CheckedIcons> {
     if images.len() > MAX_ICONS || !images.keys().all(|k| is_icon_key(k)) {
         return fail("Invalid icon keys");
     }
@@ -162,7 +162,7 @@ fn check_icons(images: &Table, colors: &Table, assets: &Assets) -> Result<Checke
 
 /// Checks one theme — a package, or one variant drawn over its base — and
 /// answers it with the package paths it used.
-fn prepare(data: &Table, assets: &Assets) -> Result<(Theme, HashSet<String>)> {
+fn prepare(data: &Table, assets: &AssetView<'_>) -> Result<(Theme, HashSet<String>)> {
     let (schema_min, _) = schema_range(data.get("schema"))?;
     match data.get("id") {
         Some(Value::String(id)) if is_id(id) => {}
@@ -286,12 +286,12 @@ fn prepare(data: &Table, assets: &Assets) -> Result<(Theme, HashSet<String>)> {
 /// The files one variant sees: the package's own, with any its directory
 /// carries in their place (not an icon: those are the package's), and where
 /// each replacement came from.
-fn variant_assets(assets: &Assets, key: &str) -> (Assets, IndexMap<String, String>) {
+fn variant_assets<'a>(assets: &'a Assets, key: &str) -> (AssetView<'a>, IndexMap<String, String>) {
     let prefix = format!("variants/{key}/");
-    let mut view: Assets = assets
+    let mut view: AssetView<'a> = assets
         .iter()
         .filter(|(path, _)| !path.starts_with("variants/"))
-        .map(|(p, b)| (p.clone(), b.clone()))
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
         .collect();
     let mut origin = IndexMap::new();
     for (path, bytes) in assets {
@@ -299,7 +299,7 @@ fn variant_assets(assets: &Assets, key: &str) -> (Assets, IndexMap<String, Strin
         if name.is_empty() || name.starts_with("icons/") {
             continue;
         }
-        view.insert(name.to_string(), bytes.clone());
+        view.insert(name, bytes.as_slice());
         origin.insert(name.to_string(), path.clone());
     }
     (view, origin)

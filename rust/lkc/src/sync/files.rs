@@ -131,6 +131,7 @@ impl<S: Store> SyncClient<S> {
             // Every attempt, recovery and publication included, goes under the
             // session the write began with.
             let session = self.call_session()?;
+            self.receipts_for(auth_gen, session);
             let body = bytes::Bytes::from(body);
             let mode = if write_once_blob { UploadMode::Blob } else { UploadMode::File };
             let commit_key = (name.to_string(), condition.clone(), *blake3::hash(&body).as_bytes(), mode);
@@ -241,6 +242,7 @@ impl<S: Store> SyncClient<S> {
                                     if slot.generation == auth_gen {
                                         let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                                         if guard.generation == auth_gen
+                                            && guard.session == Some(session)
                                             && guard.file_mutations.get(name).map(|m| m.seq) == Some(token.seq)
                                         {
                                             let id = guard.next_id();
@@ -568,7 +570,20 @@ impl<S: Store> SyncClient<S> {
                 }
             }
             let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged file"))?;
-            self.publish_verified(auth_gen, staged, to)?;
+            if enforce_monotonic {
+                // A newer version recorded since it was verified (written
+                // here, or read): this one is not put in its place.
+                let version = signed.as_ref().and_then(|s| s.version);
+                auth.under_file_watermark(&self.app, name, |floor, signed_only| {
+                    if signed_only && version.is_none_or(|v| v < floor) {
+                        return Err(Error::new(Kind::Changed, format!("{name}: a newer version than the one read")));
+                    }
+                    self.publish_verified(auth_gen, staged, to)
+                })
+                .await?;
+            } else {
+                self.publish_verified(auth_gen, staged, to)?;
+            }
         }
         Ok(fetched)
     }

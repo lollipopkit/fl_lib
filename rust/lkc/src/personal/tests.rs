@@ -149,25 +149,45 @@ async fn an_observed_snapshot_on_another_log_than_the_recorded_one_binds_nothing
 
 #[tokio::test]
 async fn failed_binding_save_is_retried_against_the_observed_log() {
+    /// One observation, as a sync client keeps it: a log is taken only while
+    /// no other is observed.
+    struct Observed(Mutex<Option<String>>);
+    impl LogObserver for Observed {
+        fn commit(&self, log: &str) -> Result<bool, Error> {
+            let mut held = self.0.lock().unwrap();
+            if held.as_deref().is_some_and(|o| o != log) {
+                return Ok(false);
+            }
+            *held = Some(log.into());
+            Ok(true)
+        }
+        fn confirm(&self, log: &str) -> Result<bool, Error> {
+            Ok(self.0.lock().unwrap().as_deref() == Some(log))
+        }
+    }
+
     let key = AccountKey::generate("u1");
     let (auth, keeper) = auth_for(key);
     auth.record_snapshot_seen("serverbox").await.unwrap();
+    let observer = Observed(Mutex::new(None));
     keeper.fail.store(true, Ordering::SeqCst);
-    let accept = TestObserver::new(true, &keeper);
-    assert_eq!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &accept).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &observer).await.unwrap_err().kind, Kind::Invalid);
     keeper.fail.store(false, Ordering::SeqCst);
-    auth.flush_pending_versions("serverbox", &accept).await.unwrap();
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await, None);
 
-    // Log B superseded A before the retry: the marker stays, A is never persisted.
-    let refuse = TestObserver::new(false, &keeper);
-    assert!(!auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &refuse).await.unwrap());
+    // Log B observed before the retry: A is refused, B left in its place,
+    // the marker kept and A never persisted.
+    *observer.0.lock().unwrap() = Some("log-b".into());
+    assert!(!auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &observer).await.unwrap());
+    assert_eq!(observer.0.lock().unwrap().as_deref(), Some("log-b"));
     let v = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
     assert!(v.signed_snapshots.contains("serverbox"));
     assert!(v.signed_log_ids.is_empty() && v.signed_log_from.is_empty(), "{v:?}");
 
-    // A still observed: the retry persists its binding.
-    assert!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &accept).await.unwrap());
+    // A observed again: the retry persists its binding.
+    *observer.0.lock().unwrap() = Some("log-a".into());
+    assert!(auth.record_snapshot_if_log_compatible("serverbox", Some("log-a"), 5, &observer).await.unwrap());
     let v = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
     assert_eq!(v.signed_log_ids.get("serverbox").map(String::as_str), Some("log-a"));
     assert_eq!(v.log_signed_from("serverbox"), Some(5));

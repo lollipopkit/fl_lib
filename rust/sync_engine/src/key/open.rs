@@ -281,7 +281,8 @@ impl SyncKey {
             if sk.is_some() {
                 // No intent opens the file [observed]: those past the window never
                 // took effect there.
-                self.ring.refused_password_for(&id, self.forget_gen, observed, || self.reads_from(&file)).await?;
+                let tested = pending_map.get(&id).map(String::as_str);
+                self.ring.refused_password_for(&id, self.forget_gen, tested, observed, || self.reads_from(&file)).await?;
             }
             if sk.is_none() && self.ring.secret_key().await?.is_some() {
                 // Another remote or caller stored an active secret key while we

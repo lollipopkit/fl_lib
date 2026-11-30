@@ -404,6 +404,34 @@ async fn a_download_verified_under_an_auth_replaced_before_it_is_published_is_no
 }
 
 #[tokio::test]
+async fn a_download_older_than_a_version_recorded_before_it_is_published_is_not() {
+    let key = AccountKey::generate("u1");
+    let auth = Arc::new(PersonalAuth::new(key.clone(), PersonalVersions::default(), TestKeeper::new()));
+    let sig = auth.sign_file("serverbox", NAME, 1, b"v1-body").await;
+    let pk = key.signing_public();
+    let (_fake, sync) = homebase(move |_| {
+        Response::status(200)
+            .header("ETag", "\"e1\"")
+            .header("X-Signer", "u1")
+            .header("X-Signing-Key", &pk)
+            .header("X-Signature", &sig.signature)
+            .header("X-Sync-Version", "1")
+            .body("v1-body")
+    })
+    .await;
+    sync.set_personal(Some(auth.clone()));
+    // Version 2 written here while version 1 was read.
+    *sync.after_verify_before_rename.lock().unwrap() = Some(Arc::new(move || {
+        let auth = auth.clone();
+        Box::pin(async move { auth.record_file_version("serverbox", NAME, 2).await.unwrap() })
+    }));
+    let dir = tempdir::Dir::new();
+    let to = file(&dir, "bak.age", b"v2-body");
+    assert_eq!(sync.download(NAME, &to, None).await.unwrap_err().kind, Kind::Changed);
+    assert_eq!(std::fs::read(&to).unwrap(), b"v2-body");
+}
+
+#[tokio::test]
 async fn a_held_version_of_a_file_never_seen_signed_is_still_asked_for_unchanged() {
     let key = AccountKey::generate("u1");
     let (fake, sync) = homebase(|r| match r.header("if-none-match") {

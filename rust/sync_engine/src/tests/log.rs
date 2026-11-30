@@ -521,71 +521,13 @@ async fn join_retry_landing_on_new_log_does_not_mark_new_log_joined() {
 
 #[tokio::test]
 async fn append_checkpoint_put_failure_retries_without_resending_batch() {
-    struct FailOncePutHost {
-        inner: Arc<MemHost>,
-        fail_next_put: AtomicBool,
-    }
-    impl Host for FailOncePutHost {
-        async fn device(&self) -> Result<u64> {
-            self.inner.device().await
-        }
-        async fn stamp(&self) -> Result<()> {
-            self.inner.stamp().await
-        }
-        async fn all(&self) -> Result<Vec<Stamped>> {
-            self.inner.all().await
-        }
-        async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
-            self.inner.pending(after).await
-        }
-        async fn read(&self, ids: Vec<(String, String)>) -> Result<Vec<Read>> {
-            self.inner.read(ids).await
-        }
-        async fn apply(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
-            self.inner.apply(ops).await
-        }
-        async fn not_carried(&self) -> Result<HashSet<String>> {
-            self.inner.not_carried().await
-        }
-        async fn after_read(&self, nc: HashSet<String>) -> Result<()> {
-            self.inner.after_read(nc).await
-        }
-        async fn state(&self, keys: Vec<String>) -> Result<Vec<Option<String>>> {
-            self.inner.state(keys).await
-        }
-        async fn state_prefixed(&self, prefix: String) -> Result<Vec<(String, String)>> {
-            self.inner.state_prefixed(prefix).await
-        }
-        async fn set_state(&self, values: Vec<(String, Option<String>)>) -> Result<()> {
-            if self.fail_next_put.swap(false, Ordering::SeqCst) {
-                return Err(Error::Host("sqlite busy".into()));
-            }
-            self.inner.set_state(values).await
-        }
-        async fn clear_state(&self, prefix: String, keep: Vec<String>) -> Result<()> {
-            self.inner.clear_state(prefix, keep).await
-        }
-        async fn pass(&self, engine: String, ops: Vec<Op>) -> Result<()> {
-            self.inner.pass(engine, ops).await
-        }
-        async fn passed(&self, engine: String) -> Result<Vec<Op>> {
-            self.inner.passed(engine).await
-        }
-        async fn forget_passed(&self, engine: String) -> Result<()> {
-            self.inner.forget_passed(engine).await
-        }
-        fn warn(&self, message: String) {
-            self.inner.warn(message);
-        }
-    }
-
     let log = MemLog::new();
     let file = Arc::new(MemKeyFile::default());
     let d = Device::new("pw");
     let key = d.key(&file).await.unwrap();
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
 
-    let host = Arc::new(FailOncePutHost { inner: d.host.clone(), fail_next_put: AtomicBool::new(true) });
+    let host = Arc::new(FailPutHost::once(d.host.clone()));
     let sync = LogSync::new(host, log.clone(), key);
     log.fail_persist_append.store(true, Ordering::SeqCst);
 
@@ -604,71 +546,13 @@ async fn append_checkpoint_put_failure_retries_without_resending_batch() {
 
 #[tokio::test]
 async fn rotate_checkpoints_pending_accepted_join_before_rekey_and_aborts_on_failure() {
-    struct ToggleFailPutHost {
-        inner: Arc<MemHost>,
-        fail_put: AtomicBool,
-    }
-    impl Host for ToggleFailPutHost {
-        async fn device(&self) -> Result<u64> {
-            self.inner.device().await
-        }
-        async fn stamp(&self) -> Result<()> {
-            self.inner.stamp().await
-        }
-        async fn all(&self) -> Result<Vec<Stamped>> {
-            self.inner.all().await
-        }
-        async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
-            self.inner.pending(after).await
-        }
-        async fn read(&self, ids: Vec<(String, String)>) -> Result<Vec<Read>> {
-            self.inner.read(ids).await
-        }
-        async fn apply(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
-            self.inner.apply(ops).await
-        }
-        async fn not_carried(&self) -> Result<HashSet<String>> {
-            self.inner.not_carried().await
-        }
-        async fn after_read(&self, nc: HashSet<String>) -> Result<()> {
-            self.inner.after_read(nc).await
-        }
-        async fn state(&self, keys: Vec<String>) -> Result<Vec<Option<String>>> {
-            self.inner.state(keys).await
-        }
-        async fn state_prefixed(&self, prefix: String) -> Result<Vec<(String, String)>> {
-            self.inner.state_prefixed(prefix).await
-        }
-        async fn set_state(&self, values: Vec<(String, Option<String>)>) -> Result<()> {
-            if self.fail_put.load(Ordering::SeqCst) {
-                return Err(Error::Host("sqlite busy".into()));
-            }
-            self.inner.set_state(values).await
-        }
-        async fn clear_state(&self, prefix: String, keep: Vec<String>) -> Result<()> {
-            self.inner.clear_state(prefix, keep).await
-        }
-        async fn pass(&self, engine: String, ops: Vec<Op>) -> Result<()> {
-            self.inner.pass(engine, ops).await
-        }
-        async fn passed(&self, engine: String) -> Result<Vec<Op>> {
-            self.inner.passed(engine).await
-        }
-        async fn forget_passed(&self, engine: String) -> Result<()> {
-            self.inner.forget_passed(engine).await
-        }
-        fn warn(&self, message: String) {
-            self.inner.warn(message);
-        }
-    }
-
     let log = MemLog::new();
     let file = Arc::new(MemKeyFile::default());
     let d = Device::new("pw");
     let key = d.key(&file).await.unwrap();
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
 
-    let host = Arc::new(ToggleFailPutHost { inner: d.host.clone(), fail_put: AtomicBool::new(true) });
+    let host = Arc::new(FailPutHost::until_cleared(d.host.clone()));
     let sync = LogSync::new(host.clone(), log.clone(), key.clone());
 
     // First join append is accepted remotely (seq 1), but checkpoint write fails.
@@ -692,7 +576,7 @@ async fn rotate_checkpoints_pending_accepted_join_before_rekey_and_aborts_on_fai
 
     // Once storage recovers, rotate checkpoints the accepted join first without resending it,
     // then proceeds with rekey, rotation append, and snapshot.
-    host.fail_put.store(false, Ordering::SeqCst);
+    host.failing.store(false, Ordering::SeqCst);
     let key_c = key.clone();
     sync.rotate(async move { key_c.rotate().await }).await.unwrap();
     assert_eq!(d.host.state(vec!["log.joined".into()]).await.unwrap()[0].as_deref(), Some("log-1"));
@@ -713,4 +597,76 @@ async fn a_snapshot_an_accepted_append_asked_for_is_written_by_the_retry() {
     sync.sync().await.unwrap();
     assert_eq!(log.append_calls.load(Ordering::SeqCst), 1, "nothing sent again");
     assert!(log.lock().snapshot.is_some(), "the compaction asked for is not lost");
+}
+
+/// [MemHost] whose state writes fail: the next one only ([Self::once]), or
+/// each until [Self::failing] is cleared ([Self::until_cleared]).
+struct FailPutHost {
+    inner: Arc<MemHost>,
+    fail_next: AtomicBool,
+    failing: AtomicBool,
+}
+
+impl FailPutHost {
+    fn once(inner: Arc<MemHost>) -> Self {
+        Self { inner, fail_next: AtomicBool::new(true), failing: AtomicBool::new(false) }
+    }
+
+    fn until_cleared(inner: Arc<MemHost>) -> Self {
+        Self { inner, fail_next: AtomicBool::new(false), failing: AtomicBool::new(true) }
+    }
+}
+
+impl Host for FailPutHost {
+    async fn device(&self) -> Result<u64> {
+        self.inner.device().await
+    }
+    async fn stamp(&self) -> Result<()> {
+        self.inner.stamp().await
+    }
+    async fn all(&self) -> Result<Vec<Stamped>> {
+        self.inner.all().await
+    }
+    async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
+        self.inner.pending(after).await
+    }
+    async fn read(&self, ids: Vec<(String, String)>) -> Result<Vec<Read>> {
+        self.inner.read(ids).await
+    }
+    async fn apply(&self, ops: Vec<Op>) -> Result<Vec<Op>> {
+        self.inner.apply(ops).await
+    }
+    async fn not_carried(&self) -> Result<HashSet<String>> {
+        self.inner.not_carried().await
+    }
+    async fn after_read(&self, nc: HashSet<String>) -> Result<()> {
+        self.inner.after_read(nc).await
+    }
+    async fn state(&self, keys: Vec<String>) -> Result<Vec<Option<String>>> {
+        self.inner.state(keys).await
+    }
+    async fn state_prefixed(&self, prefix: String) -> Result<Vec<(String, String)>> {
+        self.inner.state_prefixed(prefix).await
+    }
+    async fn set_state(&self, values: Vec<(String, Option<String>)>) -> Result<()> {
+        if self.fail_next.swap(false, Ordering::SeqCst) || self.failing.load(Ordering::SeqCst) {
+            return Err(Error::Host("sqlite busy".into()));
+        }
+        self.inner.set_state(values).await
+    }
+    async fn clear_state(&self, prefix: String, keep: Vec<String>) -> Result<()> {
+        self.inner.clear_state(prefix, keep).await
+    }
+    async fn pass(&self, engine: String, ops: Vec<Op>) -> Result<()> {
+        self.inner.pass(engine, ops).await
+    }
+    async fn passed(&self, engine: String) -> Result<Vec<Op>> {
+        self.inner.passed(engine).await
+    }
+    async fn forget_passed(&self, engine: String) -> Result<()> {
+        self.inner.forget_passed(engine).await
+    }
+    fn warn(&self, message: String) {
+        self.inner.warn(message);
+    }
 }

@@ -207,6 +207,8 @@ async fn flush_committed_snapshot_with_none_log_preserves_other_log_entries() {
     let k_unknown = (5i64, [3u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         let c1 = guard.next_id();
         guard.snapshots.insert(k_confirmed, (c1, SnapshotLogBinding::Confirmed("other-log".into()), "e-conf".into()));
         let c2 = guard.next_id();
@@ -396,6 +398,8 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
     let batch_key = ("idem-a2-12345678".to_string(), [7u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         let id = guard.next_id();
         guard.batches.insert(
             batch_key.clone(),
@@ -459,7 +463,7 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
                 if should_race {
                     // Simulate concurrent `read_log` 410 observing `"a2"` while `keeper.save` awaits!
                     let auth_gen = sync.personal_generation();
-                    { let ticket = sync.observation_ticket(auth_gen); sync.retain_log_commits(auth_gen, Some("a2"), ticket) };
+                    { let ticket = sync.observation_ticket(auth_gen); sync.retain_log_commits(auth_gen, Some("a2"), ticket).unwrap() };
                 }
                 Ok(())
             })
@@ -499,7 +503,7 @@ async fn snapshot_flush_yields_to_a_log_observed_while_its_binding_is_saved() {
         fn save(&self, json: String) -> crate::personal::BoxFuture<'_, Result<(), String>> {
             self.saved.lock().unwrap().push(json);
             if self.saves.fetch_add(1, Ordering::SeqCst) == self.race_at {
-                { let ticket = self.sync.observation_ticket(self.sync.personal_generation()); self.sync.retain_log_commits(self.sync.personal_generation(), Some("b2"), ticket) };
+                { let ticket = self.sync.observation_ticket(self.sync.personal_generation()); self.sync.retain_log_commits(self.sync.personal_generation(), Some("b2"), ticket).unwrap() };
             }
             Box::pin(async { Ok(()) })
         }
@@ -550,6 +554,8 @@ async fn a_malformed_410_keeps_pending_commits() {
     let batch_key = ("idem-a1-123456789".to_string(), [7u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         let id = guard.next_id();
         guard.batches.insert(batch_key.clone(), (id, Appended { log: "a1".into(), seq: 2, live: Live { batches: 1, bytes: 10 }, compact: false }));
     }
@@ -580,6 +586,8 @@ async fn a_404_settles_only_the_reconciled_snapshot_entry_once_its_marker_is_per
         let keeper = TestKeeper::new();
         sync.set_personal(Some(Arc::new(PersonalAuth::new(AccountKey::generate("u1"), Default::default(), keeper.clone()))));
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         let id = guard.next_id();
         guard.snapshots.insert(unrelated[0], (id, SnapshotLogBinding::Unknown, "e3".into()));
         let id = guard.next_id();
@@ -635,6 +643,8 @@ async fn a_replaced_remote_snapshot_settles_the_checked_entry_only_after_verific
     let unrelated = (3i64, [1u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         let id = guard.next_id();
         guard.snapshots.insert(unrelated, (id, SnapshotLogBinding::Unknown, "e3".into()));
         let id = guard.next_id();
@@ -678,6 +688,8 @@ async fn a_cached_snapshot_on_another_log_than_the_observed_one_settles_nothing(
     let confirmed = (3i64, [1u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
+        // Kept under the session signed in, as a write keeps them.
+        guard.session = sync.session().identity();
         guard.observed_log = Some("a2".into());
         let id = guard.next_id();
         guard.snapshots.insert(confirmed, (id, SnapshotLogBinding::Confirmed("a2".into()), "e3".into()));
@@ -750,7 +762,7 @@ async fn observed_mid_write() -> (Fake, Arc<SyncClient<Kept>>, Arc<PersonalAuth>
             let sync = client.get().unwrap();
             let auth_gen = sync.personal_generation();
             let ticket = sync.observation_ticket(auth_gen);
-            sync.retain_log_commits(auth_gen, Some("1a0b"), ticket);
+            sync.retain_log_commits(auth_gen, Some("1a0b"), ticket).unwrap();
         }
     };
     let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
@@ -850,7 +862,7 @@ fn an_observation_sent_earlier_and_answered_later_replaces_none_sent_after_it() 
 #[tokio::test]
 async fn a_page_sent_before_another_log_was_observed_binds_nothing() {
     let (_fake, sync, auth) = observed_mid_write().await;
-    assert_eq!(sync.read_log(0, None, None).await.unwrap_err().kind, Kind::Changed, "not taken: read again from there");
+    assert_eq!(sync.read_log(2, Some("1a0a"), None).await.unwrap_err().kind, Kind::Changed, "not taken: read again from there");
     assert_eq!(sync.pending_commits.lock().unwrap().observed_log.as_deref(), Some("1a0b"));
     assert_ne!(auth.signed_log_id("serverbox").await.as_deref(), Some("1a0a"), "log-b's binding is not replaced");
 }

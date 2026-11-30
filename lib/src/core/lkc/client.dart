@@ -407,6 +407,7 @@ final class LkcClient {
     // Flush any deferred passphrase change on `lkc/identity.age` when online.
     await _flushPendingAccountKeyPassphrase(uid);
     if (!stillValid()) return false;
+    final keyChanges = _accountKeyChanges;
     var key = await LkcAccountKeyStore.held(uid);
     if (!stillValid()) return false;
     if (key == null) {
@@ -415,9 +416,20 @@ final class LkcClient {
       if (pwd == null || pwd.isEmpty) return false;
       final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
       if (!stillValid()) return false;
-      key = secretKey == null || secretKey.isEmpty
-          ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
-          : await _accountKeyWith(uid, pwd, secretKey, stillValid);
+      // Its passphrase record stays while a key it may make is not settled.
+      _creatingAccountKey[uid] = (_creatingAccountKey[uid] ?? 0) + 1;
+      try {
+        key = secretKey == null || secretKey.isEmpty
+            ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
+            : await _accountKeyWith(uid, pwd, secretKey, stillValid);
+      } finally {
+        final left = _creatingAccountKey[uid]! - 1;
+        if (left == 0) {
+          _creatingAccountKey.remove(uid);
+        } else {
+          _creatingAccountKey[uid] = left;
+        }
+      }
       if (key == null || !stillValid()) return false;
       key = await LkcAccountKeyStore.keep(uid, key, stillValid: stillValid);
       if (key == null) return false;
@@ -443,6 +455,13 @@ final class LkcClient {
       }),
       fetchKey: () => _refetchAccountKey(uid, stillValid),
     );
+    // A key rotated or opened here since it was read: signed with that one.
+    for (var seen = keyChanges; seen != _accountKeyChanges;) {
+      seen = _accountKeyChanges;
+      final held = await LkcAccountKeyStore.held(uid);
+      if (!stillValid()) return false;
+      if (held != null && held.toText() != key.toText()) await auth.updateKey(key: held);
+    }
     if (!stillValid()) return false;
     _personalAuth = (uid, auth);
     return true;
@@ -583,6 +602,8 @@ final class LkcClient {
     if (!stillValid() || await SyncKeyring.lkcSealedWithSecretKey(s, uid)) return null;
     final t = await teams();
     if (!stillValid()) return null;
+    // The password the file opens with: this one, or one it replaced.
+    var sealPwd = pwd;
     try {
       // Read only: there and opened by the password alone, or not there.
       await t.fetchAccountKey(passphrase: pwd, allowLegacy: true);
@@ -671,8 +692,15 @@ final class LkcClient {
         }
       }
       if (!stillValid()) return null;
-      SyncKeyring.accountKeySealed(uid);
-      return null;
+      // Sealed by the password alone, with one this one replaced: sealed
+      // again below, then given this password. Else a secret key seals it.
+      final source = await isAccountKey2fa(uid) ? null : await _legacySource(t, uid, pwd, stillValid);
+      if (!stillValid()) return null;
+      if (source == null) {
+        SyncKeyring.accountKeySealed(uid);
+        return null;
+      }
+      sealPwd = source;
     }
     if (!stillValid()) return null;
     final candidate = await SyncKeyring.secretKeyCandidate();
@@ -687,7 +715,7 @@ final class LkcClient {
     }
     final LkcOpenedAccountKey opened;
     try {
-      opened = await t.accountKey(passphrase: pwd, secretKey: candidate, allowLegacy: allowLegacy);
+      opened = await t.accountKey(passphrase: sealPwd, secretKey: candidate, allowLegacy: allowLegacy);
     } on LkcTeamError catch (e) {
       // Sealed with another device's meanwhile.
       if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
@@ -703,8 +731,26 @@ final class LkcClient {
     await markAccountKey2fa(uid);
     await _settleExternalCommit(uid, candidate, currentStageId: stageId);
     if (!stillValid()) return null;
+    if (sealPwd != pwd) await _flushPendingAccountKeyPassphrase(uid);
+    if (!stillValid()) return null;
     SyncKeyring.clearAccountKeySealed(uid);
     return opened.key();
+  }
+
+  /// A password the pending record says [pwd] replaced that opens the
+  /// account's file by itself (read only); null when none does.
+  Future<String?> _legacySource(LkcTeams t, String uid, String pwd, bool Function() stillValid) async {
+    final record = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+    if (record == null) return null;
+    for (final old in {...record.sources, ?record.target}) {
+      if (old.isEmpty || old == pwd || !stillValid()) continue;
+      try {
+        if (await t.fetchAccountKey(passphrase: old, allowLegacy: true) != null) return old;
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
+      }
+    }
+    return null;
   }
 
   /// The account key file read again (another device may have rotated the
@@ -750,7 +796,15 @@ final class LkcClient {
 
   /// Updates the active personal-space signing key after an account key
   /// rotation here.
+  /// Accounts whose key an open here may be making now, and how many opens.
+  final _creatingAccountKey = <String, int>{};
+
+  /// Counts [updatePersonalAuthKey]: an open under way takes a key kept
+  /// meanwhile.
+  var _accountKeyChanges = 0;
+
   Future<void> updatePersonalAuthKey(LkcAccountKey key) async {
+    _accountKeyChanges++;
     if (_personalAuth case (final uid, final auth) when uid == key.userId()) {
       await auth.updateKey(key: key);
     }
@@ -938,7 +992,9 @@ final class LkcClient {
       final hasKey = await t.hasAccountKey();
       if (!sameAccount()) return;
       if (!hasKey) {
-        await pendingProp.write(null, limited: false);
+        // None made yet: nothing to seal again, unless one is being made here
+        // (with a password the record may name).
+        if (!_creatingAccountKey.containsKey(uid)) await pendingProp.write(null, limited: false);
         return;
       }
 

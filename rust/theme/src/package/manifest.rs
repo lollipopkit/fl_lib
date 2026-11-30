@@ -213,14 +213,22 @@ pub(super) fn icon_asset_path(key: &str, value: &Value) -> Result<String> {
     }
 }
 
-pub(super) fn asset_bytes<'a>(assets: &'a Assets, path: &str, max: usize) -> Result<&'a [u8]> {
+/// The package's files as one variant sees them, borrowed from the archive.
+pub(super) type AssetView<'a> = IndexMap<&'a str, &'a [u8]>;
+
+/// All of [assets], borrowed.
+pub(super) fn view_of(assets: &Assets) -> AssetView<'_> {
+    assets.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect()
+}
+
+pub(super) fn asset_bytes<'a>(assets: &AssetView<'a>, path: &str, max: usize) -> Result<&'a [u8]> {
     match assets.get(path) {
         Some(b) if !b.is_empty() && b.len() <= max => Ok(b),
         _ => fail("Theme asset exceeds size limit"),
     }
 }
 
-pub(super) fn image_asset<'a>(assets: &'a Assets, path: &str, max: usize) -> Result<&'a [u8]> {
+pub(super) fn image_asset<'a>(assets: &AssetView<'a>, path: &str, max: usize) -> Result<&'a [u8]> {
     let bytes = asset_bytes(assets, path, max)?;
     if !(image::is_png(bytes) || image::is_jpeg(bytes)) {
         return fail("Use a PNG or JPEG image");

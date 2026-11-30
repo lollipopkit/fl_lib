@@ -1000,6 +1000,42 @@ void main() {
     expect(SyncKeyring.secretKeyMissing.value, isFalse);
   });
 
+  test('a key sealed by an earlier password alone is sealed again, not taken for one a secret key seals', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() => SecureProp.legacyApart = null);
+    final homebase = await _SignedHomebase.start('u1');
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': jsonEncode({
+        'access': 'a1',
+        'refresh': 'r1',
+        'expires_at': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      }),
+      'bakPwd': 'newPw',
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    final client = LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: homebase.base.resolve('/auth/v1/')),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    )..user.value = LkcUser(id: 'u1', name: 'u1', group: 'user', createdAt: now, updatedAt: now);
+
+    // An older build's file: the old password alone; the password here
+    // changed since, recorded.
+    await (await client.teams()).accountKey(passphrase: 'oldPw', allowLegacy: true);
+    await const SecureProp('lkcAccountKeyPendingPwd.u1').write(jsonEncode({'sources': ['oldPw'], 'target': 'newPw'}), limited: false);
+
+    expect(await client.ensurePersonalAuth('test'), isTrue);
+    expect(SyncKeyring.accountKeySealedFor('u1'), isFalse);
+    expect(await const SecureProp('lkcAccountKeyPendingPwd.u1').read(limited: false), isNull);
+    final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+    expect(secretKey, isNotNull);
+    final opened = await (await client.teams()).fetchAccountKey(passphrase: 'newPw', secretKey: secretKey, allowLegacy: false);
+    expect(opened?.twoFactor(), isTrue);
+  });
+
   test('a passphrase record holding only its target seals the key again with the password here', () async {
     SecureProp.legacyApart = false;
     addTearDown(() => SecureProp.legacyApart = null);
