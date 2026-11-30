@@ -111,7 +111,11 @@ final class LkcLogSync {
       return;
     }
     unawaited(
-      opening.then((o) => _tracked(o.engine.reset)).then(
+      // Admitted as a bind is: never once another opening took the state.
+      opening.then((o) => _exclusive(() async {
+        if (!identical(_opening, opening)) throw StateError('Opening superseded');
+        await _tracked(o.engine.reset);
+      })).then(
         (_) => sync(),
         onError: (Object _) {
           if (identical(_opening, opening) || _opening == null) return _forget();

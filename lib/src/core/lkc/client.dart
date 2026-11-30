@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:fl_lib/src/core/logger.dart';
+import 'package:fl_lib/src/core/lkc/account_key.dart';
 import 'package:fl_lib/src/core/lkc/auth.dart';
 import 'package:fl_lib/src/core/lkc/model.dart';
 import 'package:fl_lib/src/core/rust.dart';
@@ -268,33 +269,6 @@ final class LkcClient {
   final _passphraseFlushes = <String, Future<void>>{};
   final _versionsOps = <String, Future<void>>{};
 
-  static SecureProp _accountKeyProp(String uid) =>
-      SecureProp('lkcAccountKey.$uid', storage: SecureStore.synced, legacy: SecureStore.storage);
-
-  /// Device-local: [_accountKeyProp] cleared here while the copy in iCloud
-  /// Keychain stays for the person's other devices; not read here until
-  /// written again.
-  static SecureProp _accountKeyHiddenProp(String uid) => SecureProp('lkcAccountKeyHidden.$uid');
-
-  static Future<String?> _readAccountKey(String uid) async {
-    if (await _accountKeyHiddenProp(uid).read(limited: false) != null) return null;
-    return _accountKeyProp(uid).read(limited: false);
-  }
-
-  static Future<void> _writeAccountKey(String uid, String text) async {
-    await _accountKeyProp(uid).write(text, limited: false);
-    await _accountKeyHiddenProp(uid).write(null, limited: false);
-  }
-
-  /// The account key kept here goes; one other devices read stays.
-  /// Hidden here only while a copy stays there (or may: it could not be
-  /// read), so one another device writes later is read.
-  static Future<void> _clearAccountKeyHere(String uid) async {
-    if (await _accountKeyProp(uid).removeHere()) {
-      await _accountKeyHiddenProp(uid).write('1', limited: false);
-    }
-  }
-
   /// Device-local marker set once `lkc/identity.age` has been opened or sealed
   /// with two-factor `(passphrase, secretKey)`, rejecting later passphrase-only
   /// downgrades.
@@ -330,7 +304,7 @@ final class LkcClient {
       s.clearPersonalAuth();
     }
     if (clearCachedKey && uid != null) {
-      await _clearAccountKeyHere(uid);
+      await LkcAccountKeyStore.clearHere(uid);
     }
   }
 
@@ -433,7 +407,7 @@ final class LkcClient {
     await _flushPendingAccountKeyPassphrase(uid);
     if (!stillValid()) return false;
     LkcAccountKey? key;
-    final cached = await _readAccountKey(uid);
+    final cached = await LkcAccountKeyStore.read(uid);
     if (!stillValid()) return false;
     if (_parsedAccountKey(cached) case final parsed? when parsed.userId() == uid) key = parsed;
     if (key == null) {
@@ -446,7 +420,7 @@ final class LkcClient {
           ? await SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
           : await _accountKeyWith(uid, pwd, secretKey, stillValid);
       if (key == null || !stillValid()) return false;
-      await _writeAccountKey(uid, key.toText());
+      await LkcAccountKeyStore.write(uid, key.toText());
     }
     // Verify the open was not invalidated while awaiting storage or network.
     if (!stillValid()) return false;
@@ -752,12 +726,12 @@ final class LkcClient {
       if (!stillValid()) return null;
       final text = key.toText();
       // Kept only as the signer takes it: a rotation of the key held.
-      final held = await _readAccountKey(uid);
+      final held = await LkcAccountKeyStore.read(uid);
       await debugOnAccountKeyHeldRead?.call(uid);
       if (!stillValid()) return null;
       if (_parsedAccountKey(held) case final earlier? when !key.follows(earlier: earlier)) return null;
       if (!stillValid()) return null;
-      await _writeAccountKey(uid, text);
+      await LkcAccountKeyStore.write(uid, text);
       return stillValid() ? text : null;
     } catch (e, s) {
       Loggers.app.warning('Account key not read again', e, s);

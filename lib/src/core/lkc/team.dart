@@ -1,3 +1,4 @@
+import 'package:fl_lib/src/core/lkc/account_key.dart';
 import 'package:fl_lib/src/core/lkc/client.dart';
 import 'package:fl_lib/src/core/store/secure.dart';
 import 'package:fl_lib/src/rust/api/team.dart';
@@ -16,11 +17,6 @@ final class LkcTeamAccount {
     if (id == null) throw StateError('LK Cloud: not signed in');
     return id;
   }
-
-  SecureProp _keyPropFor(String uid) =>
-      SecureProp('lkcAccountKey.$uid', storage: SecureStore.synced, legacy: SecureStore.storage);
-
-  SecureProp get _keyProp => _keyPropFor(_account);
 
   Future<String?> _secretKey() async {
     final key = await SecureStoreProps.syncSecretKey.read(limited: false);
@@ -43,7 +39,7 @@ final class LkcTeamAccount {
   /// The teams with the account key kept here; null until [unlock].
   Future<LkcTeamKeys?> open() => _serial(() async {
     if (_open case (final account, final open) when account == _account) return open;
-    final text = await _keyProp.read();
+    final text = await LkcAccountKeyStore.read(_account);
     if (text == null) return null;
     return _opened(LkcAccountKey.fromText(text: text));
   });
@@ -70,7 +66,7 @@ final class LkcTeamAccount {
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);
       final key = opened.key();
-      await _keyPropFor(uid).write(key.toText());
+      await LkcAccountKeyStore.write(uid, key.toText());
       await client.updatePersonalAuthKey(key);
       return _opened(key);
     });
@@ -95,17 +91,18 @@ final class LkcTeamAccount {
       );
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
-      await _keyPropFor(uid).write(key.toText());
+      await LkcAccountKeyStore.write(uid, key.toText());
       await client.updatePersonalAuthKey(key);
       return _opened(key);
     });
     return (teams, await teams.rewrapTeams());
   }
 
-  /// Forgets the account key here; it stays on LK Cloud.
+  /// Forgets the account key here; it stays on LK Cloud, and in iCloud
+  /// Keychain for the person's other devices.
   Future<void> forget() => _serial(() async {
     _open = null;
-    await _keyProp.write(null);
+    await LkcAccountKeyStore.clearHere(_account);
   });
 
   /// [key] open: under the keys already open for its account when there
