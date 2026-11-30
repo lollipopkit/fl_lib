@@ -198,7 +198,7 @@ impl PersonalAuth {
         let what = format!("{app}/snapshot seq {}", snapshot.seq);
         let s = snapshot.signed.as_ref().ok_or_else(|| untrusted(format!("{what}: server stripped signature")))?;
         let owner = self.verify_own_key(s, &what).await?;
-        let msg = crypto::sync_snapshot_message(&owner, app, 0, snapshot.seq, body_digest);
+        let msg = crypto::sync_snapshot_message(&owner, app, 0, &snapshot.log, snapshot.seq, body_digest);
         verify_sig(s, &msg, &what)
     }
 
@@ -256,7 +256,7 @@ impl PersonalAuth {
             return Self::flush(&self.keeper, &mut held).await;
         };
         let owner = self.verify_own_key(s, &what).await?;
-        let msg = crypto::sync_snapshot_message(&owner, app, 0, snapshot.seq, body_digest);
+        let msg = crypto::sync_snapshot_message(&owner, app, 0, &snapshot.log, snapshot.seq, body_digest);
         verify_sig(s, &msg, &what)?;
         let mut held = self.versions.lock().await;
         let mut next = held.data.clone();

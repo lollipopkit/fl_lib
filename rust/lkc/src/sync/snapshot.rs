@@ -3,14 +3,18 @@
 use super::*;
 
 impl<S: Store> SyncClient<S> {
-    /// [from] as the log's snapshot up to [seq]: further than the last, up to
+    /// [from] as [log]'s snapshot up to [seq]: further than the last, up to
     /// the head. Answers its version.
-    pub async fn put_snapshot(&self, seq: i64, from: &Path) -> Result<String, Error> {
-        self.put_snapshot_bytes(seq, read_file(from).await?).await
+    pub async fn put_snapshot(&self, log: &str, seq: i64, from: &Path) -> Result<String, Error> {
+        self.put_snapshot_bytes(log, seq, read_file(from).await?).await
     }
 
-    /// [body] as the log's snapshot up to [seq].
-    pub async fn put_snapshot_bytes(&self, seq: i64, body: Vec<u8>) -> Result<String, Error> {
+    /// [body] as [log]'s snapshot up to [seq]; signed for that log, so one
+    /// made anew meanwhile refuses it.
+    pub async fn put_snapshot_bytes(&self, log: &str, seq: i64, body: Vec<u8>) -> Result<String, Error> {
+        if !valid_log_id(log) {
+            return Err(Error::new(Kind::Invalid, "not a log id"));
+        }
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
             return self.put_snapshot_signed(seq, body, None).await;
@@ -233,7 +237,7 @@ impl<S: Store> SyncClient<S> {
         auth.ensure_published(&self.session, session, false).await?;
         self.ensure_personal_gen(auth_gen)?;
         let log_before = auth.signed_log_id(&self.app).await;
-        let sig = auth.sign_snapshot(&self.app, seq, &body).await;
+        let sig = auth.sign_snapshot(&self.app, log, seq, &body).await;
         let mut ticket = self.observation_ticket(auth_gen);
         let (etag, resp_log) = match self.put_snapshot_signed_bytes(bound, seq, body.clone(), Some(&sig)).await {
             Err(e) if matches!(&e.kind, Kind::Refused(r) if r == "sync_signing_key") => {
@@ -241,7 +245,7 @@ impl<S: Store> SyncClient<S> {
                 self.same_session(session)?;
                 auth.ensure_published(&self.session, session, true).await?;
                 self.ensure_personal_gen(auth_gen)?;
-                let sig = auth.sign_snapshot(&self.app, seq, &body).await;
+                let sig = auth.sign_snapshot(&self.app, log, seq, &body).await;
                 // Sent again: its place is now.
                 ticket = self.observation_ticket(auth_gen);
                 self.put_snapshot_signed_bytes(bound, seq, body, Some(&sig)).await?

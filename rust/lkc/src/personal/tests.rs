@@ -52,7 +52,7 @@ async fn signed_batch(auth: &PersonalAuth, key: &AccountKey, seq: i64, idem: &st
 }
 
 async fn signed_snapshot(auth: &PersonalAuth, key: &AccountKey, log: &str, seq: i64, body: &[u8]) -> Snapshot {
-    let sig = auth.sign_snapshot("serverbox", seq, body).await;
+    let sig = auth.sign_snapshot("serverbox", log, seq, body).await;
     Snapshot { log: log.into(), seq, signed: Some(signed(key, sig.signature, None)) }
 }
 
@@ -775,4 +775,15 @@ async fn an_unsaved_batch_binding_holds_nothing_once_another_log_is_bound() {
     auth.verify_snapshot_digest("serverbox", &on_b, &digest(b"b")).await.unwrap();
     let unsigned = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
     assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.unwrap(), "B's history below its floor stays readable");
+}
+
+#[tokio::test]
+async fn a_snapshot_signed_for_one_log_is_refused_as_another_s() {
+    let key = AccountKey::generate("u1");
+    let (auth, _keeper) = auth_for(key.clone());
+    let on_a = signed_snapshot(&auth, &key, "log-a", 5, b"snap").await;
+    let relabeled = Snapshot { log: "log-b".into(), ..on_a };
+    let err = auth.verify_snapshot_digest("serverbox", &relabeled, &digest(b"snap")).await.unwrap_err();
+    assert_eq!(err.kind, Kind::Untrusted);
+    assert_eq!(auth.signed_log_id("serverbox").await, None, "nothing bound to the log it was relabeled as");
 }

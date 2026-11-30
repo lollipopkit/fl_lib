@@ -152,9 +152,9 @@ async fn detaching_personal_auth_during_recovery_flush_never_sends_unsigned_writ
     // 3. put_snapshot_bytes: cache entry, then detach auth during retry flush -> MUST return SignedOut, no unsigned write.
     keeper.mode.store(0, Ordering::SeqCst);
     sync.set_personal(Some(auth.clone()));
-    assert!(sync.put_snapshot_bytes(1, b"s".to_vec()).await.is_err());
+    assert!(sync.put_snapshot_bytes("6f1c", 1, b"s".to_vec()).await.is_err());
     keeper.mode.store(1, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes(1, b"s".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("6f1c", 1, b"s".to_vec()).await.unwrap_err();
     assert_eq!(err.kind, Kind::SignedOut);
     assert_eq!(snaps.load(Ordering::SeqCst), 1);
 
@@ -243,9 +243,9 @@ async fn switching_personal_auth_during_recovery_flush_rejects_in_flight_write()
     // 3. put_snapshot_bytes MUST NOT adopt auth2 for u1's in-flight write.
     keeper1.mode.store(0, Ordering::SeqCst);
     sync.set_personal(Some(auth1));
-    assert!(sync.put_snapshot_bytes(1, b"s".to_vec()).await.is_err());
+    assert!(sync.put_snapshot_bytes("6f1c", 1, b"s".to_vec()).await.is_err());
     keeper1.mode.store(1, Ordering::SeqCst);
-    assert_eq!(sync.put_snapshot_bytes(1, b"s".to_vec()).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(sync.put_snapshot_bytes("6f1c", 1, b"s".to_vec()).await.unwrap_err().kind, Kind::SignedOut);
     assert_eq!(snaps.load(Ordering::SeqCst), 1);
 }
 
@@ -510,7 +510,7 @@ async fn a_snapshot_upload_is_not_completed_under_an_auth_set_meanwhile() {
     .await;
     client.set(sync.clone()).ok().unwrap();
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()))));
-    let err = sync.put_snapshot_bytes(9, vec![1u8; (DIRECT_MAX + 1) as usize]).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("6f1c", 9, vec![1u8; (DIRECT_MAX + 1) as usize]).await.unwrap_err();
     assert_eq!(err.kind, Kind::SignedOut, "{err:?}");
     assert_eq!(fake.requests("/store/u1").len(), 1, "the body went to the store, under which the auth was replaced");
     assert!(fake.requests("/v2/sync/serverbox/snapshot/uploads/u1/complete").is_empty(), "not completed under the other auth");

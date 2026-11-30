@@ -422,9 +422,10 @@ impl PersonalAuth {
         WriteSig { signature: BASE64.encode(crypto::sign(key.signing(), &msg)), version: None }
     }
 
-    pub async fn sign_snapshot(&self, app: &str, seq: i64, body: &[u8]) -> WriteSig {
+    /// [body] as [log]'s snapshot up to [seq].
+    pub async fn sign_snapshot(&self, app: &str, log: &str, seq: i64, body: &[u8]) -> WriteSig {
         let key = self.key.read().await;
-        let msg = crypto::sync_snapshot_message(key.user_id(), app, 0, seq, &digest(body));
+        let msg = crypto::sync_snapshot_message(key.user_id(), app, 0, log, seq, &digest(body));
         WriteSig { signature: BASE64.encode(crypto::sign(key.signing(), &msg)), version: None }
     }
 

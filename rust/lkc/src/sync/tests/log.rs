@@ -25,7 +25,7 @@ async fn log_refusals_carry_their_reason() {
     assert_eq!(sync.append(KEY, b"b".to_vec()).await.unwrap_err().kind, Kind::Refused("sync_log_full".into()));
     let dir = tempdir::Dir::new();
     let from = file(&dir, "snap", b"s");
-    assert_eq!(sync.put_snapshot(1, &from).await.unwrap_err().kind, Kind::Refused("sync_key_reused".into()));
+    assert_eq!(sync.put_snapshot("6f1c", 1, &from).await.unwrap_err().kind, Kind::Refused("sync_key_reused".into()));
 }
 
 #[tokio::test]
@@ -78,7 +78,7 @@ async fn a_snapshot_is_written_at_its_seq_and_read_with_its_log() {
     .await;
     let dir = tempdir::Dir::new();
     let from = file(&dir, "snap", b"snap");
-    assert_eq!(sync.put_snapshot(7, &from).await.unwrap(), "s7");
+    assert_eq!(sync.put_snapshot("6f1c", 7, &from).await.unwrap(), "s7");
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot")[0].body, b"snap");
 
     let to = dir.path().join("got");
@@ -106,7 +106,7 @@ async fn a_large_snapshot_is_uploaded_and_a_stale_one_refused() {
     .await;
     let dir = tempdir::Dir::new();
     let from = file(&dir, "snap", &vec![1u8; (DIRECT_MAX + 1) as usize]);
-    assert_eq!(sync.put_snapshot(9, &from).await.unwrap_err().kind, Kind::Refused("sync_snapshot_stale".into()));
+    assert_eq!(sync.put_snapshot("6f1c", 9, &from).await.unwrap_err().kind, Kind::Refused("sync_snapshot_stale".into()));
     let order: Vec<_> = fake.all().iter().map(|r| (r.method.clone(), r.path().to_string())).collect();
     let expected = [("POST", "/v2/sync/serverbox/snapshot/uploads"), ("PUT", "/store/u1"), ("POST", "/v2/sync/serverbox/snapshot/uploads/u1/complete")];
     assert_eq!(order, expected.map(|(m, p)| (m.to_string(), p.to_string())));

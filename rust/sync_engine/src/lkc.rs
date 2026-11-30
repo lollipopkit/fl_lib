@@ -149,8 +149,8 @@ impl<S: Store> LogTransport for LkcLog<S> {
         })
     }
 
-    async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
-        match self.on(self.client.put_snapshot_bytes(seq, body)).await {
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+        match self.on(self.client.put_snapshot_bytes(&log, seq, body)).await {
             Ok(_) => Ok(true),
             Err(LkcError { kind: Kind::Refused(reason), .. }) if reason == "sync_snapshot_stale" => Ok(false),
             Err(e) => {

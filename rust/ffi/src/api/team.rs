@@ -658,8 +658,9 @@ impl LkcTeamSpace {
         })
     }
 
-    pub async fn put_snapshot(&self, seq: i64, plain: Vec<u8>) -> Result<String, LkcTeamError> {
-        Ok(self.space.put_snapshot(seq, &plain).await?)
+    /// [plain] as [log]'s snapshot up to [seq].
+    pub async fn put_snapshot(&self, log: String, seq: i64, plain: Vec<u8>) -> Result<String, LkcTeamError> {
+        Ok(self.space.put_snapshot(&log, seq, &plain).await?)
     }
 
     pub async fn snapshot(&self) -> Result<Option<LkcTeamSnapshot>, LkcTeamError> {

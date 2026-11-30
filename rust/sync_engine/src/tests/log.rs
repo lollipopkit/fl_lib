@@ -496,8 +496,8 @@ async fn join_retry_landing_on_new_log_does_not_mark_new_log_joined() {
         async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
             self.inner.read(after, log).await
         }
-        async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
-            self.inner.put_snapshot(seq, body).await
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
         }
         async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
             self.inner.snapshot().await

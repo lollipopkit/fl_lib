@@ -23,9 +23,9 @@ pub trait LogTransport: BlobStore {
     /// The batches after [after] of [log].
     fn read(&self, after: i64, log: Option<String>) -> impl Future<Output = Result<Page>> + Send;
 
-    /// [body] as the snapshot up to [seq]; false when one at or past it is
-    /// there already.
-    fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> impl Future<Output = Result<bool>> + Send;
+    /// [body] as [log]'s snapshot up to [seq]; false when one at or past it
+    /// is there already.
+    fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> impl Future<Output = Result<bool>> + Send;
 
     /// Persists the local watermark for a snapshot that already committed
     /// remotely at [seq] (on [log], when known), without resending [body] when
@@ -35,7 +35,7 @@ pub trait LogTransport: BlobStore {
     /// snapshot pending.
     fn flush_committed_snapshot(&self, log: Option<String>, seq: i64, body: Vec<u8>) -> impl Future<Output = Result<(bool, Option<String>)>> + Send {
         async move {
-            match self.put_snapshot(seq, body).await {
+            match self.put_snapshot(log.clone().unwrap_or_default(), seq, body).await {
                 Ok(written) => Ok((written, log)),
                 Err(Error::SnapshotPersistFailed { detail, .. }) => Err(Error::Host(detail)),
                 Err(e) => Err(e),
@@ -572,9 +572,10 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     async fn write_snapshot(&self, run: &Run<'_>) -> Result<bool> {
         let core = &self.core;
         let cursor = core.get_int(CURSOR).await?;
-        if cursor == 0 {
+        // Of the log read to the cursor, which it is signed for.
+        let Some(log) = core.get(LOG).await?.filter(|_| cursor > 0) else {
             return Ok(false);
-        }
+        };
         let created_at = now_ms();
         let Some((ops, bindings)) = core.snapshot_ops_bound(run).await? else {
             core.host.warn("Sync snapshot left: a record could not be read".into());
@@ -583,7 +584,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let extra = bindings.extra_for(&ops);
         let body = core.seal.seal(&engine::encode(&ops, extra)?)?;
         let named: HashSet<String> = ops.iter().filter_map(|op| engine::blob_of(&op.d).map(str::to_string)).collect();
-        let put = self.transport.put_snapshot(cursor, body.clone()).await;
+        let put = self.transport.put_snapshot(log, cursor, body.clone()).await;
         // One is there now, written or committed: what was asked for is done.
         if matches!(put, Ok(_) | Err(Error::SnapshotPersistFailed { .. })) {
             self.compact_due.store(false, Ordering::SeqCst);

@@ -170,7 +170,7 @@ async fn signed(session: Arc<Session<Memory>>, me: &str, passphrase: &str) {
     assert_eq!((batches[0].seq, &batches[0].body), (appended.seq, &body), "the batch just appended");
     println!("a signed batch read back, verified");
 
-    sync.put_snapshot_bytes(appended.seq, age(400, b'y')).await.expect("signed snapshot");
+    sync.put_snapshot_bytes(&appended.log, appended.seq, age(400, b'y')).await.expect("signed snapshot");
     let (found, verified) = sync.download_snapshot_bytes_checked().await.expect("read the snapshot");
     let (snap, body) = found.expect("a snapshot");
     assert!(verified && snap.signed.is_some() && snap.seq == appended.seq && body == age(400, b'y'), "{snap:?}");
@@ -224,10 +224,10 @@ async fn log(sync: Arc<SyncClient<Memory>>, dir: &std::path::Path) {
 
     let snap = dir.join("snap");
     std::fs::write(&snap, age(400, b's')).unwrap();
-    sync.put_snapshot(appended.seq, &snap).await.expect("snapshot");
-    sync.put_snapshot(appended.seq, &snap).await.expect("the same snapshot again");
+    sync.put_snapshot(&appended.log, appended.seq, &snap).await.expect("snapshot");
+    sync.put_snapshot(&appended.log, appended.seq, &snap).await.expect("the same snapshot again");
     std::fs::write(&snap, age(400, b't')).unwrap();
-    assert_eq!(sync.put_snapshot(appended.seq, &snap).await.unwrap_err().kind, Kind::Refused("sync_snapshot_stale".into()));
+    assert_eq!(sync.put_snapshot(&appended.log, appended.seq, &snap).await.unwrap_err().kind, Kind::Refused("sync_snapshot_stale".into()));
     let got = dir.join("got-snap");
     assert_eq!(sync.download_snapshot(&got).await.expect("read the snapshot"), Some(Snapshot { log: appended.log.clone(), seq: appended.seq, signed: None }));
     assert_eq!(std::fs::read(&got).unwrap(), age(400, b's'));

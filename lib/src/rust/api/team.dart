@@ -148,7 +148,9 @@ abstract class LkcTeamSpace implements RustOpaqueInterface {
   /// [LkcTeamSpace::stop_listening].
   Stream<LkcSyncEvent> listen();
 
+  /// [plain] as [log]'s snapshot up to [seq].
   Future<String> putSnapshot({
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   });

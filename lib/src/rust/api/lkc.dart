@@ -140,8 +140,9 @@ abstract class LkcSync implements RustOpaqueInterface {
   /// since is refused before anything is sent.
   LkcSync pinned({required BigInt identity});
 
-  /// [from] as the log's snapshot up to [seq]. Answers its version.
+  /// [from] as [log]'s snapshot up to [seq]. Answers its version.
   Future<String> putSnapshot({
+    required String log,
     required PlatformInt64 seq,
     required String from,
   });

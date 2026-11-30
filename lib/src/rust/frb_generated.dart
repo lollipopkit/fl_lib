@@ -216,6 +216,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiLkcLkcSyncPutSnapshot({
     required LkcSync that,
+    required String log,
     required PlatformInt64 seq,
     required String from,
   });
@@ -390,6 +391,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiTeamLkcTeamSpacePutSnapshot({
     required LkcTeamSpace that,
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   });
@@ -1921,6 +1923,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<String> crateApiLkcLkcSyncPutSnapshot({
     required LkcSync that,
+    required String log,
     required PlatformInt64 seq,
     required String from,
   }) {
@@ -1932,6 +1935,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
+          sse_encode_String(log, serializer);
           sse_encode_i_64(seq, serializer);
           sse_encode_String(from, serializer);
           pdeCallFfi(
@@ -1946,7 +1950,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_lkc_sync_error,
         ),
         constMeta: kCrateApiLkcLkcSyncPutSnapshotConstMeta,
-        argValues: [that, seq, from],
+        argValues: [that, log, seq, from],
         apiImpl: this,
       ),
     );
@@ -1955,7 +1959,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLkcLkcSyncPutSnapshotConstMeta =>
       const TaskConstMeta(
         debugName: "LkcSync_put_snapshot",
-        argNames: ["that", "seq", "from"],
+        argNames: ["that", "log", "seq", "from"],
       );
 
   @override
@@ -3118,6 +3122,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<String> crateApiTeamLkcTeamSpacePutSnapshot({
     required LkcTeamSpace that,
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   }) {
@@ -3129,6 +3134,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
+          sse_encode_String(log, serializer);
           sse_encode_i_64(seq, serializer);
           sse_encode_list_prim_u_8_loose(plain, serializer);
           pdeCallFfi(
@@ -3143,7 +3149,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_lkc_team_error,
         ),
         constMeta: kCrateApiTeamLkcTeamSpacePutSnapshotConstMeta,
-        argValues: [that, seq, plain],
+        argValues: [that, log, seq, plain],
         apiImpl: this,
       ),
     );
@@ -3152,7 +3158,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiTeamLkcTeamSpacePutSnapshotConstMeta =>
       const TaskConstMeta(
         debugName: "LkcTeamSpace_put_snapshot",
-        argNames: ["that", "seq", "plain"],
+        argNames: ["that", "log", "seq", "plain"],
       );
 
   @override
@@ -10292,12 +10298,14 @@ class LkcSyncImpl extends RustOpaque implements LkcSync {
   LkcSync pinned({required BigInt identity}) => RustLib.instance.api
       .crateApiLkcLkcSyncPinned(that: this, identity: identity);
 
-  /// [from] as the log's snapshot up to [seq]. Answers its version.
+  /// [from] as [log]'s snapshot up to [seq]. Answers its version.
   Future<String> putSnapshot({
+    required String log,
     required PlatformInt64 seq,
     required String from,
   }) => RustLib.instance.api.crateApiLkcLkcSyncPutSnapshot(
     that: this,
+    log: log,
     seq: seq,
     from: from,
   );
@@ -10573,11 +10581,14 @@ class LkcTeamSpaceImpl extends RustOpaque implements LkcTeamSpace {
   Stream<LkcSyncEvent> listen() =>
       RustLib.instance.api.crateApiTeamLkcTeamSpaceListen(that: this);
 
+  /// [plain] as [log]'s snapshot up to [seq].
   Future<String> putSnapshot({
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   }) => RustLib.instance.api.crateApiTeamLkcTeamSpacePutSnapshot(
     that: this,
+    log: log,
     seq: seq,
     plain: plain,
   );

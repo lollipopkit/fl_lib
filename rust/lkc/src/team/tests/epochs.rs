@@ -61,7 +61,7 @@ async fn rotation_reencrypts_the_space_and_writes_follow_it() {
     keyed(&state, &alice, &bob).await;
     let space = bob.teams.space(TEAM, "serverbox").await.unwrap();
     space.write("servers", b"hosts", Condition::Absent).await.unwrap();
-    space.put_snapshot(5, b"log").await.unwrap();
+    space.put_snapshot("1f", 5, b"log").await.unwrap();
     let ring1 = space.ring().await;
 
     // Pages of two records: three epochs read in two.

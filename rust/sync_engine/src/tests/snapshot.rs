@@ -638,12 +638,12 @@ impl LogTransport for ResolvingLog {
         self.inner.read(after, log).await
     }
 
-    async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_send.swap(false, Ordering::SeqCst) {
             return Err(Error::Remote("unreachable".into()));
         }
-        let written = self.inner.put_snapshot(seq, body).await?;
+        let written = self.inner.put_snapshot(log, seq, body).await?;
         match self.fail_put.lock().unwrap().take() {
             Some(log) => Err(Error::SnapshotPersistFailed { log, seq, detail: "watermark save failed".into() }),
             None => Ok(written),
@@ -766,8 +766,8 @@ impl LogTransport for BlobLockedLog {
         self.inner.read(after, log).await
     }
 
-    async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
-        self.inner.put_snapshot(seq, body).await
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+        self.inner.put_snapshot(log, seq, body).await
     }
 
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
@@ -880,8 +880,8 @@ impl LogTransport for SnapshotDownLog {
         self.0.read(after, log).await
     }
 
-    async fn put_snapshot(&self, seq: i64, body: Vec<u8>) -> Result<bool> {
-        self.0.put_snapshot(seq, body).await
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+        self.0.put_snapshot(log, seq, body).await
     }
 
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {

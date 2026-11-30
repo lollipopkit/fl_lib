@@ -82,7 +82,7 @@ async fn cached_append_and_snapshot_invalidated_when_personal_log_changes() {
 
     // 4. Snapshot at seq 1 (<= head 1) on log-2 fails local persistence -> cached for log-2.
     keeper.fail.store(true, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-log2".into(), seq: 1, log: None }));
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
 
@@ -93,7 +93,7 @@ async fn cached_append_and_snapshot_invalidated_when_personal_log_changes() {
 
     // 6. Retrying put_snapshot_bytes MUST NOT reuse log-2 cached result; it sends PUT #2,
     //    which the server rejects because seq 1 exceeds empty head 0.
-    let snap_err = sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap_err();
+    let snap_err = sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(snap_err.kind, Kind::Refused("sync_snapshot_stale".into()));
     assert_eq!(snap_calls.load(Ordering::SeqCst), 2);
 }
@@ -164,13 +164,13 @@ async fn fresh_auth_snapshot_recovery_reconciles_unknown_log_without_dropping_or
     // keeper fails -> subsequent `read_log` observes `log-1` -> retry MUST reconcile and
     // recover `"snap-1"` without resending PUT (which would fail with `sync_snapshot_stale`).
     keeper.fail.store(true, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes(5, b"snap-body".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("1a01", 5, b"snap-body".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-1".into(), seq: 5, log: None }));
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
 
     keeper.fail.store(false, Ordering::SeqCst);
     let _ = sync.read_log(0, None, None).await.unwrap();
-    assert_eq!(sync.put_snapshot_bytes(5, b"snap-body".to_vec()).await.unwrap(), "snap-1");
+    assert_eq!(sync.put_snapshot_bytes("1a01", 5, b"snap-body".to_vec()).await.unwrap(), "snap-1");
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("1a01"));
 
@@ -183,14 +183,14 @@ async fn fresh_auth_snapshot_recovery_reconciles_unknown_log_without_dropping_or
     *remote_snap.lock().unwrap() = None;
 
     keeper_b.fail.store(true, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes(5, b"snap-body".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("1a02", 5, b"snap-body".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-2".into(), seq: 5, log: None }));
     assert_eq!(put_calls.load(Ordering::SeqCst), 2);
 
     // Wipe remote snapshot (simulating log reset while local `signed_log_id` is still None).
     *remote_snap.lock().unwrap() = None;
     keeper_b.fail.store(false, Ordering::SeqCst);
-    assert_eq!(sync.put_snapshot_bytes(5, b"snap-body".to_vec()).await.unwrap(), "snap-3");
+    assert_eq!(sync.put_snapshot_bytes("1a02", 5, b"snap-body".to_vec()).await.unwrap(), "snap-3");
     assert_eq!(put_calls.load(Ordering::SeqCst), 3);
 }
 
@@ -301,7 +301,7 @@ async fn snapshot_reconcile_save_failure_keeps_entry_retryable_across_log_mismat
     sync.set_personal(Some(auth.clone()));
 
     // 1. PUT commits on a2 without Sync-Log header; save fails -> cached as Assumed("a1").
-    let err = sync.put_snapshot_bytes(5, b"snap-a2-body".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("a2", 5, b"snap-a2-body".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-a2".into(), seq: 5, log: None }));
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
 
@@ -311,13 +311,13 @@ async fn snapshot_reconcile_save_failure_keeps_entry_retryable_across_log_mismat
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("a1"));
 
     // 3. First retry reconciles `/snapshot`, confirms match, but step 2 fails saving a2.
-    let err = sync.put_snapshot_bytes(5, b"snap-a2-body".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("a2", 5, b"snap-a2-body".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-a2".into(), seq: 5, log: Some("a2".into()) }));
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
 
     // 4. Second retry MUST NOT discard the entry due to PersonalAuth still reporting a1;
     //    it reconciles again, saves a2, and returns "snap-a2" with 0 additional PUTs!
-    assert_eq!(sync.put_snapshot_bytes(5, b"snap-a2-body".to_vec()).await.unwrap(), "snap-a2");
+    assert_eq!(sync.put_snapshot_bytes("a2", 5, b"snap-a2-body".to_vec()).await.unwrap(), "snap-a2");
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("a2"));
 }
@@ -328,9 +328,14 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
     let pub_key = key.signing_public();
     let recipient = key.recipient();
     let snap_body = b"snap-recovery-body".to_vec();
+    // Signed for the log each answer names.
     let snap_sig = {
         let auth_tmp = PersonalAuth::new(key.clone(), PersonalVersions::default(), TestKeeper::new());
-        auth_tmp.sign_snapshot("serverbox", 5, &snap_body).await.signature
+        let mut by_log = std::collections::HashMap::new();
+        for log in ["a1", "a2"] {
+            by_log.insert(log.to_string(), auth_tmp.sign_snapshot("serverbox", log, 5, &snap_body).await.signature);
+        }
+        by_log
     };
 
     // (log_id, seq, signed); `None` answers 404.
@@ -359,7 +364,7 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
                 resp = resp
                     .header("X-Signer", "u1")
                     .header("X-Signing-Key", &pk_srv)
-                    .header("X-Signature", &sig_srv);
+                    .header("X-Signature", &sig_srv[&log_id]);
             }
             resp.body(body_srv.clone())
         }
@@ -622,7 +627,7 @@ async fn a_404_settles_only_the_reconciled_snapshot_entry_once_its_marker_is_per
 async fn a_replaced_remote_snapshot_settles_the_checked_entry_only_after_verification_persists() {
     let key = AccountKey::generate("u1");
     let pub_key = key.signing_public();
-    let remote_sig = PersonalAuth::new(key.clone(), Default::default(), TestKeeper::new()).sign_snapshot("serverbox", 9, b"remote").await.signature;
+    let remote_sig = PersonalAuth::new(key.clone(), Default::default(), TestKeeper::new()).sign_snapshot("serverbox", "c1", 9, b"remote").await.signature;
     let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
         ("GET", p) if p.ends_with("/snapshot") => Response::status(200)
             .header("ETag", "\"r-e\"")
@@ -668,7 +673,7 @@ async fn a_cached_snapshot_on_another_log_than_the_observed_one_settles_nothing(
     let key = AccountKey::generate("u1");
     let pub_key = key.signing_public();
     let body = b"snap-body";
-    let sig = PersonalAuth::new(key.clone(), Default::default(), TestKeeper::new()).sign_snapshot("serverbox", 5, body).await.signature;
+    let sig = PersonalAuth::new(key.clone(), Default::default(), TestKeeper::new()).sign_snapshot("serverbox", "c1", 5, body).await.signature;
     let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
         ("GET", p) if p.ends_with("/snapshot") => Response::status(200)
             .header("ETag", "\"e5\"")
@@ -714,7 +719,7 @@ async fn a_signature_counts_as_verified_only_when_personal_auth_checked_it() {
     let pub_key = key.signing_public();
     let signer = PersonalAuth::new(key.clone(), Default::default(), TestKeeper::new());
     let batch_sig = signer.sign_batch("serverbox", "k1", b"one").await.signature;
-    let snap_sig = signer.sign_snapshot("serverbox", 5, b"snap").await.signature;
+    let snap_sig = signer.sign_snapshot("serverbox", "6f1c", 5, b"snap").await.signature;
     let (_fake, sync) = homebase(move |r| match r.path() {
         "/v2/sync/serverbox/log" => Response::json(200, json!({ "code": 0, "data": { "log": "6f1c", "batches": [{
             "seq": 1, "size": 3, "digest": blake3::hash(b"one").to_hex().as_str(), "body": BASE64.encode(b"one"),
@@ -754,7 +759,7 @@ async fn observed_mid_write() -> (Fake, Arc<SyncClient<Kept>>, Arc<PersonalAuth>
     let recipient = key.recipient();
     let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), TestKeeper::new()));
     let batch_sig = auth.sign_batch("serverbox", KEY, b"batch").await;
-    let snap_sig = auth.sign_snapshot("serverbox", 3, b"snap").await;
+    let snap_sig = auth.sign_snapshot("serverbox", "1a0a", 3, b"snap").await;
     let client: Arc<OnceLock<Arc<SyncClient<Kept>>>> = Arc::default();
     let observe = {
         let client = client.clone();
@@ -814,7 +819,7 @@ async fn a_delayed_append_answer_leaves_the_log_observed_since() {
 #[tokio::test]
 async fn a_delayed_snapshot_answer_leaves_the_log_observed_since() {
     let (_fake, sync, auth) = observed_mid_write().await;
-    sync.put_snapshot_bytes(3, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("6f1c", 3, b"snap".to_vec()).await.unwrap();
     assert_eq!(sync.pending_commits.lock().unwrap().observed_log.as_deref(), Some("1a0b"));
     assert_ne!(auth.signed_log_id("serverbox").await.as_deref(), Some("1a0a"), "log-b's binding is not replaced");
 }
@@ -905,5 +910,5 @@ fn no_log_observed_later_stops_an_earlier_answer_binding_one() {
 #[tokio::test]
 async fn a_snapshot_written_with_a_malformed_log_still_answers_its_version() {
     let (_fake, sync) = homebase(|_| written("s1").header("Sync-Log", "not a log!")).await;
-    assert_eq!(sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap(), "s1");
+    assert_eq!(sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap(), "s1");
 }

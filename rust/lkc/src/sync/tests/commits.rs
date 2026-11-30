@@ -43,13 +43,13 @@ async fn committed_write_survives_keeper_failure_and_retries_without_resending()
 
     // 3. Snapshot write commits remotely, local persistence fails -> error retains ETag; retry does NOT resend PUT.
     keeper.fail.store(true, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(err.kind, Kind::Invalid);
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "s-committed".into(), seq: 1, log: None }));
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 1);
 
     keeper.fail.store(false, Ordering::SeqCst);
-    assert_eq!(sync.put_snapshot_bytes(1, b"snap".to_vec()).await.unwrap(), "s-committed");
+    assert_eq!(sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap(), "s-committed");
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 1);
 
     // 4. Detaching/replacing personal auth clears pending_commits so a new auth instance cannot skip writes.
@@ -664,9 +664,9 @@ async fn a_snapshot_on_a_new_log_whose_binding_failed_is_not_sent_again() {
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     // Committed on a log made anew; its binding is not saved.
     keeper.fail.store(true, Ordering::SeqCst);
-    assert!(sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    assert!(sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
     keeper.fail.store(false, Ordering::SeqCst);
-    assert_eq!(sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap(), "s-committed");
+    assert_eq!(sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap(), "s-committed");
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 1, "never sent again");
 }
 
@@ -717,7 +717,7 @@ async fn a_snapshot_committed_on_a_log_a_later_read_replaced_keeps_no_receipt() 
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     let s1 = sync.clone();
-    let mut put = tokio::spawn(async move { s1.put_snapshot_bytes(2, b"snap".to_vec()).await });
+    let mut put = tokio::spawn(async move { s1.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await });
     reach("PUT at the fixture", &put_arrived, &mut put).await;
     // Log 8c3d observed by a read sent after the PUT, then its answer on
     // 7a2b is not saved.
@@ -726,7 +726,7 @@ async fn a_snapshot_committed_on_a_log_a_later_read_replaced_keeps_no_receipt() 
     release_tx.send(()).unwrap();
     assert!(put.await.unwrap().unwrap_err().committed.is_none());
     keeper.fail.store(false, Ordering::SeqCst);
-    sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap();
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2, "sent again");
 }
 
@@ -765,10 +765,10 @@ async fn a_receipt_kept_under_one_session_is_not_answered_under_the_next() {
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     keeper.fail.store(true, Ordering::SeqCst);
-    assert!(sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    assert!(sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
     keeper.fail.store(false, Ordering::SeqCst);
     // Signed in again: the write is judged anew, not answered from before.
     sync.session().sign_in(crate::Tokens::received("a2".into(), Some("r2".into()), crate::now_ms() + 3_600_000)).await.unwrap();
-    sync.put_snapshot_bytes(2, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap();
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2);
 }

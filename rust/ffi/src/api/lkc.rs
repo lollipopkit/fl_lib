@@ -462,9 +462,9 @@ impl LkcSync {
         })
     }
 
-    /// [from] as the log's snapshot up to [seq]. Answers its version.
-    pub async fn put_snapshot(&self, seq: i64, from: String) -> Result<String, LkcSyncError> {
-        Ok(self.run(self.client.put_snapshot(seq, std::path::Path::new(&from))).await?)
+    /// [from] as [log]'s snapshot up to [seq]. Answers its version.
+    pub async fn put_snapshot(&self, log: String, seq: i64, from: String) -> Result<String, LkcSyncError> {
+        Ok(self.run(self.client.put_snapshot(&log, seq, std::path::Path::new(&from))).await?)
     }
 
     /// The log's snapshot written to [to]; `None` before there is one.

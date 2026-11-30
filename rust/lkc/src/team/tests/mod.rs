@@ -409,7 +409,7 @@ fn handle(st: &Mutex<State>, r: &Request) -> Response {
         ("PUT", p) if p == format!("{base}/sync/serverbox/snapshot") => {
             let epoch: i64 = r.header("x-team-epoch").unwrap().parse().unwrap();
             assert_eq!(query("seq").as_deref(), Some("5"));
-            let message = crypto::sync_snapshot_message(&format!("team:{TEAM}"), "serverbox", epoch, 5, blake3::hash(&r.body).as_bytes());
+            let message = crypto::sync_snapshot_message(&format!("team:{TEAM}"), "serverbox", epoch, "1f", 5, blake3::hash(&r.body).as_bytes());
             let Some(sig) = signed_as(&s, &user, &message, r) else { return Response::json(403, json!({ "code": 2, "reason": "sync_signature" })) };
             s.etags += 1;
             let etag = format!("{:032x}", s.etags);
