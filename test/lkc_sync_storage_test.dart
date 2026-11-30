@@ -376,7 +376,7 @@ void main() {
     // While `staged` has an unconfirmed external commit, a conflicting import
     // must be rejected so `staged` remains recoverable.
     final conflicting = SyncKeyring.generateSecretKey();
-    await expectLater(SyncKeyring.storeSecretKey(conflicting), throwsA(anything));
+    await expectLater(_storeOverHeld(conflicting), throwsA(anything));
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
     expect(await SyncKeyring.pendingSecretKey(), staged);
 
@@ -628,7 +628,7 @@ void main() {
     raceGets = 0;
     expect(await client.ensurePersonalAuth('test'), isFalse);
     expect(stagedIds, hasLength(2));
-    await expectLater(SyncKeyring.storeSecretKey(otherKey), throwsA(anything));
+    await expectLater(_storeOverHeld(otherKey), throwsA(anything));
 
     // 3. Attempt #3 on the SAME `client` invalidates `stillValid()` right after
     //    `stageExternalSecretKeyCommit` returns (deterministically hitting line 596):
@@ -636,7 +636,7 @@ void main() {
     mode = 'abortAfterStage';
     expect(await client.ensurePersonalAuth('test'), isFalse);
     expect(stagedIds, hasLength(3));
-    await expectLater(SyncKeyring.storeSecretKey(otherKey), throwsA(anything));
+    await expectLater(_storeOverHeld(otherKey), throwsA(anything));
 
     // 4. Restoring `client.user` and completing `ensurePersonalAuth` settles stage #1
     //    and promotes `staged`, after which replacing with `otherKey` succeeds.
@@ -644,7 +644,7 @@ void main() {
     client.user.value = userU1;
     expect(await client.ensurePersonalAuth('test'), isTrue);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), staged);
-    await SyncKeyring.storeSecretKey(otherKey);
+    await _storeOverHeld(otherKey);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), otherKey);
   });
 
@@ -764,7 +764,7 @@ void main() {
     failPut = false;
     final c2AfterRestart = clientFor('u2');
     expect(await c2AfterRestart.ensurePersonalAuth('test'), isTrue);
-    await expectLater(SyncKeyring.storeSecretKey(conflictingKey), throwsA(anything));
+    await expectLater(_storeOverHeld(conflictingKey), throwsA(anything));
 
     // 3. If u1's remote `lkc/identity.age` was meanwhile sealed by another device with
     //    `conflictingKey`, u1 enters `_accountKeyWith` (since `staged` is already in `syncSecretKey`),
@@ -779,7 +779,7 @@ void main() {
 
     final c1AfterRestart = clientFor('u1');
     await expectLater(c1AfterRestart.ensurePersonalAuth('test'), throwsA(isA<SyncPasswordMismatch>()));
-    await SyncKeyring.storeSecretKey(conflictingKey);
+    await _storeOverHeld(conflictingKey);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), conflictingKey);
     expect(await c1AfterRestart.ensurePersonalAuth('test'), isTrue);
   });
@@ -954,7 +954,7 @@ void main() {
     await const SecureProp('lkcAccountKeyPendingPwd.u1').write(retainedPending, limited: false);
 
     // Once the user imports `realKey`, `ensurePersonalAuth` flushes `oldPw -> newPw` and clears `lkcAccountKeyPendingPwd.u1`!
-    await SyncKeyring.storeSecretKey(realKey);
+    await _storeOverHeld(realKey);
     expect(await c1.ensurePersonalAuth('test'), isTrue);
     expect(await const SecureProp('lkcAccountKeyPendingPwd.u1').read(limited: false), isNull);
 
@@ -1102,3 +1102,8 @@ final class _ReadOnlyKeyFile implements SyncKeyFile {
   @override
   Future<bool> canCreate() async => false;
 }
+
+/// [key] stored over whatever is held as it is called: what the person was
+/// shown.
+Future<void> _storeOverHeld(String key) async =>
+    SyncKeyring.storeSecretKey(key, replacing: await SecureStoreProps.syncSecretKey.read(limited: false));

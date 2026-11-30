@@ -332,6 +332,7 @@ final class LkcLogSync {
   void reset() {
     _soon?.cancel();
     _opening = null;
+    lastFailure.value = null;
     if (_account case final id?) SyncKeyring.release(id);
     _account = null;
   }

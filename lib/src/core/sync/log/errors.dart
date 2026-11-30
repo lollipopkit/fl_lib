@@ -12,6 +12,18 @@ final class SyncPasswordMismatch implements Exception {
   String toString() => 'The backup password does not open the sync key of $id';
 }
 
+/// A secret key other than the one the person was shown came here (from
+/// iCloud Keychain, say) before theirs was stored: [held], kept. Replacing it
+/// is theirs to confirm.
+final class SyncSecretKeyChanged implements Exception {
+  const SyncSecretKeyChanged(this.held);
+
+  final String held;
+
+  @override
+  String toString() => 'Another secret key is held here now';
+}
+
 /// No key file is there yet beside what was synced with one: it may only not
 /// have arrived. Tried again at the next sync.
 final class SyncKeyNotHere implements Exception {

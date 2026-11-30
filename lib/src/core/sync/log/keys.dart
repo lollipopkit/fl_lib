@@ -151,19 +151,20 @@ abstract final class SyncKeyring {
   /// storage; [recheck] after. Coordinates with Rust key-file writes across
   /// the full remote-write lifecycle and rejects conflicting imports when a
   /// staged secret key has already committed to a remote.
-  static Future<void> storeSecretKey(String key) async {
+  ///
+  /// [replacing] is the key the person was shown as held here (null: none)
+  /// when they chose [key]: another held by then (from iCloud Keychain, say)
+  /// is never replaced unasked, [SyncSecretKeyChanged] says which.
+  static Future<void> storeSecretKey(String key, {required String? replacing}) async {
     final canonical = normalizeSecretKey(key);
     if (canonical == null) {
       throw ArgumentError('Invalid sync secret key', 'key');
     }
-    final beforeRaw = await SecureStoreProps.syncSecretKey.read(limited: false);
-    final expectEmptyBefore = beforeRaw == null || beforeRaw.trim().isEmpty;
+    final shown = replacing == null || replacing.trim().isEmpty ? null : (normalizeSecretKey(replacing) ?? replacing.trim());
+    final expectEmptyBefore = shown == null;
     return withSecretKeyLock(() async {
       if (ready) {
-        final current = await _heldSecretKey();
-        if (expectEmptyBefore && current != null && current != canonical) {
-          throw StateError('A staged secret key already committed while importing');
-        }
+        _checkHeld(await _heldSecretKey(), canonical, shown);
         await _said(() => _ring.storeSecretKey(key: canonical, expectEmptyBefore: expectEmptyBefore));
         return;
       }
@@ -173,12 +174,18 @@ abstract final class SyncKeyring {
       final done = Completer<void>();
       _importing = done.future;
       try {
-        await _withSlotLock(() => _importWithoutKeys(canonical, expectEmptyBefore));
+        await _withSlotLock(() => _importWithoutKeys(canonical, shown));
       } finally {
         _importing = null;
         done.complete();
       }
     });
+  }
+
+  /// [current], held now, is [canonical] or the one [shown]: else another
+  /// came meanwhile.
+  static void _checkHeld(String? current, String canonical, String? shown) {
+    if (current != null && current != canonical && current != shown) throw SyncSecretKeyChanged(current);
   }
 
   static Future<String?> _heldSecretKey() async {
@@ -191,12 +198,10 @@ abstract final class SyncKeyring {
   @visibleForTesting
   static Future<void> Function()? debugDuringImport;
 
-  static Future<void> _importWithoutKeys(String canonical, bool expectEmptyBefore) async {
+  static Future<void> _importWithoutKeys(String canonical, String? shown) async {
     final current = await _heldSecretKey();
     await debugDuringImport?.call();
-    if (expectEmptyBefore && current != null && current != canonical) {
-      throw StateError('A staged secret key already committed while importing');
-    }
+    _checkHeld(current, canonical, shown);
     final pending = _decoded(await _pendingProp.storage.read(key: _pendingProp.key));
     final extIntentRaw = pending['ext-intent:lkc-account-key'];
     if (extIntentRaw != null) {

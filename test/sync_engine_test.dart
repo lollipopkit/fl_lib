@@ -338,7 +338,7 @@ void main() {
     // Attach expectLater immediately so an early rejection is captured cleanly.
     final keyB = SyncKeyring.generateSecretKey();
     final importAssertion = expectLater(
-      SyncKeyring.storeSecretKey(keyB),
+      _storeOverHeld(keyB),
       throwsA(anything),
     );
 
@@ -355,6 +355,22 @@ void main() {
     expect(await handle.open(sealed: await handle.seal(plain: Uint8List.fromList([7, 8]))), [7, 8]);
   });
 
+  test('a secret key arrived after the person was shown none is replaced only when shown', () async {
+    final arrived = SyncKeyring.generateSecretKey();
+    final typed = SyncKeyring.generateSecretKey();
+    for (final ready in [true, false]) {
+      if (!ready) SyncKeyring.resetForTest();
+      FlutterSecureStorage.setMockInitialValues({'bakPwd': 'pw', 'syncSecretKey': arrived});
+      await expectLater(
+        SyncKeyring.storeSecretKey(typed, replacing: null),
+        throwsA(isA<SyncSecretKeyChanged>().having((e) => e.held, 'held', arrived)),
+      );
+      expect(await SecureStoreProps.syncSecretKey.read(limited: false), arrived);
+      await SyncKeyring.storeSecretKey(typed, replacing: arrived);
+      expect(await SecureStoreProps.syncSecretKey.read(limited: false), typed);
+    }
+  });
+
   test('storeSecretKey validates and normalizes input consistently across both paths', () async {
     final canonical = SyncKeyring.generateSecretKey();
     final alternateSpelling = '  ${canonical.toLowerCase().replaceAll('-', ' ')}  ';
@@ -364,7 +380,7 @@ void main() {
     // Invalid secret key is rejected before modifying secure storage and never
     // retains or displays the supplied key value in ArgumentError.
     await expectLater(
-      SyncKeyring.storeSecretKey(invalidReady),
+      _storeOverHeld(invalidReady),
       throwsA(
         isA<ArgumentError>()
             .having((e) => e.name, 'name', 'key')
@@ -376,14 +392,14 @@ void main() {
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
 
     // Ready path stores canonical spelling.
-    await SyncKeyring.storeSecretKey(alternateSpelling);
+    await _storeOverHeld(alternateSpelling);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), canonical);
 
     // Non-ready path also validates and stores canonical spelling without leaking input.
     SyncKeyring.resetForTest();
     FlutterSecureStorage.setMockInitialValues({});
     await expectLater(
-      SyncKeyring.storeSecretKey(invalidNotReady),
+      _storeOverHeld(invalidNotReady),
       throwsA(
         isA<ArgumentError>()
             .having((e) => e.name, 'name', 'key')
@@ -393,7 +409,7 @@ void main() {
       ),
     );
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
-    await SyncKeyring.storeSecretKey(alternateSpelling);
+    await _storeOverHeld(alternateSpelling);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), canonical);
   });
 
@@ -408,27 +424,27 @@ void main() {
       'syncSecretKey': keyA,
       'syncKeyPending': intentJson,
     });
-    await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
+    await expectLater(_storeOverHeld(keyB), throwsStateError);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyA);
 
     // Same-key import is allowed and keeps the unresolved intent intact.
-    await SyncKeyring.storeSecretKey(keyA);
+    await _storeOverHeld(keyA);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyA);
-    await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
+    await expectLater(_storeOverHeld(keyB), throwsStateError);
 
     // Case 2: keyA is STAGED (no active key), durable external intent exists.
     FlutterSecureStorage.setMockInitialValues({
       'syncSecretKeyPending': keyA,
       'syncKeyPending': intentJson,
     });
-    await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
+    await expectLater(_storeOverHeld(keyB), throwsStateError);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
 
     // Case 3: once no unresolved intent exists, replacing active keyA with keyB succeeds.
     FlutterSecureStorage.setMockInitialValues({
       'syncSecretKey': keyA,
     });
-    await SyncKeyring.storeSecretKey(keyB);
+    await _storeOverHeld(keyB);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
 
     // Case 4: another key staged by an earlier run and never written there:
@@ -436,13 +452,13 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({'syncSecretKeyPending': keyA});
     await PrefStore.shared.init();
     await PrefStore.shared.clear();
-    await SyncKeyring.storeSecretKey(keyB);
+    await _storeOverHeld(keyB);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
     expect(await SyncKeyring.pendingSecretKey(), isNull, reason: 'the staged key it replaced goes');
     // Written there under it (an epoch marked two-factor): it stays.
     FlutterSecureStorage.setMockInitialValues({'syncSecretKeyPending': keyA});
     await PrefStore.shared.set('sync_key_epochs', '{"2fa:account":1}');
-    await expectLater(SyncKeyring.storeSecretKey(keyB), throwsStateError);
+    await expectLater(_storeOverHeld(keyB), throwsStateError);
     expect(await SyncKeyring.pendingSecretKey(), keyA);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
   });
@@ -470,7 +486,7 @@ void main() {
       await pumpEventQueue();
       expect(answered, isFalse, reason: 'the slots are read once the import is in');
     };
-    await SyncKeyring.storeSecretKey(keyB);
+    await _storeOverHeld(keyB);
     expect(await asked, (keyB, null));
     expect(await SyncKeyring.pendingSecretKey(), isNull);
   });
@@ -632,3 +648,8 @@ final class _BlockingKeyFile implements SyncKeyFile {
   @override
   Future<bool> canCreate() => inner.canCreate();
 }
+
+/// [key] stored over whatever is held as it is called: what the person was
+/// shown.
+Future<void> _storeOverHeld(String key) async =>
+    SyncKeyring.storeSecretKey(key, replacing: await SecureStoreProps.syncSecretKey.read(limited: false));

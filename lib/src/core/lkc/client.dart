@@ -15,6 +15,7 @@ import 'package:fl_lib/src/core/store/secure.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
 import 'package:fl_lib/src/core/sync/log/keys.dart';
 import 'package:fl_lib/src/core/utils/platform/base.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -805,16 +806,15 @@ final class LkcClient {
         if (from is String && from.isNotEmpty && !sources.contains(from)) {
           sources.insert(0, from);
         }
-        final target = decoded['target'];
-        if (sources.isNotEmpty) {
-          return (
-            sources: sources,
-            target: target is String && target.isNotEmpty ? target : null,
-          );
-        }
+        final rawTarget = decoded['target'];
+        final target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
+        // A record, whatever it holds: never its text taken for a passphrase.
+        if (sources.isEmpty && target == null) return null;
+        return (sources: sources, target: target);
       }
     } on FormatException {
-      // Legacy plain-string record storing only the source passphrase.
+      // TODO: remove with the legacy plain-string record (only the source
+      // passphrase) once every install has written a JSON one.
     }
     return (sources: [raw], target: null);
   }
@@ -907,7 +907,7 @@ final class LkcClient {
     if (!sameAccount()) return;
     final pendingProp = _pendingAccountKeyPwdProp(uid);
     final record = await _readPendingPassphrase(pendingProp);
-    if (record == null || record.sources.isEmpty) return;
+    if (record == null) return;
     if (!sameAccount()) return;
     final storedPwd = targetPassphrase == null ? await SecureStoreProps.bakPwd.read(limited: false) : null;
     final newPwd = targetPassphrase ?? (storedPwd != null && storedPwd.isNotEmpty ? storedPwd : record.target);
@@ -915,16 +915,18 @@ final class LkcClient {
     if (!sameAccount()) return;
     if (newPwd == null || newPwd.isEmpty || secretKey == null || secretKey.isEmpty) return;
 
-    final candidates = <String>[...record.sources];
-    if (record.target case final prevTarget? when prevTarget != newPwd && !candidates.contains(prevTarget)) {
-      candidates.add(prevTarget);
-    }
-    if (candidates.length == 1 && candidates.first == newPwd) {
+    // What the file may be sealed with, a target set before (the password
+    // here changed since) too: none but the new one, nothing to change.
+    final candidates = <String>[
+      for (final c in {...record.sources, ?record.target})
+        if (c.isNotEmpty && c != newPwd) c,
+    ];
+    if (candidates.isEmpty) {
       await pendingProp.write(null, limited: false);
       return;
     }
     // Persist intended target alongside source candidates before resealing.
-    if (record.target != newPwd || candidates.length != record.sources.length) {
+    if (record.target != newPwd || !listEquals(candidates, record.sources)) {
       await _writePendingPassphrase(pendingProp, sources: candidates, target: newPwd);
     }
 
