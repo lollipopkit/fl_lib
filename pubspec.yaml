@@ -51,7 +51,7 @@ dependencies:
   pointycastle: ^4.0.0
   pretty_qr_code: ^3.3.0
   # age encryption (`AgeCryptor`): the Rust `age` crate, built by its hook.
-  rage: ^0.1.1
+  rage: ^0.1.2
   re_editor:
     git:
       url: https://github.com/lollipopkit/re-editor
