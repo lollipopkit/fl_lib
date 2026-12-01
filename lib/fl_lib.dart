@@ -70,6 +70,7 @@ export 'src/core/utils/markdown.dart';
 export 'src/core/utils/platform/arch.dart';
 export 'src/core/utils/platform/auth.dart';
 export 'src/core/utils/platform/base.dart';
+export 'src/core/utils/platform/system_bars.dart';
 export 'src/core/utils/platform/path.dart';
 export 'src/core/utils/responsive.dart';
 export 'src/core/utils/ui.dart';
@@ -151,7 +152,6 @@ export 'src/view/page/image.dart';
 export 'src/view/page/intro.dart';
 export 'src/view/page/lkc.dart';
 export 'src/view/page/local_auth.dart';
-export 'src/view/page/scan.dart';
 export 'src/view/page/search.dart';
 
 // --- Widgets ---
