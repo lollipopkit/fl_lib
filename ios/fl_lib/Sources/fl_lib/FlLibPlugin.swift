@@ -82,6 +82,9 @@ private final class BarProbe: UIView {
 
   /// Each watched edge's bar area as [left, top, width, height] in points.
   func bars() -> [String: [Double]] {
+    // `.bar` is in the iOS 27.1 SDK, which `#available` cannot stand in for:
+    // built with an earlier one (Xcode 27.0 is Swift 6.4.0), there are none.
+    #if compiler(>=6.4.1)
     guard #available(iOS 27.1, *), !bounds.isEmpty else { return [:] }
     let edges: [String: UIRectEdge] = ["left": .left, "top": .top, "right": .right, "bottom": .bottom]
     var out: [String: [Double]] = [:]
@@ -94,6 +97,9 @@ private final class BarProbe: UIView {
       out[name] = rect
     }
     return out
+    #else
+    return [:]
+    #endif
   }
 
   private func report() {
