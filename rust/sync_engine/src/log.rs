@@ -36,10 +36,23 @@ pub trait LogTransport: BlobStore {
     /// snapshot pending.
     fn flush_committed_snapshot(&self, log: Option<String>, seq: i64, body: Vec<u8>) -> impl Future<Output = Result<(bool, Option<String>)>> + Send {
         async move {
-            match self.put_snapshot(log.clone().unwrap_or_default(), seq, body).await {
-                Ok(written) => Ok((written, log)),
-                Err(Error::SnapshotPersistFailed { detail, .. }) => Err(Error::Host(detail)),
-                Err(e) => Err(e),
+            let expected_log = match log {
+                Some(log) => match self.put_snapshot(log.clone(), seq, body.clone()).await {
+                    Ok(true) => return Ok((true, Some(log))),
+                    Ok(false) => Some(log),
+                    Err(Error::SnapshotPersistFailed { detail, .. }) => return Err(Error::Host(detail)),
+                    Err(e) => return Err(e),
+                },
+                None => None,
+            };
+            match self.snapshot().await? {
+                Some(snap) if snap.seq == seq && snap.body == body && expected_log.as_deref().is_none_or(|l| l == snap.log) => {
+                    if self.signs_blobs() && !snap.signed {
+                        return Err(Error::Untrusted(format!("snapshot seq {seq}: server stripped signature")));
+                    }
+                    Ok((true, Some(snap.log)))
+                }
+                _ => Ok((false, None)),
             }
         }
     }

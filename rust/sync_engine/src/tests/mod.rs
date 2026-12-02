@@ -285,9 +285,8 @@ impl LogTransport for MemLog {
 
     async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
         let mut s = self.lock();
-        // As homebase checks a snapshot's signature: for the log it is of.
         if log != s.log {
-            return Err(Error::Refused("sync_signature".into()));
+            return Ok(false);
         }
         if s.snapshot.as_ref().is_some_and(|(at, _)| *at >= seq) {
             return Ok(false);

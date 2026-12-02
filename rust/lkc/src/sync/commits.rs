@@ -52,7 +52,7 @@ impl<S: Store> SyncClient<S> {
         if seq <= 0 {
             return Err(Error::new(Kind::Invalid, format!("invalid committed snapshot seq {seq}")));
         }
-        let commit_key = (seq, *blake3::hash(body).as_bytes());
+        let digest = *blake3::hash(body).as_bytes();
         for _ in 0..MAX_CACHE_FLUSH_RETRIES {
             let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
                 return Err(Error::new(Kind::SignedOut, "personal signing auth detached before snapshot watermark flush"));
@@ -63,8 +63,8 @@ impl<S: Store> SyncClient<S> {
             let current_log = auth.signed_log_id(&self.app).await;
             enum FlushAction {
                 Direct(String),
-                /// The entry, its ETag and the session it was kept under.
-                Reconcile(u64, String, u64),
+                /// The entry's key, id, ETag, session, and expected log (when known).
+                Reconcile(SnapshotCommitKey, u64, String, u64, Option<String>),
                 Missing,
             }
             let action = {
@@ -72,13 +72,46 @@ impl<S: Store> SyncClient<S> {
                 if slot.generation == auth_gen && slot.auth.is_some() {
                     let guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.generation == auth_gen {
-                        match guard.snapshots.get(&commit_key) {
-                            Some((_, SnapshotLogBinding::Confirmed(k), _)) => FlushAction::Direct(k.clone()),
-                            Some((id, SnapshotLogBinding::Assumed(_) | SnapshotLogBinding::Unknown, etag)) => match guard.session {
-                                Some(session) => FlushAction::Reconcile(*id, etag.clone(), session),
+                        let matched = match log {
+                            Some(target_log) => {
+                                let key = (target_log.to_string(), seq, digest);
+                                guard.snapshots.get(&key).map(|entry| (key, entry))
+                            }
+                            None => {
+                                let mut iter = guard
+                                    .snapshots
+                                    .iter()
+                                    .filter(|((_, s, d), _)| *s == seq && *d == digest)
+                                    .map(|(k, v)| (k.clone(), v));
+                                match (iter.next(), iter.next()) {
+                                    (Some(one), None) => Some(one),
+                                    _ => None,
+                                }
+                            }
+                        };
+                        match matched {
+                            Some((_, (_, SnapshotLogBinding::Confirmed(k), _))) if log.is_none_or(|l| l == k) => {
+                                FlushAction::Direct(k.clone())
+                            }
+                            Some((key, (id, SnapshotLogBinding::Assumed(k), etag))) if log.is_none_or(|l| l == k) => {
+                                match guard.session {
+                                    Some(session) => {
+                                        let expected = log.map(str::to_string).or_else(|| Some(k.clone()));
+                                        FlushAction::Reconcile(key, *id, etag.clone(), session, expected)
+                                    }
+                                    None => FlushAction::Missing,
+                                }
+                            }
+                            Some((key, (id, SnapshotLogBinding::Unknown, etag))) => match guard.session {
+                                Some(session) => {
+                                    let expected = log
+                                        .map(str::to_string)
+                                        .or_else(|| (!key.0.is_empty()).then(|| key.0.clone()));
+                                    FlushAction::Reconcile(key, *id, etag.clone(), session, expected)
+                                }
                                 None => FlushAction::Missing,
                             },
-                            None => FlushAction::Missing,
+                            _ => FlushAction::Missing,
                         }
                     } else {
                         continue;
@@ -92,8 +125,19 @@ impl<S: Store> SyncClient<S> {
                     let compatible = self.flush_committed_snapshot(expected_user, Some(&resolved_log), seq).await?;
                     return Ok((compatible, compatible.then_some(resolved_log)));
                 }
-                FlushAction::Reconcile(entry_id, expected_etag, session) => {
-                    match self.reconcile_snapshot_commit(&auth, auth_gen, session, log, commit_key, entry_id, &expected_etag).await? {
+                FlushAction::Reconcile(commit_key, entry_id, expected_etag, session, expected_log) => {
+                    match self
+                        .reconcile_snapshot_commit(
+                            &auth,
+                            auth_gen,
+                            session,
+                            expected_log.as_deref(),
+                            commit_key.clone(),
+                            entry_id,
+                            &expected_etag,
+                        )
+                        .await?
+                    {
                         ReconciledSnapshot::Hit(_, resolved_log) => return Ok((true, Some(resolved_log))),
                         ReconciledSnapshot::Conflicted => return Ok((false, None)),
                         ReconciledSnapshot::Replaced(_) => continue,
@@ -121,7 +165,7 @@ impl<S: Store> SyncClient<S> {
                             let compatible = self.flush_committed_snapshot(expected_user, Some(target_log), seq).await?;
                             return Ok((compatible, compatible.then(|| target_log.to_string())));
                         }
-                        _ => match self.reconcile_detached_snapshot(&auth, auth_gen, commit_key).await? {
+                        _ => match self.reconcile_detached_snapshot(&auth, auth_gen, log, seq, &digest).await? {
                             DetachedReconcile::Recovered(resolved_log) => return Ok((true, Some(resolved_log))),
                             DetachedReconcile::Conflicted => return Ok((false, None)),
                             DetachedReconcile::Gone => {
@@ -140,9 +184,10 @@ impl<S: Store> SyncClient<S> {
         &self,
         auth: &PersonalAuth,
         auth_gen: u64,
-        commit_key: (i64, [u8; 32]),
+        log: Option<&str>,
+        seq: i64,
+        expected_digest: &[u8; 32],
     ) -> Result<DetachedReconcile, Error> {
-        let (seq, ref expected_digest) = commit_key;
         let mut digest = [0u8; 32];
         let mut found = None;
         let fetched = self
@@ -157,7 +202,7 @@ impl<S: Store> SyncClient<S> {
                 let Some(snap) = found else {
                     return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
                 };
-                let same_snapshot = snap.seq == seq && &digest == expected_digest;
+                let same_snapshot = snap.seq == seq && &digest == expected_digest && log.is_none_or(|l| l == snap.log);
                 if snap.signed.is_none() {
                     if same_snapshot {
                         return Err(Error::new(
@@ -246,15 +291,15 @@ impl<S: Store> SyncClient<S> {
                     guard.snapshots.remove(&key);
                 }
             }
-            Settle::Covered(log, seq) => guard.snapshots.retain(|(entry_seq, _), (_, binding, _)| {
+            Settle::Covered(log, seq) => guard.snapshots.retain(|(entry_log, entry_seq, _), (_, binding, _)| {
                 if *entry_seq > seq {
                     return true;
                 }
                 match (log.as_deref(), binding) {
                     (Some(l), SnapshotLogBinding::Confirmed(k) | SnapshotLogBinding::Assumed(k)) => k != l,
-                    (Some(_), SnapshotLogBinding::Unknown) => true,
+                    (Some(l), SnapshotLogBinding::Unknown) => entry_log != l,
                     (None, SnapshotLogBinding::Confirmed(_) | SnapshotLogBinding::Assumed(_)) => true,
-                    (None, SnapshotLogBinding::Unknown) => false,
+                    (None, SnapshotLogBinding::Unknown) => !entry_log.is_empty(),
                 }
             }),
         }

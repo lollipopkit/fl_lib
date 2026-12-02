@@ -25,7 +25,7 @@ impl<S: Store> SyncClient<S> {
         self.receipts_for(auth_gen, session);
         let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
-        let commit_key = (seq, *blake3::hash(&body).as_bytes());
+        let commit_key = (log.to_string(), seq, *blake3::hash(&body).as_bytes());
         let mut expected_id = {
             let guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
             (guard.generation == auth_gen)
@@ -76,7 +76,7 @@ impl<S: Store> SyncClient<S> {
                                         Some((_, SnapshotLogBinding::Assumed(k), _)) => {
                                             if current_log.as_deref() == Some(k.as_str()) {
                                                 let etag = guard.snapshots.get(&commit_key).expect("entry present").2.clone();
-                                                guard.recovered_snapshot(commit_key, entry_id, &etag);
+                                                guard.recovered_snapshot(commit_key.clone(), entry_id, &etag);
                                                 CacheCheck::Hit(etag)
                                             } else {
                                                 let etag = guard.snapshots.get(&commit_key).expect("entry present").2.clone();
@@ -149,7 +149,7 @@ impl<S: Store> SyncClient<S> {
                                         match guard.snapshots.get(&commit_key) {
                                             Some((cur_id, _, _)) if *cur_id == entry_id => {
                                                 if compatible {
-                                                    guard.recovered_snapshot(commit_key, entry_id, &etag);
+                                                    guard.recovered_snapshot(commit_key.clone(), entry_id, &etag);
                                                     return Ok(etag);
                                                 }
                                                 guard.snapshots.remove(&commit_key);
@@ -168,7 +168,7 @@ impl<S: Store> SyncClient<S> {
                             CacheCheck::NeedReconcile(expected_etag) => {
                                 self.ensure_personal_gen(auth_gen)?;
                                 match self
-                                    .reconcile_snapshot_commit(&auth, auth_gen, session, Some(log), commit_key, entry_id, &expected_etag)
+                                    .reconcile_snapshot_commit(&auth, auth_gen, session, Some(log), commit_key.clone(), entry_id, &expected_etag)
                                     .await?
                                 {
                                     ReconciledSnapshot::Hit(etag, _) => return Ok(etag),
@@ -200,6 +200,12 @@ impl<S: Store> SyncClient<S> {
                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                                     if guard.generation == auth_gen {
                                         match guard.snapshots.get(&commit_key) {
+                                            Some((cur_id, SnapshotLogBinding::Confirmed(k) | SnapshotLogBinding::Assumed(k), _))
+                                                if *cur_id == entry_id && k != log =>
+                                            {
+                                                guard.snapshots.remove(&commit_key);
+                                                None
+                                            }
                                             Some((cur_id, SnapshotLogBinding::Confirmed(k), _))
                                                 if *cur_id == entry_id && guard.observed_log.as_deref().is_some_and(|o| o != k) =>
                                             {
@@ -235,7 +241,7 @@ impl<S: Store> SyncClient<S> {
         auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
         self.ensure_personal_gen(auth_gen)?;
         if let Some(entry_id) = gone_entry
-            && !self.settle_committed_snapshots(auth_gen, Settle::Entry(commit_key, entry_id))
+            && !self.settle_committed_snapshots(auth_gen, Settle::Entry(commit_key.clone(), entry_id))
         {
             return Err(Error::new(Kind::SignedOut, "personal signing auth changed during write"));
         }
@@ -309,11 +315,12 @@ impl<S: Store> SyncClient<S> {
         auth_gen: u64,
         session: u64,
         log: Option<&str>,
-        commit_key: (i64, [u8; 32]),
+        commit_key: SnapshotCommitKey,
         entry_id: u64,
         expected_etag: &str,
     ) -> Result<ReconciledSnapshot, Error> {
-        let (seq, ref expected_digest) = commit_key;
+        let seq = commit_key.1;
+        let expected_digest = commit_key.2;
         let mut digest = [0u8; 32];
         let mut found = None;
         // Asked under the write's session, and answered while it still is:
@@ -353,7 +360,7 @@ impl<S: Store> SyncClient<S> {
                 };
                 let same_snapshot = remote_etag == expected_etag
                     && snap.seq == seq
-                    && &digest == expected_digest
+                    && digest == expected_digest
                     && log.is_none_or(|l| l == snap.log);
                 let verified = auth
                     .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer(auth_gen))

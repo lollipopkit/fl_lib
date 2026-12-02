@@ -19,14 +19,14 @@ abstract final class LkcAccountKeyStore {
   static final _changes = <String, Future<void>>{};
 
   /// Per account: how many key creations are under way here, and how many
-  /// ever began.
+  /// creation start/end events have occurred.
   static final _creating = <String, int>{};
-  static final _creationsBegun = <String, int>{};
+  static final _creationEvents = <String, int>{};
 
   /// [make], which may make [uid]'s key file: a passphrase record is kept
   /// while it runs ([creationsSince]).
   static Future<T> creating<T>(String uid, Future<T> Function() make) async {
-    _creationsBegun[uid] = (_creationsBegun[uid] ?? 0) + 1;
+    _creationEvents[uid] = (_creationEvents[uid] ?? 0) + 1;
     _creating[uid] = (_creating[uid] ?? 0) + 1;
     try {
       return await make();
@@ -37,14 +37,17 @@ abstract final class LkcAccountKeyStore {
       } else {
         _creating[uid] = left;
       }
+      // Also advance on completion so a creation already in flight at `mark`
+      // that finishes before `creationsSince` is still detected.
+      _creationEvents[uid] = (_creationEvents[uid] ?? 0) + 1;
     }
   }
 
   /// A mark of [uid]'s creations so far, for [creationsSince].
-  static int creationsMark(String uid) => _creationsBegun[uid] ?? 0;
+  static int creationsMark(String uid) => _creationEvents[uid] ?? 0;
 
-  /// Whether a creation of [uid]'s key file is under way, or began after
-  /// [mark]: a file found missing before may be there now.
+  /// Whether a creation of [uid]'s key file is under way, or started or
+  /// finished after [mark]: a file found missing before may be there now.
   static bool creationsSince(String uid, int mark) => _creating.containsKey(uid) || creationsMark(uid) != mark;
 
   static Future<T> _serial<T>(String uid, Future<T> Function() f) {

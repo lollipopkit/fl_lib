@@ -202,19 +202,22 @@ async fn flush_committed_snapshot_with_none_log_preserves_other_log_entries() {
     let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper));
     sync.set_personal(Some(auth));
 
-    let k_confirmed = (3i64, [1u8; 32]);
-    let k_assumed = (4i64, [2u8; 32]);
-    let k_unknown = (5i64, [3u8; 32]);
+    let k_confirmed = ("other-log".into(), 3i64, [1u8; 32]);
+    let k_assumed = ("other-log".into(), 4i64, [2u8; 32]);
+    let k_unknown_named = ("other-log".into(), 5i64, [4u8; 32]);
+    let k_unknown = (String::new(), 5i64, [3u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
         // Kept under the session signed in, as a write keeps them.
         guard.session = sync.session().identity();
         let c1 = guard.next_id();
-        guard.snapshots.insert(k_confirmed, (c1, SnapshotLogBinding::Confirmed("other-log".into()), "e-conf".into()));
+        guard.snapshots.insert(k_confirmed.clone(), (c1, SnapshotLogBinding::Confirmed("other-log".into()), "e-conf".into()));
         let c2 = guard.next_id();
-        guard.snapshots.insert(k_assumed, (c2, SnapshotLogBinding::Assumed("other-log".into()), "e-assm".into()));
+        guard.snapshots.insert(k_assumed.clone(), (c2, SnapshotLogBinding::Assumed("other-log".into()), "e-assm".into()));
         let c3 = guard.next_id();
-        guard.snapshots.insert(k_unknown, (c3, SnapshotLogBinding::Unknown, "e-unk".into()));
+        guard.snapshots.insert(k_unknown_named.clone(), (c3, SnapshotLogBinding::Unknown, "e-unk-named".into()));
+        let c4 = guard.next_id();
+        guard.snapshots.insert(k_unknown.clone(), (c4, SnapshotLogBinding::Unknown, "e-unk".into()));
     }
 
     // Mismatched `expected_user` MUST fail with `SignedOut` without mutating or cleaning up.
@@ -222,10 +225,20 @@ async fn flush_committed_snapshot_with_none_log_preserves_other_log_entries() {
     assert!(sync.pending_commits.lock().unwrap().snapshots.contains_key(&k_unknown));
 
     assert!(sync.flush_committed_snapshot("u1", None, 5).await.unwrap());
+    {
+        let guard = sync.pending_commits.lock().unwrap();
+        assert!(guard.snapshots.contains_key(&k_confirmed), "Confirmed entry for another log must be preserved");
+        assert!(guard.snapshots.contains_key(&k_assumed), "Assumed entry for another log must be preserved");
+        assert!(guard.snapshots.contains_key(&k_unknown_named), "Unknown entry carrying another log's key must be preserved");
+        assert!(!guard.snapshots.contains_key(&k_unknown));
+    }
+
+    // Flushing explicitly for `other-log` settles its named Unknown entry too.
+    assert!(sync.flush_committed_snapshot("u1", Some("other-log"), 5).await.unwrap());
     let guard = sync.pending_commits.lock().unwrap();
-    assert!(guard.snapshots.contains_key(&k_confirmed), "Confirmed entry for another log must be preserved");
-    assert!(guard.snapshots.contains_key(&k_assumed), "Assumed entry for another log must be preserved");
-    assert!(!guard.snapshots.contains_key(&k_unknown));
+    assert!(!guard.snapshots.contains_key(&k_confirmed));
+    assert!(!guard.snapshots.contains_key(&k_assumed));
+    assert!(!guard.snapshots.contains_key(&k_unknown_named));
 }
 
 #[tokio::test]
@@ -585,8 +598,8 @@ async fn a_malformed_410_keeps_pending_commits() {
 async fn a_404_settles_only_the_reconciled_snapshot_entry_once_its_marker_is_persisted() {
     let (_fake, sync) = homebase(|_| Response::status(404)).await;
     let body = b"snap-body";
-    let hit = (5i64, *blake3::hash(body).as_bytes());
-    let unrelated = [(3i64, [1u8; 32]), (4i64, [2u8; 32])];
+    let hit = (String::new(), 5i64, *blake3::hash(body).as_bytes());
+    let unrelated = [(String::new(), 3i64, [1u8; 32]), ("a1".into(), 4i64, [2u8; 32])];
     let attach = |hit_too: bool| {
         let keeper = TestKeeper::new();
         sync.set_personal(Some(Arc::new(PersonalAuth::new(AccountKey::generate("u1"), Default::default(), keeper.clone()))));
@@ -594,12 +607,12 @@ async fn a_404_settles_only_the_reconciled_snapshot_entry_once_its_marker_is_per
         // Kept under the session signed in, as a write keeps them.
         guard.session = sync.session().identity();
         let id = guard.next_id();
-        guard.snapshots.insert(unrelated[0], (id, SnapshotLogBinding::Unknown, "e3".into()));
+        guard.snapshots.insert(unrelated[0].clone(), (id, SnapshotLogBinding::Unknown, "e3".into()));
         let id = guard.next_id();
-        guard.snapshots.insert(unrelated[1], (id, SnapshotLogBinding::Assumed("a1".into()), "e4".into()));
+        guard.snapshots.insert(unrelated[1].clone(), (id, SnapshotLogBinding::Assumed("a1".into()), "e4".into()));
         if hit_too {
             let id = guard.next_id();
-            guard.snapshots.insert(hit, (id, SnapshotLogBinding::Unknown, "e5".into()));
+            guard.snapshots.insert(hit.clone(), (id, SnapshotLogBinding::Unknown, "e5".into()));
         }
         keeper
     };
@@ -644,16 +657,16 @@ async fn a_replaced_remote_snapshot_settles_the_checked_entry_only_after_verific
     let auth = Arc::new(PersonalAuth::new(key, Default::default(), keeper.clone()));
     sync.set_personal(Some(auth.clone()));
     let body = b"snap-body";
-    let hit = (5i64, *blake3::hash(body).as_bytes());
-    let unrelated = (3i64, [1u8; 32]);
+    let hit = (String::new(), 5i64, *blake3::hash(body).as_bytes());
+    let unrelated = (String::new(), 3i64, [1u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
         // Kept under the session signed in, as a write keeps them.
         guard.session = sync.session().identity();
         let id = guard.next_id();
-        guard.snapshots.insert(unrelated, (id, SnapshotLogBinding::Unknown, "e3".into()));
+        guard.snapshots.insert(unrelated.clone(), (id, SnapshotLogBinding::Unknown, "e3".into()));
         let id = guard.next_id();
-        guard.snapshots.insert(hit, (id, SnapshotLogBinding::Unknown, "e5".into()));
+        guard.snapshots.insert(hit.clone(), (id, SnapshotLogBinding::Unknown, "e5".into()));
     }
     let pending = |key: &SnapshotCommitKey| sync.pending_commits.lock().unwrap().snapshots.contains_key(key);
 
@@ -689,17 +702,17 @@ async fn a_cached_snapshot_on_another_log_than_the_observed_one_settles_nothing(
     let keeper = TestKeeper::new();
     let auth = Arc::new(PersonalAuth::new(key, Default::default(), keeper.clone()));
     sync.set_personal(Some(auth.clone()));
-    let hit = (5i64, *blake3::hash(body).as_bytes());
-    let confirmed = (3i64, [1u8; 32]);
+    let hit = (String::new(), 5i64, *blake3::hash(body).as_bytes());
+    let confirmed = ("a2".into(), 3i64, [1u8; 32]);
     {
         let mut guard = sync.pending_commits.lock().unwrap();
         // Kept under the session signed in, as a write keeps them.
         guard.session = sync.session().identity();
         guard.observed_log = Some("a2".into());
         let id = guard.next_id();
-        guard.snapshots.insert(confirmed, (id, SnapshotLogBinding::Confirmed("a2".into()), "e3".into()));
+        guard.snapshots.insert(confirmed.clone(), (id, SnapshotLogBinding::Confirmed("a2".into()), "e3".into()));
         let id = guard.next_id();
-        guard.snapshots.insert(hit, (id, SnapshotLogBinding::Unknown, "e5".into()));
+        guard.snapshots.insert(hit.clone(), (id, SnapshotLogBinding::Unknown, "e5".into()));
     }
 
     assert_eq!(sync.flush_committed_snapshot_bytes("u1", None, 5, body).await.unwrap(), (false, None));
@@ -839,16 +852,62 @@ async fn a_committed_snapshot_on_an_unknown_log_keeps_only_its_marker() {
 
 #[test]
 fn a_snapshot_one_retry_recovered_answers_the_others_until_another_log_is_seen() {
-    let key = (4i64, [7u8; 32]);
+    let key = ("1a0a".to_string(), 4i64, [7u8; 32]);
+    let other_log_key = ("1a0b".to_string(), 4i64, [7u8; 32]);
     let mut pending = PendingCommits::default();
     pending.observe("1a0a");
-    pending.snapshots.insert(key, (1, SnapshotLogBinding::Confirmed("1a0a".into()), "e4".into()));
-    pending.recovered_snapshot(key, 1, "e4");
+    pending.snapshots.insert(key.clone(), (1, SnapshotLogBinding::Confirmed("1a0a".into()), "e4".into()));
+    pending.recovered_snapshot(key.clone(), 1, "e4");
     assert!(pending.snapshots.is_empty());
     assert_eq!(pending.recovered_etag(&key, 1).as_deref(), Some("e4"), "a retry holding entry 1 takes its ETag");
+    assert_eq!(pending.recovered_etag(&other_log_key, 1), None, "a different log never takes another log's recovered ETag");
     assert_eq!(pending.recovered_etag(&key, 2), None, "not another entry's");
     pending.observe("1a0b");
     assert_eq!(pending.recovered_etag(&key, 1), None, "on another log a fresh write is due");
+}
+
+#[tokio::test]
+async fn snapshot_recovery_keys_isolate_different_logs_with_same_seq_and_body() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let pc = put_calls.clone();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("PUT", p) if p.ends_with("/snapshot") => {
+            let n = pc.fetch_add(1, Ordering::SeqCst) + 1;
+            Response::status(204)
+                .header("ETag", &format!("\"snap-{n}\""))
+                .header("Sync-Log", "a2")
+                .header("Sync-Seq", "5")
+        }
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    let auth = Arc::new(PersonalAuth::new(key, Default::default(), keeper));
+    sync.set_personal(Some(auth));
+
+    let body = b"identical-snapshot-body".to_vec();
+    let digest = *blake3::hash(&body).as_bytes();
+    let key_a1 = ("a1".to_string(), 5i64, digest);
+    {
+        let mut guard = sync.pending_commits.lock().unwrap();
+        guard.session = sync.session().identity();
+        let id = guard.next_id();
+        guard.snapshots.insert(key_a1.clone(), (id, SnapshotLogBinding::Confirmed("a1".into()), "etag-a1".into()));
+    }
+
+    // While a1 is observed, flushing for a2 must neither match a1's Confirmed entry nor drop it.
+    sync.pending_commits.lock().unwrap().observed_log = Some("a1".into());
+    assert_eq!(sync.flush_committed_snapshot_bytes("u1", Some("a2"), 5, &body).await.unwrap(), (false, None));
+    assert!(sync.pending_commits.lock().unwrap().snapshots.contains_key(&key_a1), "a1's receipt stays intact");
+
+    // Putting for a2 with the same seq and body must not return a1's ETag; it sends its own PUT.
+    let etag_a2 = sync.put_snapshot_bytes("a2", 5, body).await.unwrap();
+    assert_eq!(etag_a2, "snap-1");
+    assert_eq!(put_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

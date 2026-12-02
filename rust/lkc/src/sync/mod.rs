@@ -443,7 +443,7 @@ enum SnapshotLogBinding {
 type FileCommitKey = (String, Condition, [u8; 32], UploadMode);
 type FileCommitEntry = (u64, String, i64);
 type BatchCommitKey = (String, [u8; 32]);
-type SnapshotCommitKey = (i64, [u8; 32]);
+type SnapshotCommitKey = (String, i64, [u8; 32]);
 type SnapshotCommitEntry = (u64, SnapshotLogBinding, String);
 
 #[derive(Default)]
@@ -463,9 +463,9 @@ struct PendingCommits {
     /// local watermark persistence and could still insert a recovery entry.
     file_mutations: HashMap<String, FileMutationTracker>,
     batches: HashMap<BatchCommitKey, (u64, Appended)>,
-    /// Cached snapshot commits keyed by `(seq, digest)`, storing
+    /// Cached snapshot commits keyed by `(log, seq, digest)`, storing
     /// `(entry_id, log_binding, etag)` so a confirmed log replacement invalidates
-    /// stale entries while an unknown log is reconciled before reuse or removal.
+    /// stale entries while entries for different logs never collide.
     snapshots: HashMap<SnapshotCommitKey, SnapshotCommitEntry>,
     /// Snapshot entries a retry recovered, `(entry_id, etag)`: another retry
     /// holding the same entry answers that ETag instead of sending the PUT
@@ -530,10 +530,11 @@ impl PendingCommits {
     }
 
     /// Takes snapshot entry [entry_id] at [key] as recovered at [etag],
-    /// keeping that for the retries holding it; earlier snapshots' go.
+    /// keeping that for the retries holding it; earlier snapshots of the same
+    /// log go.
     fn recovered_snapshot(&mut self, key: SnapshotCommitKey, entry_id: u64, etag: &str) {
         self.snapshots.remove(&key);
-        self.recovered_snapshots.retain(|(seq, _), _| *seq >= key.0);
+        self.recovered_snapshots.retain(|(log, seq, _), _| log != &key.0 || *seq >= key.1);
         self.recovered_snapshots.insert(key, (entry_id, etag.to_string()));
     }
 

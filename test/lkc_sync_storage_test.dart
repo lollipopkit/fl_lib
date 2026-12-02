@@ -1074,6 +1074,28 @@ void main() {
     await const SecureProp('lkcAccountKey.u1').write(null, limited: false);
     expect(await clientFor().ensurePersonalAuth('test'), isTrue);
   });
+
+  test('creationsSince detects a creation already in flight at mark that finishes before check', () async {
+    const uid = 'u-creation-race';
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    final creation = LkcAccountKeyStore.creating(uid, () async {
+      started.complete();
+      await finish.future;
+    });
+    await started.future;
+    final mark = LkcAccountKeyStore.creationsMark(uid);
+    expect(LkcAccountKeyStore.creationsSince(uid, mark), isTrue);
+
+    finish.complete();
+    await creation;
+    // Even after creation finishes and `_creating` is empty, `creationsSince`
+    // must stay true for the mark taken while creation was in flight.
+    expect(LkcAccountKeyStore.creationsSince(uid, mark), isTrue);
+
+    final after = LkcAccountKeyStore.creationsMark(uid);
+    expect(LkcAccountKeyStore.creationsSince(uid, after), isFalse);
+  });
 }
 
 /// Waits for the fixture's [arrived], failing with [what] when [op] ends

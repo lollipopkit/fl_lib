@@ -1035,6 +1035,7 @@ final class LkcClient {
       // never on an ambiguous `wrongPassphrase` mismatch.
       if (!sameAccount()) return;
       try {
+        final creationsBeforeFetch = LkcAccountKeyStore.creationsMark(uid);
         final fetched = await t.fetchAccountKey(
           passphrase: newPwd,
           secretKey: secretKey,
@@ -1042,7 +1043,9 @@ final class LkcClient {
         );
         if (!sameAccount()) return;
         if (fetched == null) {
-          await pendingProp.write(null, limited: false);
+          if (!LkcAccountKeyStore.creationsSince(uid, creationsBeforeFetch)) {
+            await pendingProp.write(null, limited: false);
+          }
         } else if (fetched.twoFactor()) {
           await markAccountKey2fa(uid);
           if (!sameAccount()) return;

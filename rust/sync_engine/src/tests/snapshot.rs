@@ -904,3 +904,155 @@ async fn an_unsigned_batch_blob_on_a_store_that_signs_nothing_needs_no_snapshot(
     log.pull().await.unwrap();
     assert_eq!(reader.host.value("servers", "pre"), Some(big));
 }
+
+/// Transport inheriting the default `flush_committed_snapshot` whose first
+/// `put_snapshot` fails local persistence after committing.
+struct PersistFailOnceLog {
+    inner: Arc<MemLog>,
+    fail_once: AtomicBool,
+    reported_log: Option<String>,
+}
+
+impl BlobStore for PersistFailOnceLog {
+    async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+        self.inner.put_blob(name, body).await
+    }
+    async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+        self.inner.get_blob(name).await
+    }
+    async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+        self.inner.blobs(prefix).await
+    }
+    async fn delete_blob(&self, name: String) -> Result<()> {
+        self.inner.delete_blob(name).await
+    }
+}
+
+impl LogTransport for PersistFailOnceLog {
+    async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+        self.inner.append(key, body).await
+    }
+    async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+        self.inner.read(after, log).await
+    }
+    async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+        let written = self.inner.put_snapshot(log, seq, body).await?;
+        if written && self.fail_once.swap(false, Ordering::SeqCst) {
+            return Err(Error::SnapshotPersistFailed {
+                log: self.reported_log.clone(),
+                seq,
+                detail: "persist failed".into(),
+            });
+        }
+        Ok(written)
+    }
+    async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+        self.inner.snapshot().await
+    }
+}
+
+#[tokio::test]
+async fn default_flush_committed_snapshot_settles_replaced_log_and_continues_sync() {
+    let file = Arc::new(MemKeyFile::default());
+    let inner = MemLog::new();
+    inner.lock().compact_after = 1;
+    let transport = Arc::new(PersistFailOnceLog {
+        inner: inner.clone(),
+        fail_once: AtomicBool::new(true),
+        reported_log: Some("log-1".into()),
+    });
+    let dev = Device::new("pw");
+    dev.host.edit("servers", "a", Some(json!({"name": "a"})));
+    let sync = LogSync::new(dev.host.clone(), transport, dev.key(&file).await.unwrap());
+    // Snapshot commits on log-1 but local persistence fails -> pending_snapshot set.
+    let err = sync.sync().await.unwrap_err();
+    assert!(matches!(err, Error::Host(_)));
+
+    // Log is replaced before the next sync.
+    {
+        let mut s = inner.lock();
+        s.log = "log-2".into();
+        s.batches.clear();
+        s.dropped = 0;
+        s.snapshot = None;
+    }
+    let other = Device::new("pw");
+    other.host.edit("servers", "b", Some(json!({"name": "b"})));
+    other.log(&inner, &file).await.sync().await.unwrap();
+
+    // Default flush_committed_snapshot receives Ok(false) for log-1, clears
+    // pending_snapshot, and sync reads log-2 cleanly.
+    sync.sync().await.unwrap();
+    assert_eq!(dev.host.value("servers", "b"), Some(json!({"name": "b"})));
+}
+
+#[tokio::test]
+async fn default_flush_committed_snapshot_with_none_log_reconciles_against_remote_snapshot() {
+    let inner = MemLog::new();
+    let body = b"snap-bytes".to_vec();
+    assert!(inner.put_snapshot("log-1".into(), 3, body.clone()).await.unwrap());
+    // Same-log flush when the committed snapshot is already at remote preserves `written = true` for blob sweep.
+    assert_eq!(
+        inner.flush_committed_snapshot(Some("log-1".into()), 3, body.clone()).await.unwrap(),
+        (true, Some("log-1".into()))
+    );
+    // None-log flush resolves the remote log from `snapshot()`.
+    assert_eq!(
+        inner.flush_committed_snapshot(None, 3, body.clone()).await.unwrap(),
+        (true, Some("log-1".into()))
+    );
+    // After the log is replaced, both Some and None flushes settle as final without error.
+    {
+        let mut s = inner.lock();
+        s.log = "log-2".into();
+        s.snapshot = None;
+    }
+    assert_eq!(inner.flush_committed_snapshot(Some("log-1".into()), 3, body.clone()).await.unwrap(), (false, None));
+    assert_eq!(inner.flush_committed_snapshot(None, 3, body).await.unwrap(), (false, None));
+}
+
+#[tokio::test]
+async fn default_flush_committed_snapshot_rejects_stripped_signature_when_signing_blobs() {
+    struct SignedMemLog(Arc<MemLog>);
+    impl BlobStore for SignedMemLog {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.0.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.0.get_blob(name).await
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.0.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.0.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SignedMemLog {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.0.append(key, body).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.0.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.0.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            // Returns `signed: false` to simulate a stripped signature.
+            self.0.snapshot().await
+        }
+    }
+
+    let inner = MemLog::new();
+    let body = b"snap-bytes".to_vec();
+    assert!(inner.put_snapshot("log-1".into(), 3, body.clone()).await.unwrap());
+    let signed = SignedMemLog(inner);
+    let err = signed.flush_committed_snapshot(None, 3, body.clone()).await.unwrap_err();
+    assert!(matches!(err, Error::Untrusted(_)), "expected Untrusted, got {err:?}");
+    let err = signed.flush_committed_snapshot(Some("log-1".into()), 3, body).await.unwrap_err();
+    assert!(matches!(err, Error::Untrusted(_)), "expected Untrusted, got {err:?}");
+}
