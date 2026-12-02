@@ -240,6 +240,12 @@ impl SyncLogEngine {
         Ok(on_log!(self, s => { let key = key.clone(); s.rotate(async move { key.rotate().await }).await })?)
     }
 
+    /// Syncs local records and writes a fresh snapshot under the current key
+    /// so any older unreadable log history is superseded.
+    pub async fn compact(&self) -> R<()> {
+        Ok(on_log!(self, s => s.compact().await)?)
+    }
+
     /// Whether the last read stopped at a newer build's batch.
     #[frb(sync)]
     pub fn too_new(&self) -> bool {
@@ -272,6 +278,12 @@ impl SyncSegmentEngine {
     /// Reads what other devices wrote, then writes what this one has.
     pub async fn run(&self) -> R<()> {
         Ok(self.0.sync().await?)
+    }
+
+    /// Syncs and writes this device's snapshot immediately so any segment
+    /// numbering gap after a remote reset is closed for joining devices.
+    pub async fn compact(&self) -> R<()> {
+        Ok(self.0.compact().await?)
     }
 
     pub async fn reset(&self) -> R<()> {

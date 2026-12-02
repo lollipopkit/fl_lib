@@ -143,6 +143,20 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         Ok(())
     }
 
+    /// Syncs and writes this device's snapshot immediately, closing any
+    /// segment numbering gap after a remote reset where `seg.n` stays monotonic.
+    pub async fn compact(&self) -> Result<()> {
+        let run = self.core.run().await?;
+        self.core.begin_read();
+        let listed = Listing::of(self.files.blobs(String::new()).await?);
+        let read = self.read(&run, &listed).await;
+        let read = self.core.reading(&run, read).await;
+        self.push(&run, &listed).await?;
+        read?;
+        self.write_snapshot(&run).await?;
+        Ok(())
+    }
+
     /// [forget], after the run going on.
     pub async fn reset(&self) -> Result<()> {
         let _run = self.core.run().await?;

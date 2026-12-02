@@ -67,6 +67,16 @@ const PARTIAL: &str = "partial";
 /// blob it names may have been swept meanwhile.
 const UNANSWERED_MAX_MS: i64 = 12 * 3600 * 1000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapWritten {
+    /// This device's snapshot was accepted by the server.
+    Written,
+    /// Another snapshot at or past `cursor` was already there (`sync_snapshot_stale`).
+    AlreadyCovered,
+    /// No snapshot could be written (`cursor == 0` or an unread local record).
+    Skipped,
+}
+
 #[derive(Clone)]
 struct Batch {
     key: String,
@@ -135,15 +145,37 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let run = self.core.run().await?;
         self.pull_in(&run).await?;
         rekey.await?;
-        // A snapshot goes past the last one: a batch makes room for it.
-        let body = self.core.seal.seal(&engine::encode(&[], Map::new())?)?;
-        let last = self.core.get_hlc(SENT).await?;
-        self.append(&run, Batch { key: engine::new_key(), body, last }).await?;
+        self.append_and_snapshot(&run).await
+    }
+
+    /// Syncs local records and writes a fresh snapshot at the new head under
+    /// the current key, superseding any older unreadable log history after a
+    /// remote reset.
+    pub async fn compact(&self) -> Result<()> {
+        let run = self.core.run().await?;
         self.pull_in(&run).await?;
-        if !self.write_snapshot(&run).await? {
-            return Err(Error::Host("no snapshot written".into()));
+        self.push(&run).await?;
+        self.append_and_snapshot(&run).await
+    }
+
+    /// Advances the log past any previous snapshot and lands a snapshot sealed
+    /// with this device's current key, retrying briefly if another device
+    /// compacted concurrently.
+    async fn append_and_snapshot(&self, run: &Run<'_>) -> Result<()> {
+        for _ in 0..3 {
+            // A snapshot goes past the last one: an empty batch advances head
+            // even when this device had no local records to push.
+            let body = self.core.seal.seal(&engine::encode(&[], Map::new())?)?;
+            let last = self.core.get_hlc(SENT).await?;
+            self.append(run, Batch { key: engine::new_key(), body, last }).await?;
+            self.pull_in(run).await?;
+            match self.write_snapshot(run).await? {
+                SnapWritten::Written => return Ok(()),
+                SnapWritten::AlreadyCovered => continue,
+                SnapWritten::Skipped => return Err(Error::Host("no snapshot written".into())),
+            }
         }
-        Ok(())
+        Err(Error::Host("snapshot stayed stale after retries".into()))
     }
 
     async fn pull_in(&self, run: &Run<'_>) -> Result<()> {
@@ -258,7 +290,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             let appended = match self.transport.append(batch.key.clone(), batch.body.clone()).await {
                 Err(Error::LogFull) if !compacted => {
                     self.pull_in(run).await?;
-                    if !self.write_snapshot(run).await? {
+                    if self.write_snapshot(run).await? == SnapWritten::Skipped {
                         return Err(Error::LogFull);
                     }
                     compacted = true;
@@ -283,25 +315,25 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         }
     }
 
-    /// Writes a snapshot at the cursor; whether one is there now.
-    async fn write_snapshot(&self, run: &Run<'_>) -> Result<bool> {
+    /// Writes a snapshot at the cursor.
+    async fn write_snapshot(&self, run: &Run<'_>) -> Result<SnapWritten> {
         let core = &self.core;
         let cursor = core.get_int(CURSOR).await?;
         if cursor == 0 {
-            return Ok(false);
+            return Ok(SnapWritten::Skipped);
         }
         let Some(ops) = core.snapshot_ops(run).await? else {
             core.host.warn("Sync snapshot left: a record could not be read".into());
-            return Ok(false);
+            return Ok(SnapWritten::Skipped);
         };
         let body = core.seal.seal(&engine::encode(&ops, Map::new())?)?;
         if !self.transport.put_snapshot(cursor, body).await? {
             core.host.warn(format!("Sync snapshot at {cursor}: another is there already"));
-            return Ok(true);
+            return Ok(SnapWritten::AlreadyCovered);
         }
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, T, S>::blob_of(&op.d).map(str::to_string)).collect();
         core.sweep_blobs(named).await;
-        Ok(true)
+        Ok(SnapWritten::Written)
     }
 
     /// Forgets the log: the next sync reads it from its start and joins it

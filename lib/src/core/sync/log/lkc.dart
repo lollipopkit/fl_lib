@@ -34,7 +34,13 @@ final class LkcLogSync {
   static const _debounce = Duration(milliseconds: 500);
 
   Future<SyncLogEngine>? _opening;
+  Future<void>? _activeRun;
   Timer? _soon;
+  var _generation = 0;
+  var _resetting = false;
+
+  /// Whether a local or remote reset is currently in progress.
+  bool get resetting => _resetting;
 
   /// The account whose key was read last.
   String? _account;
@@ -58,14 +64,14 @@ final class LkcLogSync {
 
   void init() {
     SyncRecorder.onLocal.add(() {
-      if (!_wanted) return;
+      if (_resetting || !_wanted) return;
       _soon?.cancel();
       _soon = Timer(_debounce, () => unawaited(sync()));
     });
     // A category carried or not: the log is read again from its start, and
     // everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (!SqliteDb.isOpen) return;
+      if (_resetting || !SqliteDb.isOpen) return;
       final opening = _opening;
       if (opening == null) {
         unawaited(SyncLogEngine.forget(host: _host.call));
@@ -80,8 +86,9 @@ final class LkcLogSync {
     client.user.addListener(() {
       final now = client.user.value?.id;
       if (now == user) return;
+      final prevUser = user;
       user = now;
-      final was = _account;
+      final was = _account ?? prevUser;
       if (was != null && was != now) unawaited(SyncKeyring.forget(was));
       reset();
       unawaited(sync());
@@ -89,6 +96,7 @@ final class LkcLogSync {
     // Not only on the event stream connecting: a device whose network keeps
     // it from listening still sends what was edited while sync was off.
     enabled.addListener(() {
+      if (_resetting) return;
       if (!enabled.value) reset();
       unawaited(sync());
     });
@@ -104,49 +112,78 @@ final class LkcLogSync {
     if (await s.behind(seq: seq)) await s.pull();
   });
 
-  /// Another device wrote the account's key file: checked again now.
-  Future<void> keyChanged() async {
-    if (!_wanted) return;
+  /// Another device wrote the account's key file: checked again now, bypassing
+  /// any cached mismatch so a newly resealed file recovers immediately.
+  /// Returns true when the key opened and sync ran.
+  Future<bool> keyChanged() async {
+    if (_resetting || !_wanted) return false;
     try {
-      await syncCall(() async => (await key()).check(force: true));
+      await SyncKeyring.recheck();
+      if (_resetting || !_wanted) return false;
+      final k = await key();
+      await SyncKeyring.syncMismatch(() => k.check(force: true));
     } catch (e, s) {
       if (e is! SyncPasswordMismatch) Loggers.app.warning('LK Cloud sync key', e, s);
-      return;
+      return false;
     }
+    if (_resetting || !_wanted) return false;
+    if (lastFailure.value is SyncPasswordMismatch) lastFailure.value = null;
     await sync();
+    return true;
   }
 
-  Future<void> _run(Future<void> Function(SyncLogEngine) run) async {
-    if (!_wanted) return;
-    final SyncLogEngine engine;
-    final opening = _opening ??= _open();
-    try {
-      engine = await opening;
-      // The password still opens the key: nothing syncs while it does not.
-      await key();
-    } catch (e, s) {
-      // Opened again next time: the key, the password or the network may be
-      // there by then. Only this one: another may have taken its place meanwhile.
-      if (identical(_opening, opening)) _opening = null;
-      lastFailure.value = e;
-      if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
-        Loggers.app.warning('LK Cloud log sync: opening', e, s);
+  Future<void> _run(Future<void> Function(SyncLogEngine) run, {bool force = false}) async {
+    bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
+    if (!allowed()) return;
+    final gen = _generation;
+    bool isStillCurrent() => _generation == gen && allowed();
+    final future = () async {
+      final SyncLogEngine engine;
+      final opening = _opening ??= _open();
+      try {
+        engine = await opening;
+        // The password still opens the key: nothing syncs while it does not.
+        await key();
+      } catch (e, s) {
+        // Opened again next time: the key, the password or the network may be
+        // there by then. Only this one: another may have taken its place meanwhile.
+        if (identical(_opening, opening)) _opening = null;
+        if (isStillCurrent()) {
+          lastFailure.value = e;
+          if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
+            Loggers.app.warning('LK Cloud log sync: opening', e, s);
+          }
+        }
+        return;
       }
-      return;
-    }
-    running.value = true;
-    try {
-      await syncCall(() => run(engine));
-      lastFailure.value = null;
-      lastSyncAt.value = DateTime.now();
-    } catch (e, s) {
-      lastFailure.value = e;
-      if (e is! SyncRefused && !(e is SyncError && e.kind == SyncEngineErrorKind.remote)) {
-        Loggers.app.warning('LK Cloud log sync', e, s);
+      if (!isStillCurrent()) return;
+      running.value = true;
+      try {
+        await syncCall(() => run(engine));
+        if (isStillCurrent()) {
+          lastFailure.value = null;
+          lastSyncAt.value = DateTime.now();
+        }
+      } catch (e, s) {
+        if (isStillCurrent()) {
+          lastFailure.value = e;
+          if (e is! SyncRefused && !(e is SyncError && e.kind == SyncEngineErrorKind.remote)) {
+            Loggers.app.warning('LK Cloud log sync', e, s);
+          }
+        }
+      } finally {
+        if (isStillCurrent()) {
+          tooNew.value = engine.tooNew();
+          running.value = false;
+        }
       }
+    }();
+    final prev = _activeRun;
+    _activeRun = prev == null ? future : Future.wait([prev.catchError((Object _) {}), future]).then((_) {});
+    try {
+      await future;
     } finally {
-      tooNew.value = engine.tooNew();
-      running.value = false;
+      if (identical(_activeRun, future)) _activeRun = null;
     }
   }
 
@@ -175,16 +212,97 @@ final class LkcLogSync {
     if (!_wanted) throw StateError('LK Cloud sync is off');
     final engine = await (_opening ??= _open());
     final k = await key();
-    await syncCall(() => engine.rotate(key: k));
+    await SyncKeyring.syncMismatch(() => engine.rotate(key: k));
   }
 
   /// Off, signed out or in as someone else: opened again for the next.
   void reset() {
+    _generation++;
     _soon?.cancel();
     _opening = null;
+    running.value = false;
+    tooNew.value = false;
+    lastFailure.value = null;
     if (_account case final id?) SyncKeyring.release(id);
     _account = null;
   }
+
+  /// Clears local log cursor/state and releases the cached sync key without
+  /// modifying remote data; the next sync reads from the beginning.
+  Future<void> resetLocal() async {
+    _resetting = true;
+    try {
+      _generation++;
+      _soon?.cancel();
+      running.value = false;
+      final active = _activeRun;
+      if (active != null) {
+        try {
+          await active;
+        } catch (_) {}
+      }
+      _opening = null;
+      tooNew.value = false;
+      lastFailure.value = null;
+      final id = _account ?? client.user.value?.id;
+      _account = null;
+      if (id != null) SyncKeyring.release(id);
+      if (SqliteDb.isOpen) {
+        await syncCall(() => SyncLogEngine.forget(host: _host.call));
+      }
+    } finally {
+      _resetting = false;
+    }
+  }
+
+  /// Deletes all remote sync files for [app] on LK Cloud (including
+  /// `identity.age`), wipes local sync state and kept keys, and prepares
+  /// for a fresh upload from this device.
+  Future<void> resetRemote() async {
+    final user = client.user.value;
+    if (!client.signedIn || user == null) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
+    _resetting = true;
+    try {
+      _generation++;
+      _soon?.cancel();
+      running.value = false;
+      final active = _activeRun;
+      if (active != null) {
+        try {
+          await active;
+        } catch (_) {}
+      }
+      final sync = await client.sync(app);
+      final files = await sync.list();
+      // Delete non-key files first and identity.age last so a mid-reset network
+      // failure leaves identity.age intact and preserves local cursor state.
+      for (final f in files) {
+        if (f.name == lkcKeyFileName) continue;
+        await sync.delete(name: f.name, ifMatch: null);
+      }
+      if (files.any((f) => f.name == lkcKeyFileName)) {
+        await sync.delete(name: lkcKeyFileName, ifMatch: null);
+      }
+      _opening = null;
+      _account = null;
+      tooNew.value = false;
+      lastFailure.value = null;
+      await SyncKeyring.wipe(user.id);
+      if (SqliteDb.isOpen) {
+        await syncCall(() => SyncLogEngine.forget(host: _host.call));
+      }
+    } finally {
+      _resetting = false;
+    }
+  }
+
+  /// Syncs local records and writes a fresh snapshot under the current key so
+  /// any older unreadable log history is superseded immediately.
+  /// Pass [force] when compacting during channel activation before [enabled]
+  /// has flipped to true.
+  Future<void> syncAndCompact({bool force = false}) => _run((s) => s.compact(), force: force);
 }
 
 /// While LK Cloud is the sync destination and the app is in the foreground
@@ -213,10 +331,21 @@ final class LkcSyncWatch {
         signedIn: () => log.client.signedIn && log.client.user.value != null,
         open: () => log.client.sync(log.app),
         toggle: log.enabled,
-        onRemoteChange: onRemoteChange,
+        onRemoteChange: () {
+          if (!log.resetting) onRemoteChange();
+        },
         bakFileName: bakFileName,
-        onLog: (seq) => unawaited(seq == null ? log.sync() : log.pull(seq)),
-        onKey: () => unawaited(log.keyChanged()),
+        onLog: (seq) {
+          if (!log.resetting) unawaited(seq == null ? log.sync() : log.pull(seq));
+        },
+        onKey: () {
+          if (log.resetting) return;
+          unawaited(
+            log.keyChanged().then((ok) {
+              if (ok && !log.resetting) onRemoteChange();
+            }),
+          );
+        },
         inBackground: inBackground,
       );
 

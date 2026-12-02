@@ -74,11 +74,22 @@ abstract final class SyncKeyring {
   /// [id]'s remote is gone from this device: what it knew of its file goes.
   static Future<void> forget(String id) => _said(() => _ring.forget(id: id));
 
+  /// Removes [id] from this device's keyring and deletes its kept X25519
+  /// identities from secure storage so the next sync generates a fresh key.
+  static Future<void> wipe(String id) async {
+    release(id);
+    await _kept(id).write(null, limited: false);
+    await forget(id);
+  }
+
   /// Before the backup password here changes from [previous].
   static Future<void> passwordChanged(String? previous) => _said(() => _ring.passwordChanged(previous: previous));
 
   /// Every key in use checked again now: the password here changed.
   static Future<void> recheck() => _said(() => _ring.recheck());
+
+  /// Runs [run] against a key handle and reconciles [passwordMismatch].
+  static Future<T> syncMismatch<T>(Future<T> Function() run) => _said(run);
 
   /// [sealed] opened with a key of a sync on here.
   static Future<Uint8List> openAny(Uint8List sealed) => _said(() => _ring.openAny(sealed: sealed));

@@ -813,6 +813,139 @@ async fn a_changed_password_seals_the_file_again() {
 }
 
 #[tokio::test]
+async fn a_password_change_while_released_seals_the_known_remote_later() {
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("old");
+    a.key(&file).await.unwrap();
+
+    // Sync turned off (key released from memory, but epoch remains on device).
+    a.ring.release("account");
+    a.ring.password_changed(Some("old".into())).await.unwrap();
+    *a.secrets.password.lock().unwrap() = Some("new".into());
+
+    // Turning sync back on opens with pending old password and reseals at epoch 1.
+    let ka = a.key(&file).await.unwrap();
+    let (sealed, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&sealed, "new").unwrap().unwrap()).unwrap();
+    assert!(plain.starts_with("# Test sync key, epoch 1\n"));
+    assert!(!a.ring.mismatch().borrow().contains("account"));
+    assert_eq!(ka.open(&ka.seal(b"ok").unwrap()).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn cached_mismatch_rechecks_when_password_changes_externally() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    // b hits mismatch and caches checked_at within RECHECK_AFTER.
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+    assert!(b.ring.mismatch().borrow().contains("account"));
+
+    // Still on the refused password: cached mismatch stands.
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+
+    // Keychain delivers the matching password externally without recheck().
+    *b.secrets.password.lock().unwrap() = Some("good".into());
+    let kb = b.key(&file).await.unwrap();
+    assert!(!b.ring.mismatch().borrow().contains("account"));
+    assert_eq!(kb.open(&kb.seal(b"sync").unwrap()).unwrap(), b"sync");
+}
+
+#[tokio::test]
+async fn restore_lookup_mismatch_does_not_leak_orphan_into_mismatch() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    // Non-creating restore lookup fails with PasswordMismatch without leaving an
+    // orphan id in b.ring.mismatch().
+    assert!(matches!(
+        b.ring.of(Arc::new(KeyFileOf(file.clone(), "account".into())), false).await,
+        Err(Error::PasswordMismatch(_))
+    ));
+    assert!(b.ring.mismatch().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn removing_password_clears_cached_mismatch() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+    assert!(b.ring.mismatch().borrow().contains("account"));
+
+    *b.secrets.password.lock().unwrap() = None;
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMissing)));
+    assert!(b.ring.mismatch().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn compact_supersedes_unreadable_log_after_reset() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().compact_after = 1;
+    let old_device = Device::new("forgotten-pw");
+    old_device.host.edit("k", "old", Some(json!("secret")));
+    old_device.log(&log, &file).await.sync().await.unwrap();
+    log.drop_covered();
+
+    // Simulate remote reset: delete identity.age, wipe kept key & local state,
+    // and start fresh from a device with a new password and its own data.
+    *file.file.lock().unwrap() = None;
+    let fresh = Device::new("new-pw");
+    fresh.host.edit("k", "keep", Some(json!("v2")));
+    fresh.log(&log, &file).await.compact().await.unwrap();
+    log.drop_covered();
+
+    // A new device joining with the new password reads the new snapshot cleanly
+    // with no unreadable old data.
+    let joiner = Device::new("new-pw");
+    joiner.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(joiner.host.value("k", "keep"), Some(json!("v2")));
+    assert_eq!(joiner.host.value("k", "old"), None);
+    assert!(joiner.host.lock().warnings.is_empty());
+}
+
+#[tokio::test]
+async fn segment_compact_closes_gap_after_remote_reset() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let a = Device::new("old-pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*a.host, "dav").await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    // Advance seg.n past 1 (below COMPACT_EVERY).
+    for i in 1..=3 {
+        a.host.edit("k", &format!("r{i}"), Some(json!(i)));
+        sa.sync().await.unwrap();
+    }
+
+    // Simulate remote reset: wipe folder & key, keep device A's local data,
+    // forget segment state (seg.n stays 3), switch to new password and compact.
+    files.files.lock().unwrap().clear();
+    *file.file.lock().unwrap() = None;
+    a.ring.forget("account").await.unwrap();
+    a.secrets.kept.lock().unwrap().clear();
+    *a.secrets.password.lock().unwrap() = Some("new-pw".into());
+    SegmentSync::<MemHost, MemFiles, SyncKey>::forget(&*a.host).await.unwrap();
+
+    let sa2 = a.segments(&files, &file).await;
+    sa2.compact().await.unwrap();
+
+    // A fresh device joining from cursor 0 reads device A's snapshot + future
+    // edits cleanly with no segment gap.
+    let b = Device::new("new-pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*b.host, "dav").await.unwrap();
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.values(), a.host.values());
+
+    a.host.edit("k", "after", Some(json!("ok")));
+    sa2.sync().await.unwrap();
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.value("k", "after"), Some(json!("ok")));
+}
+
+#[tokio::test]
 async fn keys_made_at_once_on_an_unordered_store_are_merged() {
     // Two folders as two devices saw one before the other's write arrived.
     let file = Arc::new(MemKeyFile::default());
