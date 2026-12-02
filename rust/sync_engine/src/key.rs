@@ -133,6 +133,17 @@ impl RingInner {
         self.mismatch.send_if_modified(|now| if mismatch { now.insert(id.to_string()) } else { now.remove(id) });
     }
 
+    /// Updates [mismatch] for [id] only while [key] is still the registered
+    /// active entry in `self.keys`. Serialized on `self.keys` with
+    /// [`KeyRing::release`], so a concurrent `release` or a non-creating
+    /// restore lookup can never leave an orphan id in `mismatch`.
+    fn said_if_active(&self, id: &str, key: &SyncKey, mismatch: bool) {
+        let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.get(id).is_some_and(|k| std::ptr::eq(Arc::as_ptr(k), key)) {
+            self.said(id, mismatch);
+        }
+    }
+
     async fn password(&self) -> Result<String> {
         match self.secrets.password().await? {
             Some(p) if !p.is_empty() => Ok(p),
@@ -192,38 +203,36 @@ impl KeyRing {
     /// synced), none is put where there is none: [Error::KeyNotHere].
     pub async fn of(&self, file: Arc<dyn KeyFile>, create: bool) -> Result<Arc<SyncKey>> {
         let id = file.id();
-        let (key, fresh) = {
+        let key = {
             let mut keys = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
             match keys.get(&id) {
                 Some(k) => {
                     *k.file.lock().unwrap_or_else(|e| e.into_inner()) = file;
-                    (k.clone(), false)
+                    k.clone()
                 }
                 None => {
                     let key = Arc::new(SyncKey { file: StdMutex::new(file), ring: self.0.clone(), state: StdMutex::new(State::default()), checking: Mutex::new(()) });
-                    keys.insert(id.clone(), key.clone());
-                    (key, true)
+                    // A restore's lookup (`!create`) for a remote nothing syncs
+                    // to stays unregistered so it cannot leak into `keys` or
+                    // `mismatch`; a sync's (`create`) stays to be checked again.
+                    if create {
+                        keys.insert(id.clone(), key.clone());
+                    }
+                    key
                 }
             }
         };
-        if let Err(e) = key.check(false, create).await {
-            // A restore's lookup leaves nothing behind for a remote nothing
-            // syncs to; a sync's stays, to be checked again.
-            if !create && fresh {
-                let mut keys = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-                if keys.get(&id).is_some_and(|k| Arc::ptr_eq(k, &key)) {
-                    keys.remove(&id);
-                }
-            }
-            return Err(e);
-        }
+        key.check(false, create).await?;
         Ok(key)
     }
 
     /// [id]'s remote is not synced here any more (turned off): its key is read
     /// again next time, and nothing is said of it meanwhile.
     pub fn release(&self, id: &str) {
-        self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        // Hold `keys` while clearing `mismatch` so a concurrent `open` checking
+        // `said_if_active` cannot re-insert `id` after release.
+        let mut keys = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+        keys.remove(id);
         self.0.said(id, false);
     }
 
@@ -236,14 +245,16 @@ impl KeyRing {
     }
 
     /// Before the backup password here changes from [previous]: the files of
-    /// the syncs on here, opened with it, are to be sealed with the new one.
-    /// Kept on this device until then, so a restart or a remote out of reach
-    /// meanwhile loses nothing; a file already waiting keeps the password it
-    /// is sealed with.
+    /// every known remote on this device (active in memory or opened before,
+    /// per [Secrets::epochs]) are to be sealed with the new one. Kept on this
+    /// device until then, so a restart, a disabled sync, or a remote out of
+    /// reach meanwhile loses nothing; a file already waiting keeps the
+    /// password it is sealed with.
     pub async fn password_changed(&self, previous: Option<String>) -> Result<()> {
         let Some(previous) = previous.filter(|p| !p.is_empty()) else { return Ok(()) };
         let mut pending = self.0.secrets.pending().await?;
-        let ids: Vec<String> = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let mut ids: BTreeSet<String> = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        ids.extend(self.0.secrets.epochs().await?.into_keys());
         for id in ids {
             pending.entry(id).or_insert_with(|| previous.clone());
         }
@@ -333,19 +344,34 @@ impl SyncKey {
             self.lock().checked_at = None;
         }
         let _checking = self.checking.lock().await;
-        if self.lock().checked_at.is_some_and(|at| at.elapsed() < RECHECK_AFTER) {
-            if self.ring.mismatch.borrow().contains(&self.id()) {
-                return Err(Error::PasswordMismatch(self.id()));
-            }
+        let id = self.id();
+        let recent = self.lock().checked_at.is_some_and(|at| at.elapsed() < RECHECK_AFTER);
+        let was_mismatch = self.ring.mismatch.borrow().contains(&id);
+        if recent && !was_mismatch {
             return Ok(());
         }
+        let mut pwd = match self.ring.password().await {
+            Ok(p) => p,
+            Err(Error::PasswordMissing) => {
+                {
+                    let mut s = self.lock();
+                    s.checked_at = None;
+                    s.refused = None;
+                }
+                self.ring.said_if_active(&id, self, false);
+                return Err(Error::PasswordMissing);
+            }
+            Err(e) => return Err(e),
+        };
+        if recent && was_mismatch && self.lock().refused.as_deref() == Some(pwd.as_str()) {
+            return Err(Error::PasswordMismatch(id));
+        }
         if self.lock().identities.is_empty() {
-            let kept = self.ring.secrets.kept(self.id()).await?;
+            let kept = self.ring.secrets.kept(id.clone()).await?;
             self.use_identities(lines(kept.as_deref(), false), false).await?;
         }
         // Once more when the password changed meanwhile: what was opened with
         // the one before is to be sealed with it.
-        let mut pwd = self.ring.password().await?;
         loop {
             if let Err(e) = self.open(&pwd, create).await {
                 if matches!(e, Error::PasswordMismatch(_)) {
@@ -360,7 +386,7 @@ impl SyncKey {
             pwd = now;
         }
         // Opened with the password here as it is now: nothing waits any more.
-        self.ring.set_pending(&self.id(), None).await?;
+        self.ring.set_pending(&id, None).await?;
         self.lock().checked_at = Some(Instant::now());
         Ok(())
     }
@@ -390,7 +416,7 @@ impl SyncKey {
                 return self.opened_at(epoch, version, pwd).await;
             };
             if self.lock().opened.as_ref().is_some_and(|(v, p)| *v == version && p == pwd) {
-                self.ring.said(&id, false);
+                self.ring.said_if_active(&id, self, false);
                 return Ok(());
             }
             if let Some((epoch, identities)) = read(&body, pwd)? {
@@ -419,7 +445,7 @@ impl SyncKey {
                 self.ring.set_pending(&id, None).await?;
             }
             self.lock().refused = Some(pwd.to_string());
-            self.ring.said(&id, true);
+            self.ring.said_if_active(&id, self, true);
             return Err(Error::PasswordMismatch(id));
         }
     }
@@ -457,7 +483,7 @@ impl SyncKey {
             s.refused = None;
         }
         self.ring.set_epoch(&self.id(), Some(epoch)).await?;
-        self.ring.said(&self.id(), false);
+        self.ring.said_if_active(&self.id(), self, false);
         Ok(())
     }
 

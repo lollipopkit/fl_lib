@@ -113,6 +113,12 @@ final class LkcRemoteStorage
   @override
   String? writtenTag(String relativePath) => _written[relativePath];
 
+  /// Drops cached ETags after remote files are deleted out-of-band.
+  void clearCache() {
+    _known.clear();
+    _written.clear();
+  }
+
   Future<String?> _head(String relativePath) async {
     final etag = await _call(relativePath, (s) => s.head(name: relativePath));
     _known[relativePath] = etag;

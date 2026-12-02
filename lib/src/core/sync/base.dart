@@ -37,6 +37,7 @@ abstract class SyncIface<T extends Mergeable, I> {
   Future<void>? _syncInFlight;
   RemoteStorage<I>? _pendingStorage;
   bool _syncDirty = false;
+  bool _paused = false;
 
   /// Init
   FutureOr<void> init() {}
@@ -184,14 +185,41 @@ abstract class SyncIface<T extends Mergeable, I> {
     await rs.upload(relativePath: Paths.bakName);
   }
 
+  /// Cancels any scheduled sync, waits for any in-flight sync to settle, and
+  /// suppresses new [sync] calls while [action] runs (e.g. during a reset).
+  Future<R> runPaused<R>(Future<R> Function() action) async {
+    _paused = true;
+    _syncTimer?.cancel();
+    _syncTimer = null;
+    _scheduledStorage = null;
+    final scheduled = _scheduledSync;
+    _scheduledSync = null;
+    if (scheduled != null && !scheduled.isCompleted) scheduled.complete();
+    _syncDirty = false;
+    _pendingStorage = null;
+    final inFlight = _syncInFlight;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+    }
+    try {
+      return await action();
+    } finally {
+      _paused = false;
+    }
+  }
+
   /// Sync data with remote storage.
   Future<void> sync({
     int throttleMilli = 5000,
     RemoteStorage<I>? rs,
     int milliDelay = 0,
   }) async {
+    if (_paused) return;
     if (milliDelay > 0) {
       await Future.delayed(Duration(milliseconds: milliDelay));
+      if (_paused) return;
     }
     if (throttleMilli == 0) return _enqueueSync(rs);
 

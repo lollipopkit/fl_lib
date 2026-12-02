@@ -213,11 +213,13 @@ final class FileLogSync {
   static const _every = Duration(minutes: 5);
 
   Future<SyncSegmentEngine>? _opening;
+  Future<void>? _activeRun;
 
   /// The store [_opening] is of.
   String? _openedFor;
   Timer? _soon;
   int _generation = 0;
+  bool _resetting = false;
 
   final tooNew = ValueNotifier(false);
   final lastFailure = ValueNotifier<Object?>(null);
@@ -282,14 +284,14 @@ final class FileLogSync {
 
   void init() {
     SyncRecorder.onLocal.add(() {
-      if (!on()) return;
+      if (_resetting || !on()) return;
       _soon?.cancel();
       _soon = Timer(_debounce, () => unawaited(sync()));
     });
     // A category carried or not: every device is read again from its start,
     // and everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (!SqliteDb.isOpen) return;
+      if (_resetting || !SqliteDb.isOpen) return;
       final opening = _opening;
       if (opening == null) {
         unawaited(SyncSegmentEngine.forget(host: SyncHost().call));
@@ -298,10 +300,15 @@ final class FileLogSync {
       unawaited(opening.then((s) => s.reset()).then((_) => sync(), onError: (Object _) => SyncSegmentEngine.forget(host: SyncHost().call)));
     });
     for (final c in changes) {
-      c.addListener(() => unawaited(sync()));
+      c.addListener(() {
+        if (!_resetting) unawaited(sync());
+      });
     }
-    AppLifecycleListener(onResume: () => unawaited(sync()));
+    AppLifecycleListener(onResume: () {
+      if (!_resetting) unawaited(sync());
+    });
     Timer.periodic(_every, (_) {
+      if (_resetting) return;
       final state = WidgetsBinding.instance.lifecycleState;
       if (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive) {
         unawaited(sync());
@@ -311,8 +318,26 @@ final class FileLogSync {
   }
 
   /// Reads what other devices wrote, then writes what this one has.
-  Future<void> sync() async {
-    if (!SqliteDb.isOpen) return;
+  Future<void> sync() => _run((e) => e.run());
+
+  /// Syncs and immediately writes this device's snapshot so any segment
+  /// numbering gap left after a remote reset is closed for joining devices.
+  /// When [rs] is provided during activation (before [on] flips true), compacts
+  /// against [rs] directly without disturbing another active store.
+  Future<void> syncAndCompact({RemoteStorage<Object?>? rs}) async {
+    if (_resetting || !SqliteDb.isOpen) return;
+    if (rs != null && (!on() || _storeOf(remote(), requireActive: true)?.id != _storeOf(rs)?.id)) {
+      final store = _storeOf(rs);
+      if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
+      final engine = await _open(store);
+      await syncCall(engine.compact);
+      return;
+    }
+    await _run((e) => e.compact());
+  }
+
+  Future<void> _run(Future<void> Function(SyncSegmentEngine) action) async {
+    if (_resetting || !SqliteDb.isOpen) return;
     var gen = _generation;
     final rs = on() ? remote() : null;
     final store = _storeOf(rs, requireActive: true);
@@ -320,6 +345,7 @@ final class FileLogSync {
       // Bump generation so any in-flight sync for the previous remote ignores
       // its aborted outcome rather than recording a stale error.
       gen = ++_generation;
+      running.value = false;
       tooNew.value = false;
       lastFailure.value = null;
       // Off: read again when on. Another store in its place: this one is
@@ -327,47 +353,57 @@ final class FileLogSync {
       if (_openedFor case final was?) {
         store == null ? SyncKeyring.release(was) : await SyncKeyring.forget(was);
       }
-      if (_generation != gen) return;
+      if (_generation != gen || _resetting) return;
       _opening = null;
       _openedFor = store?.id;
     }
     if (rs == null || store == null) return;
-    bool isStillCurrent() => _generation == gen && on() && _storeOf(remote(), requireActive: true)?.id == store.id;
-    final SyncSegmentEngine engine;
-    final opening = _opening ??= _open(store);
-    try {
-      engine = await opening;
-      // The password still opens the key: nothing syncs while it does not.
-      await _keyOfStore(store);
-    } catch (e, s) {
-      // Only this one: another may have taken its place meanwhile.
-      if (identical(_opening, opening)) _opening = null;
-      if (isStillCurrent()) {
-        lastFailure.value = e;
-        if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
-          Loggers.app.warning('File log sync: opening', e, s);
+    bool isStillCurrent() =>
+        !_resetting && _generation == gen && on() && _storeOf(remote(), requireActive: true)?.id == store.id;
+    final future = () async {
+      final SyncSegmentEngine engine;
+      final opening = _opening ??= _open(store);
+      try {
+        engine = await opening;
+        // The password still opens the key: nothing syncs while it does not.
+        await _keyOfStore(store);
+      } catch (e, s) {
+        // Only this one: another may have taken its place meanwhile.
+        if (identical(_opening, opening)) _opening = null;
+        if (isStillCurrent()) {
+          lastFailure.value = e;
+          if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
+            Loggers.app.warning('File log sync: opening', e, s);
+          }
+        }
+        return;
+      }
+      if (!isStillCurrent()) return;
+      running.value = true;
+      try {
+        await syncCall(() => action(engine));
+        if (isStillCurrent()) {
+          lastFailure.value = null;
+          lastSyncAt.value = DateTime.now();
+        }
+      } catch (e, s) {
+        if (isStillCurrent()) {
+          lastFailure.value = e;
+          if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
+        }
+      } finally {
+        if (isStillCurrent()) {
+          tooNew.value = engine.tooNew();
+          running.value = false;
         }
       }
-      return;
-    }
-    if (!isStillCurrent()) return;
-    running.value = true;
+    }();
+    final prev = _activeRun;
+    _activeRun = prev == null ? future : Future.wait([prev.catchError((Object _) {}), future]).then((_) {});
     try {
-      await syncCall(engine.run);
-      if (isStillCurrent()) {
-        lastFailure.value = null;
-        lastSyncAt.value = DateTime.now();
-      }
-    } catch (e, s) {
-      if (isStillCurrent()) {
-        lastFailure.value = e;
-        if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
-      }
+      await future;
     } finally {
-      if (isStillCurrent()) {
-        tooNew.value = engine.tooNew();
-      }
-      running.value = false;
+      if (identical(_activeRun, future)) _activeRun = null;
     }
   }
 
@@ -384,6 +420,7 @@ final class FileLogSync {
     _generation++;
     _soon?.cancel();
     _opening = null;
+    running.value = false;
     tooNew.value = false;
     lastFailure.value = null;
   }
@@ -396,6 +433,80 @@ final class FileLogSync {
     _openedFor = null;
     for (final oldId in ids) {
       await SyncKeyring.forget(oldId);
+    }
+  }
+
+  /// Clears local segment sync state and releases the cached sync key without
+  /// modifying remote files; the next sync reads everything anew.
+  Future<void> resetLocal({RemoteStorage<Object?>? rs}) async {
+    _resetting = true;
+    try {
+      _generation++;
+      _soon?.cancel();
+      running.value = false;
+      final active = _activeRun;
+      if (active != null) {
+        try {
+          await active;
+        } catch (_) {}
+      }
+      final id = _openedFor ?? _storeOf(rs ?? (on() ? remote() : null))?.id;
+      _opening = null;
+      _openedFor = null;
+      tooNew.value = false;
+      lastFailure.value = null;
+      if (id != null) SyncKeyring.release(id);
+      if (SqliteDb.isOpen) {
+        await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+      }
+    } finally {
+      _resetting = false;
+    }
+  }
+
+  /// Deletes all files in [folder] on [rs] (including `identity.age`), wipes
+  /// local segment state and kept keys, and prepares for a fresh upload from
+  /// this device. When [rs] is not the currently active store, leaves the
+  /// active store's local segment state untouched.
+  Future<void> resetRemote(RemoteStorage<Object?> rs) async {
+    final store = _storeOf(rs);
+    if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
+    final affectsActive = _openedFor == null || _openedFor == store.id;
+    _resetting = true;
+    try {
+      if (affectsActive) {
+        _generation++;
+        _soon?.cancel();
+        running.value = false;
+        final active = _activeRun;
+        if (active != null) {
+          try {
+            await active;
+          } catch (_) {}
+        }
+      }
+      final files = await store.files.list('');
+      // Delete non-key files first and identity.age last so a mid-reset network
+      // failure leaves identity.age intact and preserves local cursor state.
+      for (final f in files) {
+        if (f.name == FilesKeyFile._name) continue;
+        await store.files.delete(f.name);
+      }
+      if (files.any((f) => f.name == FilesKeyFile._name)) {
+        await store.files.delete(FilesKeyFile._name);
+      }
+      await SyncKeyring.wipe(store.id);
+      if (affectsActive) {
+        _opening = null;
+        _openedFor = null;
+        tooNew.value = false;
+        lastFailure.value = null;
+        if (SqliteDb.isOpen) {
+          await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+        }
+      }
+    } finally {
+      _resetting = false;
     }
   }
 }
