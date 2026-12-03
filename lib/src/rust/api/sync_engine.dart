@@ -170,6 +170,10 @@ abstract class SyncLogEngine implements RustOpaqueInterface {
     host: host,
   );
 
+  /// Syncs local records and writes a fresh snapshot under the current key
+  /// so any older unreadable log history is superseded.
+  Future<void> compact();
+
   /// Forgets the log: the next sync reads it from its start.
   static Future<void> forget({
     required FutureOr<SyncReply> Function(String, String, Uint8List?) host,
@@ -222,6 +226,10 @@ abstract class SyncSegmentEngine implements RustOpaqueInterface {
     store: store,
     host: host,
   );
+
+  /// Syncs and writes this device's snapshot immediately so any segment
+  /// numbering gap after a remote reset is closed for joining devices.
+  Future<void> compact();
 
   static Future<void> forget({
     required FutureOr<SyncReply> Function(String, String, Uint8List?) host,

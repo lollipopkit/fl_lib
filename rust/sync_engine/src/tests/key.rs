@@ -1106,3 +1106,102 @@ async fn a_rotation_goes_on_past_a_lookup_of_its_store() {
     .expect("not refused for it");
     assert_ne!(*file.file.lock().unwrap(), before, "written");
 }
+
+#[tokio::test]
+async fn a_password_change_while_released_seals_the_known_remote_later() {
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("old");
+    a.key(&file).await.unwrap();
+
+    // Sync turned off (key released from memory, but epoch remains on device).
+    a.ring.release("account");
+    a.ring.password_changed(Some("old".into())).await.unwrap();
+    *a.secrets.password.lock().unwrap() = Some("new".into());
+
+    // Turning sync back on opens with pending old password and reseals at epoch 1.
+    let ka = a.key(&file).await.unwrap();
+    let (sealed, _) = file.file.lock().unwrap().clone().unwrap();
+    let sk = fl_lkc::secret_key::SecretKey::parse(a.secrets.secret_key.lock().unwrap().as_deref().unwrap()).unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&sealed, &sk.combine_passphrase("new")).unwrap().unwrap().to_vec()).unwrap();
+    assert!(plain.starts_with("# Test sync key, epoch 1\n"));
+    assert!(!a.ring.mismatch().borrow().contains("account"));
+    assert_eq!(ka.open(&ka.seal(b"ok").unwrap()).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn cached_mismatch_rechecks_when_password_changes_externally() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    // b hits mismatch and caches checked_at within RECHECK_AFTER.
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+    assert!(b.ring.mismatch().borrow().contains("account"));
+
+    // Still on the refused password: cached mismatch stands.
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+
+    // Keychain delivers the matching password externally without recheck().
+    *b.secrets.password.lock().unwrap() = Some("good".into());
+    let kb = b.key(&file).await.unwrap();
+    assert!(!b.ring.mismatch().borrow().contains("account"));
+    assert_eq!(kb.open(&kb.seal(b"sync").unwrap()).unwrap(), b"sync");
+}
+
+#[tokio::test]
+async fn restore_lookup_mismatch_does_not_leak_orphan_into_mismatch() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    // Non-creating restore lookup fails with PasswordMismatch without leaving an
+    // orphan id in b.ring.mismatch().
+    assert!(matches!(
+        b.ring.of(Arc::new(KeyFileOf(file.clone(), "account".into())), false).await,
+        Err(Error::PasswordMismatch(_))
+    ));
+    assert!(b.ring.mismatch().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn removing_password_clears_cached_mismatch() {
+    let file = Arc::new(MemKeyFile::default());
+    let (a, b) = (Device::new("good"), Device::new("bad"));
+    a.key(&file).await.unwrap();
+
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMismatch(_))));
+    assert!(b.ring.mismatch().borrow().contains("account"));
+
+    *b.secrets.password.lock().unwrap() = None;
+    assert!(matches!(b.key(&file).await, Err(Error::PasswordMissing)));
+    assert!(b.ring.mismatch().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn removing_password_while_awaiting_secret_key_returns_password_missing() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    *d.secrets.secret_key.lock().unwrap() = None;
+    d.secrets.allow_auto_gen.store(false, Ordering::SeqCst);
+
+    // First attempt pauses awaiting a secret key.
+    assert!(matches!(d.key(&file).await, Err(Error::SecretKeyMissing)));
+
+    // Clearing the password within RECHECK_AFTER must report PasswordMissing
+    // rather than stale SecretKeyMissing.
+    *d.secrets.password.lock().unwrap() = None;
+    assert!(matches!(d.key(&file).await, Err(Error::PasswordMissing)));
+}
+
+#[tokio::test]
+async fn password_changed_skips_two_fa_epoch_markers() {
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("old");
+    a.key(&file).await.unwrap();
+    a.ring.release("account");
+
+    a.ring.password_changed(Some("old".into())).await.unwrap();
+    let pending = a.secrets.pending.lock().unwrap().clone();
+    assert_eq!(pending.get("account").map(String::as_str), Some("old"));
+    assert!(!pending.keys().any(|k| k.starts_with("2fa:")));
+}

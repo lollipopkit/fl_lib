@@ -4,10 +4,12 @@ import 'dart:math';
 import 'package:fl_lib/src/core/lkc/client.dart';
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
+import 'package:fl_lib/src/core/sync/base.dart';
 import 'package:fl_lib/src/core/sync/log/groups.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
 import 'package:fl_lib/src/core/sync/log/host.dart';
 import 'package:fl_lib/src/core/sync/log/keys.dart';
+import 'package:fl_lib/src/core/sync/log/queue.dart';
 import 'package:fl_lib/src/core/sync/log/recorder.dart';
 import 'package:fl_lib/src/rust/api/lkc.dart';
 import 'package:fl_lib/src/rust/api/sync_engine.dart';
@@ -36,15 +38,13 @@ final class LkcLogSync {
 
   static const _debounce = Duration(milliseconds: 500);
 
-  Future<_Opened>? _opening;
+  final _queue = SyncSerialQueue();
+  _Opened? _opened;
   Timer? _soon;
 
-  /// Binds the host's log state to an account, one opening at a time.
-  Future<void> _binding = Future.value();
-
-  /// What goes on with an engine on the host's log state: waited for before
-  /// another opening binds it.
-  final _inFlight = <Future<void>>{};
+  /// Whether a local or remote reset is currently queued or in progress.
+  bool get resetting => _queue.isResetting;
+  bool get _resetting => _queue.isResetting;
 
   /// The account whose key was read last.
   String? _account;
@@ -58,7 +58,6 @@ final class LkcLogSync {
 
   /// A run is going on.
   final running = ValueNotifier(false);
-  var _activeRuns = 0;
 
   /// When a run last went through.
   final lastSyncAt = ValueNotifier<DateTime?>(null);
@@ -69,14 +68,14 @@ final class LkcLogSync {
 
   void init() {
     SyncRecorder.onLocal.add(() {
-      if (!_wanted) return;
+      if (_resetting || !_wanted) return;
       _soon?.cancel();
       _soon = Timer(_debounce, () => unawaited(sync()));
     });
     // A category carried or not: the log is read again from its start, and
     // everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (SqliteDb.isOpen) _carriedChanged();
+      if (!_resetting && SqliteDb.isOpen) _carriedChanged();
     });
     // Signed out, or in as someone else: the next run opens anew, and what
     // this device knew of the account before goes.
@@ -85,109 +84,133 @@ final class LkcLogSync {
     client.user.addListener(() {
       final now = client.user.value?.id;
       if (now == user) return;
+      final prevUser = user;
       user = now;
       SyncKeyring.syncLkcAccount(now);
-      final was = _account;
+      final was = _account ?? prevUser;
       if (was != null && was != now) unawaited(SyncKeyring.forget(was));
       reset();
+      // Enqueue even if a reset is currently running: the serial queue runs
+      // this coalesced sync right after the reset completes so the new account
+      // never drops its initial sync.
       unawaited(sync());
     });
     // Not only on the event stream connecting: a device whose network keeps
     // it from listening still sends what was edited while sync was off.
     enabled.addListener(() {
       if (!enabled.value) reset();
+      // Enqueue even while a reset is running so enabling sync takes effect
+      // right after the reset completes rather than being dropped.
       unawaited(sync());
     });
     unawaited(sync());
   }
 
-  /// What is carried changed: the log read again from its start, by the
-  /// opening there is now. One replaced meanwhile (another account) leaves
-  /// it to its replacement, whose state is not its own to clear.
+  /// What is carried changed: the log read again from its start on the serial
+  /// queue so no other opening or engine run overlaps it.
   void _carriedChanged() {
-    final opening = _opening;
-    if (opening == null) {
-      unawaited(_forget());
-      return;
-    }
     unawaited(
-      // Admitted as a bind is: never once another opening took the state.
-      opening.then((o) => _exclusive(() async {
-        if (!identical(_opening, opening)) throw StateError('Opening superseded');
-        await _tracked(o.engine.reset);
-      })).then(
-        (_) => sync(),
-        onError: (Object _) {
-          if (identical(_opening, opening) || _opening == null) return _forget();
-          _carriedChanged();
-        },
-      ),
+      _queue.enqueue((token) async {
+        if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return;
+        try {
+          final opened = _opened;
+          if (opened == null) {
+            await syncCall(() => SyncLogEngine.forget(host: _host.call));
+            return;
+          }
+          try {
+            await syncCall(opened.engine.reset);
+          } on Object {
+            if (token.isCurrent && !_resetting && SqliteDb.isOpen) {
+              await syncCall(() => SyncLogEngine.forget(host: _host.call));
+            }
+            return;
+          }
+          if (token.isCurrent && !_resetting) {
+            await _runDirect((s) => s.run(), token);
+          }
+        } catch (e, s) {
+          Loggers.app.warning('LK Cloud log sync: groups changed', e, s);
+        }
+      }),
     );
   }
 
   /// Reads what other devices sent, then sends what this one has.
-  Future<void> sync() => _run((s) => s.run());
+  Future<void> sync() => _queue.enqueueCoalesced((token) => _runDirect((s) => s.run(), token));
 
   /// Reads what other devices sent, when the log at [seq] has any not read
   /// here (this device's own append is announced too).
-  Future<void> pull(int seq) => _run((s) async {
-    if (await s.behind(seq: seq)) await s.pull();
-  });
+  Future<void> pull(int seq) => _queue.enqueue(
+    (token) => _runDirect((s) async {
+      if (await s.behind(seq: seq)) await s.pull();
+    }, token),
+  );
 
-  /// Another device wrote the account's key file: checked again now.
-  Future<void> keyChanged() async {
-    if (!_wanted) return;
+  /// Another device wrote the account's key file: checked again now, bypassing
+  /// any cached mismatch so a newly resealed file recovers immediately.
+  /// Returns true when the key opened and sync ran.
+  Future<bool> keyChanged() => _queue.enqueue((token) async {
+    if (!token.isCurrent || _resetting || !_wanted) return false;
+    final uid = client.user.value?.id;
+    if (uid == null) return false;
     try {
-      await syncCall(() async => (await key()).check(force: true));
+      // Drop the cached engine along with the released SyncKey handle so the
+      // subsequent `_runDirect` builds a new engine holding the fresh Arc<SyncKey>.
+      _opened = null;
+      SyncKeyring.release(uid);
+      if (!token.isCurrent || _resetting || !_wanted) return false;
+      await key();
     } catch (e, s) {
-      if (e is! SyncPasswordMismatch) Loggers.app.warning('LK Cloud sync key', e, s);
-      return;
+      if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing && e is! SyncSecretKeyMissing) {
+        Loggers.app.warning('LK Cloud sync key', e, s);
+      }
+      return false;
     }
-    await sync();
-  }
-
-  /// The opening in use, begun if there is none.
-  Future<_Opened> _current() {
-    if (_opening case final opening?) return opening;
-    late final Future<_Opened> opening;
-    opening = _open(current: () => identical(_opening, opening));
-    return _opening = opening;
-  }
+    if (!token.isCurrent || _resetting || !_wanted) return false;
+    if (lastFailure.value is SyncPasswordMismatch || lastFailure.value is SyncSecretKeyMissing) {
+      lastFailure.value = null;
+    }
+    await _runDirect((s) => s.run(), token);
+    return token.isCurrent && !_resetting && _wanted;
+  });
 
   /// Signed in again (as the same account) since [opened] was.
   static bool _stale(_Opened opened) => opened.sync.sessionIdentity() != opened.session;
 
-  /// [f], waited for by an opening binding the host's state meanwhile.
-  Future<T> _tracked<T>(Future<T> Function() f) {
-    final run = f();
-    final done = run.then((_) {}, onError: (_) {});
-    _inFlight.add(done);
-    unawaited(done.whenComplete(() => _inFlight.remove(done)));
-    return run;
+  Future<_Opened?> _ensureOpened(SyncToken token) async {
+    final existing = _opened;
+    if (existing != null && !_stale(existing)) {
+      return existing;
+    }
+    _opened = null;
+    final opened = await _openDirect(token);
+    if (!token.isCurrent) return null;
+    return _opened = opened;
   }
 
-  Future<void> _run(Future<void> Function(SyncLogEngine) run) async {
-    if (!_wanted) return;
+  Future<void> _runDirect(
+    Future<void> Function(SyncLogEngine) run,
+    SyncToken token, {
+    bool force = false,
+  }) async {
+    bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
+    bool isStillCurrent() => token.isCurrent && allowed();
+    if (!isStillCurrent()) return;
     final SyncLogEngine engine;
-    final opening = _current();
     try {
-      final opened = await opening;
-      if (!identical(_opening, opening)) return;
-      // Signed in again as the same account: what the session before
-      // opened goes, and the run opens anew under this one.
-      if (_stale(opened)) {
-        _opening = null;
-        return await _run(run);
+      final opened = await _ensureOpened(token);
+      if (opened == null || !isStillCurrent()) {
+        if (force && !_wanted && token.isCurrent) _opened = null;
+        return;
       }
       engine = opened.engine;
       // The password still opens the key: nothing syncs while it does not.
       final k = await key(on: opened.sync);
       _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
     } catch (e, s) {
-      // Opened again next time: the key, the password or the network may be
-      // there by then. Only this one: another may have taken its place meanwhile.
-      if (!identical(_opening, opening)) return;
-      _opening = null;
+      if (token.isCurrent) _opened = null;
+      if (!isStillCurrent()) return;
       // Switching accounts while opening: the next run opens the new one's.
       if (e is LkcException && e.reason == 'account_changed') return;
       lastFailure.value = e;
@@ -196,30 +219,32 @@ final class LkcLogSync {
       }
       return;
     }
-    if (!identical(_opening, opening)) return;
-    _activeRuns++;
-    // Tracked before anyone is told: a listener opening anew waits for it.
-    final done = _tracked(() => syncCall(() => run(engine)));
+    if (!isStillCurrent()) {
+      if (force && !_wanted && token.isCurrent) _opened = null;
+      return;
+    }
     running.value = true;
     try {
-      await done;
-      if (identical(_opening, opening)) {
+      await syncCall(() => run(engine));
+      if (isStillCurrent()) {
         lastFailure.value = null;
         lastSyncAt.value = DateTime.now();
       }
     } catch (e, s) {
-      if (identical(_opening, opening)) {
+      if (isStillCurrent()) {
         lastFailure.value = e;
         if (e is! SyncRefused && !(e is SyncError && e.kind == SyncEngineErrorKind.remote)) {
           Loggers.app.warning('LK Cloud log sync', e, s);
         }
       }
     } finally {
-      if (identical(_opening, opening)) {
+      if (isStillCurrent()) {
         tooNew.value = engine.tooNew();
       }
-      _activeRuns--;
-      if (_activeRuns == 0) running.value = false;
+      if (force && !_wanted && token.isCurrent) {
+        _opened = null;
+      }
+      running.value = false;
     }
   }
 
@@ -244,8 +269,8 @@ final class LkcLogSync {
     return (sync.pinned(identity: session), session);
   }
 
-  /// Opens an engine while [current] says this opening is the one in use.
-  Future<_Opened> _open({required bool Function() current}) async {
+  /// Opens an engine while [token] says this opening is still current.
+  Future<_Opened> _openDirect(SyncToken token) async {
     final user = client.user.value;
     if (user == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     final uid = user.id;
@@ -254,40 +279,27 @@ final class LkcLogSync {
     final (sync, session) = await _pinned(uid);
     final k = await key(on: sync);
     _ensureAccount(uid, actual: k.id(), releaseOnMismatch: true);
-    await _bind(uid, current);
+    await _bindDirect(uid, () => token.isCurrent);
     _ensureAccount(uid, releaseOnMismatch: true);
     final engine = await syncCall(() async => SyncLogEngine(lkc: sync, key: k, host: _host.call));
     return (account: uid, session: session, sync: sync, engine: engine);
   }
 
-  /// [f] on the host's log state with no engine on it: once what went on
-  /// with it before is over, one at a time.
-  Future<void> _exclusive(Future<void> Function() f) {
-    final run = _binding.then((_) async {
-      await Future.wait(_inFlight.toList());
-      await f();
-    });
-    _binding = run.then((_) {}, onError: (_) {});
-    return run;
-  }
-
-  /// The host's log state bound to [uid] while [current]: never after
-  /// another opening bound it.
-  Future<void> _bind(String uid, bool Function() current) => _exclusive(() async {
+  /// The host's log state bound to [uid] while [current]: called inside the
+  /// serial queue so no engine run overlaps it.
+  Future<void> _bindDirect(String uid, bool Function() current) async {
     if (!current()) {
       throw const LkcException(code: LkcCode.perm, reason: 'account_changed', message: 'Opening superseded');
     }
     await syncCall(() => SyncLogEngine.bind(account: uid, host: _host.call));
-  });
-
-  /// The log forgotten with no engine open: read from its start by the next.
-  Future<void> _forget() => _exclusive(() => syncCall(() => SyncLogEngine.forget(host: _host.call)));
+  }
 
   @visibleForTesting
-  Future<void> debugBind(String uid, {required bool Function() current}) => _bind(uid, current);
+  Future<void> debugBind(String uid, {required bool Function() current}) =>
+      _queue.enqueue((_) => _bindDirect(uid, current));
 
   @visibleForTesting
-  Future<T> debugTracked<T>(Future<T> Function() f) => _tracked(f);
+  Future<T> debugTracked<T>(Future<T> Function() f) => _queue.enqueue((_) => f());
 
   /// The account's sync key, opened with the password here: what the log,
   /// the backup and any blobs are sealed with. Without [create], none is made
@@ -312,30 +324,109 @@ final class LkcLogSync {
 
   /// Replaces the account's sync key (a device that held it is gone): what
   /// is written from now on is sealed to a new one.
-  Future<void> rotateKey() async {
-    if (!_wanted) throw StateError('LK Cloud sync is off');
-    final opening = _current();
-    final opened = await opening;
-    // As in [_run]: a stale opening is never rotated on.
-    if (identical(_opening, opening) && _stale(opened)) {
-      _opening = null;
-      return rotateKey();
-    }
+  Future<void> rotateKey() => _queue.enqueue((token) async {
+    if (!token.isCurrent || _resetting || !_wanted) throw StateError('LK Cloud sync is off');
+    final opened = await _ensureOpened(token);
+    if (opened == null) throw StateError('LK Cloud sync changed during key rotation');
     final k = await key(on: opened.sync);
-    // Turned off or opened anew meanwhile: this engine is not the one in use.
-    if (!_wanted || !identical(_opening, opening)) throw StateError('LK Cloud sync changed during key rotation');
-    _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
-    await _tracked(() => syncCall(() => opened.engine.rotate(key: k)));
-  }
+    // Turned off or reset meanwhile: this engine is not the one in use.
+    if (!token.isCurrent || _resetting || !_wanted) {
+      if (token.isCurrent) _opened = null;
+      throw StateError('LK Cloud sync changed during key rotation');
+    }
+    try {
+      _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
+    } catch (_) {
+      if (token.isCurrent) _opened = null;
+      rethrow;
+    }
+    await SyncKeyring.syncMismatch(() => opened.engine.rotate(key: k));
+  });
 
   /// Off, signed out or in as someone else: opened again for the next.
   void reset() {
+    _queue.invalidate();
     _soon?.cancel();
-    _opening = null;
+    _opened = null;
+    running.value = false;
+    tooNew.value = false;
     lastFailure.value = null;
     if (_account case final id?) SyncKeyring.release(id);
     _account = null;
   }
+
+  /// Clears local log cursor/state and releases the cached sync key without
+  /// modifying remote data; the next sync reads from the beginning.
+  Future<void> resetLocal() {
+    final targetId = _account ?? client.user.value?.id;
+    _soon?.cancel();
+    _opened = null;
+    running.value = false;
+    return _queue.enqueueReset((_) async {
+      final currentUid = client.user.value?.id;
+      final canForgetLocal = targetId == null || currentUid == null || currentUid == targetId;
+      if (canForgetLocal) {
+        _opened = null;
+        _account = null;
+        running.value = false;
+        tooNew.value = false;
+        lastFailure.value = null;
+        if (targetId != null) SyncKeyring.release(targetId);
+        if (SqliteDb.isOpen) {
+          await syncCall(() => SyncLogEngine.forget(host: _host.call));
+        }
+      }
+    });
+  }
+
+  /// Deletes all remote sync files for [app] on LK Cloud (including
+  /// `identity.age`), wipes local sync state and kept keys, and prepares
+  /// for a fresh upload from this device.
+  Future<void> resetRemote() {
+    final user = client.user.value;
+    if (!client.signedIn || user == null) {
+      return Future.error(const LkcException(code: LkcCode.perm, reason: 'signed_out'));
+    }
+    _soon?.cancel();
+    _opened = null;
+    running.value = false;
+    return _queue.enqueueReset((_) async {
+      final (sync, _) = await _pinned(user.id);
+      try {
+        final files = await sync.list();
+        // Delete non-key files first and identity.age last so a mid-reset network
+        // failure leaves identity.age intact and preserves local cursor state.
+        for (final f in files) {
+          if (f.name == lkcKeyFileName) continue;
+          await sync.delete(name: f.name, ifMatch: null);
+        }
+        if (files.any((f) => f.name == lkcKeyFileName)) {
+          await sync.delete(name: lkcKeyFileName, ifMatch: null);
+        }
+      } on LkcSyncError catch (e) {
+        throw e.exception;
+      }
+      await SyncKeyring.wipe(user.id);
+      final currentUid = client.user.value?.id;
+      if (currentUid == null || currentUid == user.id) {
+        _opened = null;
+        _account = null;
+        running.value = false;
+        tooNew.value = false;
+        lastFailure.value = null;
+        if (SqliteDb.isOpen) {
+          await syncCall(() => SyncLogEngine.forget(host: _host.call));
+        }
+      }
+    });
+  }
+
+  /// Syncs local records and writes a fresh snapshot under the current key so
+  /// any older unreadable log history is superseded immediately.
+  /// Pass [force] when compacting during channel activation before [enabled]
+  /// has flipped to true.
+  Future<void> syncAndCompact({bool force = false}) =>
+      _queue.enqueue((token) => _runDirect((s) => s.compact(), token, force: force));
 }
 
 /// While LK Cloud is the sync destination and the app is in the foreground
@@ -364,10 +455,21 @@ final class LkcSyncWatch {
         signedIn: () => log.client.signedIn && log.client.user.value != null,
         open: () => log.client.sync(log.app),
         toggle: log.enabled,
-        onRemoteChange: onRemoteChange,
+        onRemoteChange: () {
+          if (!log.resetting) onRemoteChange();
+        },
         bakFileName: bakFileName,
-        onLog: (seq) => unawaited(seq == null ? log.sync() : log.pull(seq)),
-        onKey: () => unawaited(log.keyChanged()),
+        onLog: (seq) {
+          if (!log.resetting) unawaited(seq == null ? log.sync() : log.pull(seq));
+        },
+        onKey: () {
+          if (log.resetting) return;
+          unawaited(
+            log.keyChanged().then((ok) {
+              if (ok && !log.resetting) onRemoteChange();
+            }),
+          );
+        },
         inBackground: inBackground,
       );
 

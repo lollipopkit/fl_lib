@@ -243,6 +243,26 @@ void main() {
     await expectLater(older, throwsA(isA<LkcException>()));
     await newer;
     expect(bound(), 'b');
+
+    // A local reset waits for an in-flight operation before forgetting the log.
+    SqliteDb.instance.execute("INSERT OR REPLACE INTO sync_state (k, v) VALUES ('log.cursor', '42');");
+    final opGate = Completer<void>();
+    unawaited(sync.debugTracked(() => opGate.future));
+    final resetFuture = sync.resetLocal();
+    await pumpEventQueue();
+    expect(sync.resetting, isTrue);
+    expect(
+      SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.cursor';").single['v'],
+      '42',
+      reason: 'resetLocal waits for in-flight operation before forgetting',
+    );
+    opGate.complete();
+    await resetFuture;
+    expect(sync.resetting, isFalse);
+    expect(
+      SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.cursor';"),
+      isEmpty,
+    );
   });
 
   test('a log Dart keeps carries the edits, and its snapshot covers them', () async {
@@ -619,6 +639,24 @@ void main() {
       await files.write('identity.age', Uint8List.fromList([9]));
       expect(
         requests.any((r) => r.method == 'PUT' && r.path == '/dav/lpkt-apps/srvbox_sync/identity.age'),
+        isTrue,
+      );
+    });
+
+    test('non-active binding works even while a different WebDAV remote is active', () async {
+      final activeRemote = makeWebdav(path: '/active/');
+      final otherRemote = makeWebdav(path: '/other/');
+      final sync = FileLogSync(
+        remote: () => activeRemote,
+        folder: 'srvbox_sync',
+        on: () => true,
+        webdavAccount: () => 'alice',
+      );
+
+      final files = sync.boundFilesForTest(otherRemote, requireActive: false)!;
+      await files.write('identity.age', Uint8List.fromList([7]));
+      expect(
+        requests.any((r) => r.method == 'PUT' && r.path == '/other/lpkt-apps/srvbox_sync/identity.age'),
         isTrue,
       );
     });

@@ -670,3 +670,29 @@ impl Host for FailPutHost {
         self.inner.warn(message);
     }
 }
+
+#[tokio::test]
+async fn compact_supersedes_unreadable_log_after_reset() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().compact_after = 1;
+    let old_device = Device::new("forgotten-pw");
+    old_device.host.edit("k", "old", Some(json!("secret")));
+    old_device.log(&log, &file).await.sync().await.unwrap();
+    log.drop_covered();
+
+    // Simulate remote reset: delete identity.age, wipe kept key & local state,
+    // and start fresh from a device with a new password and its own data.
+    *file.file.lock().unwrap() = None;
+    let fresh = Device::new("new-pw");
+    fresh.host.edit("k", "keep", Some(json!("v2")));
+    fresh.log(&log, &file).await.compact().await.unwrap();
+    log.drop_covered();
+
+    // A new device joining with the new password reads the new snapshot cleanly
+    // with no unreadable old data.
+    let joiner = Device::new("new-pw");
+    joiner.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(joiner.host.value("k", "keep"), Some(json!("v2")));
+    assert_eq!(joiner.host.value("k", "old"), None);
+    assert!(joiner.host.lock().warnings.is_empty());
+}

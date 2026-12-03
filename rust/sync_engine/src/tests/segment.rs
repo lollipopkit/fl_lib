@@ -87,3 +87,41 @@ async fn a_blob_its_device_removed_is_not_waited_for() {
     assert_eq!(b.host.value("font", "f1"), Some(json!("new")));
     assert_eq!(a.host.values(), b.host.values());
 }
+
+#[tokio::test]
+async fn segment_compact_closes_gap_after_remote_reset() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let a = Device::new("old-pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*a.host, "dav").await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    // Advance seg.n past 1 (below COMPACT_EVERY).
+    for i in 1..=3 {
+        a.host.edit("k", &format!("r{i}"), Some(json!(i)));
+        sa.sync().await.unwrap();
+    }
+
+    // Simulate remote reset: wipe folder & key, keep device A's local data,
+    // forget segment state (seg.n stays 3), switch to new password and compact.
+    files.files.lock().unwrap().clear();
+    *file.file.lock().unwrap() = None;
+    a.ring.forget("account").await.unwrap();
+    a.secrets.kept.lock().unwrap().clear();
+    *a.secrets.password.lock().unwrap() = Some("new-pw".into());
+    SegmentSync::<MemHost, MemFiles, SyncKey>::forget(&*a.host).await.unwrap();
+
+    let sa2 = a.segments(&files, &file).await;
+    sa2.compact().await.unwrap();
+
+    // A fresh device joining from cursor 0 reads device A's snapshot + future
+    // edits cleanly with no segment gap.
+    let b = Device::new("new-pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*b.host, "dav").await.unwrap();
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.values(), a.host.values());
+
+    a.host.edit("k", "after", Some(json!("ok")));
+    sa2.sync().await.unwrap();
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.value("k", "after"), Some(json!("ok")));
+}

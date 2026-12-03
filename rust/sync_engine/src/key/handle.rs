@@ -54,32 +54,62 @@ impl SyncKey {
         let id = self.id();
         let started_gen = self.ring.recheck_gen();
         let has_pending_write = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_writes.contains_key(&id);
-        if self.lock().checked_at.is_some_and(|(at, g)| at.elapsed() < RECHECK_AFTER && g == started_gen) && !has_pending_write {
-            let awaiting = self.lock().awaiting_secret_key;
-            // Waiting for a secret key: one stored since (no recheck asked)
-            // opens the file again at once.
-            if self.ring.secret_key_missing.borrow().contains(&id) || (awaiting && self.ring.secret_key().await?.is_none()) {
+        let recent = self.lock().checked_at.is_some_and(|(at, g)| at.elapsed() < RECHECK_AFTER && g == started_gen) && !has_pending_write;
+        let awaiting = self.lock().awaiting_secret_key;
+        let was_missing = self.ring.secret_key_missing.borrow().contains(&id);
+        let was_mismatch = self.ring.mismatch.borrow().contains(&id);
+        if recent && !awaiting && !was_missing && !was_mismatch && self.lock().opened.is_some() {
+            return Ok(None);
+        }
+        // Flush any committed remote key-file PUT whose local signing watermark
+        // save previously failed, without resending the PUT, even if the
+        // backup password was cleared meanwhile.
+        if has_pending_write {
+            self.flush_pending_write().await?;
+        }
+        // Once more when the password changed meanwhile: what was opened with
+        // the one before is to be sealed with it.
+        let mut pwd = match self.ring.password().await {
+            Ok(p) => p,
+            Err(Error::PasswordMissing) => {
+                {
+                    let mut s = self.lock();
+                    s.opened = None;
+                    s.checked_at = None;
+                    s.refused = None;
+                    s.awaiting_secret_key = false;
+                }
+                let table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
+                if table.is_current(&id, self) {
+                    self.ring.said_ok(&id);
+                }
+                return Err(Error::PasswordMissing);
+            }
+            Err(e) => return Err(e),
+        };
+        if recent {
+            if awaiting && self.ring.secret_key().await?.is_none() {
                 return Err(Error::SecretKeyMissing);
             }
             if !awaiting {
-                if self.ring.mismatch.borrow().contains(&id) {
-                    return Err(Error::PasswordMismatch(id));
-                }
-                if self.lock().opened.is_some() {
-                    return Ok(None);
+                if was_missing {
+                    let sk = self.ring.secret_key().await?;
+                    if sk.is_none() && self.lock().refused.is_none_or(|(t, m)| m && t == cred_tag(&pwd, None)) {
+                        return Err(Error::SecretKeyMissing);
+                    }
+                } else if was_mismatch {
+                    let sk = self.ring.secret_key().await?;
+                    let tag = cred_tag(&pwd, sk.as_ref());
+                    if self.lock().refused == Some((tag, false)) {
+                        return Err(Error::PasswordMismatch(id));
+                    }
                 }
             }
         }
         if self.lock().identities.is_empty() {
-            let kept = self.ring.secrets.kept(self.id()).await?;
+            let kept = self.ring.secrets.kept(id.clone()).await?;
             self.use_identities(lines(kept.as_deref(), false), false).await?;
         }
-        // Flush any committed remote key-file PUT whose local signing watermark
-        // save previously failed, without resending the PUT.
-        self.flush_pending_write().await?;
-        // Once more when the password changed meanwhile: what was opened with
-        // the one before is to be sealed with it.
-        let mut pwd = self.ring.password().await?;
         self.lock().awaiting_secret_key = false;
         let opened_sk = loop {
             let (sk, mut seen) = match self.open(&pwd, create).await {

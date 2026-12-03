@@ -468,15 +468,30 @@ impl KeyRing {
     }
 
     /// Before the backup password here changes from [previous]: the files of
-    /// the syncs on here, opened with it, are to be sealed with the new one.
-    /// Kept on this device until then, so a restart or a remote out of reach
-    /// meanwhile loses nothing; a file already waiting keeps the password it
-    /// is sealed with.
+    /// every known remote on this device (active in memory or opened before,
+    /// per [Secrets::epochs]) are to be sealed with the new one. Kept on this
+    /// device until then, so a restart, a disabled sync, or a remote out of
+    /// reach meanwhile loses nothing; a file already waiting keeps the
+    /// password it is sealed with.
     pub async fn password_changed(&self, previous: Option<String>) -> Result<()> {
         let Some(previous) = previous.filter(|p| !p.is_empty()) else { return Ok(()) };
         let mut st = self.0.pending_lock.lock().await;
         let mut pending = self.0.secrets.pending().await?;
-        let ids: Vec<String> = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).keys.keys().cloned().collect();
+        let mut ids: BTreeSet<String> = self
+            .0
+            .keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
+            .iter()
+            .filter(|(_, k)| !k.in_first_lookup())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in self.0.secrets.epochs().await?.into_keys() {
+            if !id.starts_with(TWO_FA_PREFIX) && validate_remote_id(&id).is_ok() {
+                ids.insert(id);
+            }
+        }
         for id in &ids {
             pending.entry(id.clone()).or_insert_with(|| previous.clone());
         }
