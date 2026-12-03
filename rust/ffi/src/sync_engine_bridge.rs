@@ -81,6 +81,13 @@ impl Host for DartHost {
         stamped(self.0.call("all", ()).await?)
     }
 
+    async fn stamps(&self, ids: Vec<(String, String)>) -> Result<Vec<Option<Hlc>>> {
+        let rows: Vec<Option<String>> = self.0.call("stamps", ids).await?;
+        rows.into_iter()
+            .map(|h| h.map(|s| s.parse().map_err(|_| Error::Host(format!("not a stamp: {s}")))).transpose())
+            .collect()
+    }
+
     async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
         stamped(self.0.call("pending", after.map(|h| h.to_string())).await?)
     }

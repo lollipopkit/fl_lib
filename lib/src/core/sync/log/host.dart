@@ -144,6 +144,11 @@ final class SyncHost {
         return null;
       }),
       'all' => syncReply(() => _rows(SyncRecorder.all())),
+      'stamps' => syncReply(() {
+        final pairs = [for (final p in (a as List).cast<List<Object?>>()) (p[0] as String, p[1] as String)];
+        final map = SyncRecorder.stampsOf(pairs);
+        return [for (final pair in pairs) map[pair]];
+      }),
       'pending' => syncReply(() => _rows(SyncRecorder.pending(a as String? ?? ''))),
       'read' => syncReply(() => _read(a as List)),
       'apply' => syncReply(() async => [

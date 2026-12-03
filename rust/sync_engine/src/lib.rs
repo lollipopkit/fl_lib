@@ -150,6 +150,9 @@ pub trait Host: Send + Sync + 'static {
     /// and what a device joining a log sends.
     fn all(&self) -> impl Future<Output = Result<Vec<Stamped>>> + Send;
 
+    /// Current stamps of [ids], in order (`None` when a record has no stamp).
+    fn stamps(&self, ids: Vec<(String, String)>) -> impl Future<Output = Result<Vec<Option<Hlc>>>> + Send;
+
     /// The records this device stamped after [after] (`None`: all of them),
     /// the oldest first: what the next send carries.
     fn pending(&self, after: Option<Hlc>) -> impl Future<Output = Result<Vec<Stamped>>> + Send;

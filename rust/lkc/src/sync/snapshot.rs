@@ -499,7 +499,14 @@ impl<S: Store> SyncClient<S> {
             self.ensure_personal_gen(*auth_gen)?;
         }
         match fetched {
-            Fetched::Missing => Ok(None),
+            Fetched::Missing => {
+                if auth.is_none() {
+                    self.ensure_unsigned_unchanged(start_session, start_gen)?;
+                } else {
+                    self.same_session(start_session)?;
+                }
+                Ok(None)
+            }
             Fetched::Saved(_) => {
                 let Some(snap) = found else {
                     return Err(Error::new(Kind::Invalid, "a snapshot without Sync-Log or Sync-Seq"));
@@ -523,6 +530,17 @@ impl<S: Store> SyncClient<S> {
         }
     }
 
+    fn ensure_unsigned_unchanged(&self, start_session: u64, start_gen: u64) -> Result<(), Error> {
+        let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        if self.session.identity() != Some(start_session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during download"));
+        }
+        if slot.generation != start_gen || (self.team.is_none() && slot.auth.is_some()) {
+            return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
+        }
+        Ok(())
+    }
+
     /// The log's snapshot and its bytes; `None` before there is one.
     pub async fn download_snapshot_bytes(&self) -> Result<Option<(Snapshot, Vec<u8>)>, Error> {
         self.download_snapshot_bytes_checked().await.map(|(found, _)| found)
@@ -535,12 +553,17 @@ impl<S: Store> SyncClient<S> {
     /// does).
     pub async fn download_snapshot_bytes_checked(&self) -> Result<(Option<(Snapshot, Vec<u8>)>, bool), Error> {
         let mut body = Vec::new();
+        let session = self.call_session()?;
         let auth = self.personal_auth_with_gen();
+        let start_gen = self.personal_generation();
         let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
         let verified = auth.is_some();
-        let Some(snap) = self.snapshot_into(Target::Memory(&mut body)).await? else {
+        let Some(snap) = self.under_session(Some(session), self.snapshot_into(Target::Memory(&mut body))).await? else {
             if let Some((auth_gen, _)) = auth {
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
+            } else {
+                self.ensure_unsigned_unchanged(session, start_gen)?;
             }
             return Ok((None, verified));
         };
@@ -553,6 +576,9 @@ impl<S: Store> SyncClient<S> {
                 return Err(superseded_log());
             }
             self.ensure_personal_gen(auth_gen)?;
+            self.same_session(session)?;
+        } else {
+            self.ensure_unsigned_unchanged(session, start_gen)?;
         }
         Ok((Some((snap, body)), verified))
     }

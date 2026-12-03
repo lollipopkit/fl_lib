@@ -707,6 +707,8 @@ void main() {
     await drag.moveBy(const Offset(-20, 0));
     await drag.moveBy(const Offset(-240, 0));
     await tester.pump();
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, greaterThan(200.0));
     gate.value = false;
     await tester.pump();
     await drag.up();
@@ -714,6 +716,52 @@ void main() {
 
     expect(find.text('page-0'), findsOneWidget);
     expect(find.text('page-1'), findsNothing);
+  });
+
+  testWidgets('Done button stays disabled and cannot complete an unsettled swipe', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate = true.vn;
+    addTearDown(gate.dispose);
+    var doneCalls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate : null,
+            onDone: (_) => doneCalls++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Drag past midpoint so PageView reports page 1 while the swipe is still active.
+    final drag = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await drag.moveBy(const Offset(-20, 0));
+    await drag.moveBy(const Offset(-240, 0));
+    await tester.pump();
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, greaterThan(200.0));
+
+    // Close page 0's gate and try tapping Done with a second pointer.
+    gate.value = false;
+    await tester.pump();
+    final doneButton = tester.widget<FilledButton>(find.byType(FilledButton));
+    expect(doneButton.onPressed, isNull);
+    await tester.tap(find.byType(FilledButton), warnIfMissed: false);
+    await tester.pump();
+    expect(doneCalls, 0);
+
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(doneCalls, 0);
+    expect(find.text('page-0'), findsOneWidget);
+    expect(scrollable.position.pixels, closeTo(0.0, 0.5));
   });
 
   testWidgets('closing page 0 gate mid-fling cancels fling and settles cleanly on page 0', (tester) async {
@@ -739,11 +787,70 @@ void main() {
 
     await tester.fling(find.byType(PageView), const Offset(-100, 0), 1200);
     await tester.pump(const Duration(milliseconds: 20));
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.isScrollingNotifier.value, isTrue);
+    expect(scrollable.position.pixels, greaterThan(0.0));
     gate.value = false;
     await tester.pumpAndSettle();
 
     expect(find.text('page-0'), findsOneWidget);
+    expect(scrollable.position.pixels, closeTo(0.0, 0.5));
+  });
+
+  testWidgets('closing page 0 gate during snap-back to page 1 still settles on page 0 even if touched', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate0 = true.vn;
+    final gate1 = true.vn;
+    addTearDown(gate0.dispose);
+    addTearDown(gate1.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [
+              Center(child: Text('page-0')),
+              Center(child: Text('page-1')),
+              Center(child: Text('page-2')),
+            ],
+            canProceed: (page) => switch (page) {
+              0 => gate0,
+              1 => gate1,
+              _ => null,
+            },
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Drag past page 1 toward page 2 while both gates are open, close page 1's
+    // gate on release to trigger snap-back to page 1, then close page 0's gate
+    // while snap-back is in flight and interrupt with a tap above the 0/1 midpoint.
+    final drag = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await drag.moveBy(const Offset(-20, 0));
+    await drag.moveBy(const Offset(-520, 0));
+    await tester.pump();
     final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, greaterThan(400.0));
+    gate1.value = false;
+    await tester.pump();
+    await drag.up();
+    await tester.pump(const Duration(milliseconds: 50));
+    gate0.value = false;
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Briefly hold and release while still above the 0/1 midpoint (> 200px).
+    final hold = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await tester.pump(const Duration(milliseconds: 16));
+    await hold.up();
+    await tester.pumpAndSettle();
+
+    expect(find.text('page-0'), findsOneWidget);
     expect(scrollable.position.pixels, closeTo(0.0, 0.5));
   });
 
@@ -816,5 +923,37 @@ void main() {
     pending.complete(true);
     await tester.pumpAndSettle();
     expect(doneCalls, 1);
+  });
+
+  testWidgets('disposing IntroPage mid-snap-back does not throw on disposed ValueNotifier', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate = true.vn;
+    addTearDown(gate.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.fling(find.byType(PageView), const Offset(-100, 0), 1200);
+    await tester.pump(const Duration(milliseconds: 20));
+    gate.value = false;
+    await tester.pump(const Duration(milliseconds: 20));
+
+    // Unmount IntroPage while snap-back animation is active.
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 }

@@ -359,6 +359,10 @@ final class LkcLogSync {
       throw const LkcException(code: LkcCode.perm, reason: 'account_changed', message: 'Opening superseded');
     }
     await syncCall(() => SyncLogEngine.bind(account: uid, host: _host.call));
+    if (!current()) {
+      throw const LkcException(code: LkcCode.perm, reason: 'account_changed', message: 'Opening superseded');
+    }
+    _account = uid;
   }
 
   @visibleForTesting
@@ -440,8 +444,7 @@ final class LkcLogSync {
       final effectiveTarget = targetId ?? boundUid;
       final canForgetLocal = effectiveTarget == null ||
           boundUid == effectiveTarget ||
-          (boundUid == null && currentUid == null) ||
-          currentUid == effectiveTarget;
+          (boundUid == null && (currentUid == null || currentUid == effectiveTarget));
       if (canForgetLocal) {
         _opened = null;
         if (_account == null || _account == effectiveTarget) _account = null;
@@ -488,7 +491,7 @@ final class LkcLogSync {
       await SyncKeyring.wipe(user.id);
       final boundUid = _sqliteBoundAccount();
       final currentUid = client.user.value?.id;
-      if (boundUid == user.id || (boundUid == null && currentUid == null) || currentUid == user.id) {
+      if (boundUid == user.id || (boundUid == null && (currentUid == null || currentUid == user.id))) {
         _opened = null;
         if (_account == null || _account == user.id) _account = null;
         running.value = false;

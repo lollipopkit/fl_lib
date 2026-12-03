@@ -5,6 +5,7 @@ import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -135,9 +136,28 @@ final class _IntroPageState extends State<IntroPage> {
   var _userDragging = false;
   var _snappingBack = false;
   var _snapGen = 0;
+  var _disposed = false;
+  final _unsettled = false.vn;
   final _watchedGates = <ValueListenable<bool>>[];
 
   int get _barrierStartPage => _scrolling ? _settledPage : _currentPage.value;
+
+  void _setScrollState({bool? scrolling, bool? snappingBack}) {
+    if (scrolling != null) _scrolling = scrolling;
+    if (snappingBack != null) _snappingBack = snappingBack;
+    if (_disposed || !mounted) return;
+    final unsettled = _scrolling || _snappingBack;
+    if (_unsettled.value == unsettled) return;
+    if (WidgetsBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_disposed || !mounted) return;
+        final latest = _scrolling || _snappingBack;
+        if (_unsettled.value != latest) _unsettled.value = latest;
+      });
+    } else {
+      _unsettled.value = unsettled;
+    }
+  }
 
   /// Read through, never cached. The caller rebuilds these args whenever the
   /// layout changes — a rotation, a resized window, a keyboard appearing — and
@@ -176,7 +196,9 @@ final class _IntroPageState extends State<IntroPage> {
 
   @override
   void dispose() {
+    _disposed = true;
     _clearGateListeners();
+    _unsettled.dispose();
     _pageController.dispose();
     _currentPage.dispose();
     super.dispose();
@@ -228,7 +250,7 @@ final class _IntroPageState extends State<IntroPage> {
   Future<void> _snapBackToBarrier(int page) async {
     if (_snappingBack || _movingOn || _programmaticBack || !mounted || !_pageController.hasClients) return;
     final myGen = ++_snapGen;
-    _snappingBack = true;
+    _setScrollState(scrolling: true, snappingBack: true);
     try {
       await _pageController.animateToPage(
         page,
@@ -237,21 +259,33 @@ final class _IntroPageState extends State<IntroPage> {
       );
     } finally {
       if (myGen == _snapGen) {
-        _snappingBack = false;
+        _setScrollState(snappingBack: false);
         if (mounted && _pageController.hasClients) {
           final pos = _pageController.position;
           final viewport = pos.viewportDimension;
           final targetPixels = page * viewport;
-          if (viewport > 0 && (pos.pixels - targetPixels).abs() <= precisionErrorTolerance) {
-            _scrolling = false;
+          final currentBarrier = _firstForwardBarrier(_settledPage);
+          final barrierStillAllows = currentBarrier == null || page <= currentBarrier;
+          final atTarget = viewport > 0 && (pos.pixels - targetPixels).abs() <= precisionErrorTolerance;
+          final stillMoving = pos.isScrollingNotifier.value;
+          if (atTarget && barrierStillAllows && !stillMoving) {
+            _setScrollState(scrolling: false);
             _userDragging = false;
             _settledPage = page;
             _clearGateListeners();
           } else {
-            // Interrupted before reaching the barrier: keep `_scrolling` active
-            // and preserve the original `_settledPage` so the closed gate still
-            // applies.
-            _syncGateListeners();
+            // Interrupted, still running a ballistic correction, or an earlier
+            // gate closed during snap-back: keep `_scrolling` active and
+            // preserve the original `_settledPage` while a correction runs,
+            // but settle if scrolling has stopped at a legal position so
+            // `_unsettled` cannot get stuck.
+            if (!stillMoving && !_userDragging && !_enforceBarrierOnFling()) {
+              _setScrollState(scrolling: false);
+              _settledPage = _currentPage.value;
+              _clearGateListeners();
+            } else {
+              _syncGateListeners();
+            }
           }
         }
       }
@@ -265,12 +299,11 @@ final class _IntroPageState extends State<IntroPage> {
         // User touched / grabbed the PageView: cancel any in-flight snap-back
         // ownership and keep the barrier active against the original settled page.
         _snapGen++;
-        _snappingBack = false;
-        _scrolling = true;
+        _setScrollState(scrolling: true, snappingBack: false);
         _userDragging = true;
         _syncGateListeners();
       } else if (!_movingOn && !_programmaticBack && !_snappingBack) {
-        _scrolling = true;
+        _setScrollState(scrolling: true);
         _userDragging = false;
         _syncGateListeners();
       }
@@ -293,7 +326,7 @@ final class _IntroPageState extends State<IntroPage> {
       _userDragging = false;
       if (_snappingBack) return false;
       if (!_movingOn && !_programmaticBack && _enforceBarrierOnFling()) return false;
-      _scrolling = false;
+      _setScrollState(scrolling: false);
       _settledPage = _currentPage.value;
       _clearGateListeners();
     }
@@ -395,10 +428,15 @@ final class _IntroPageState extends State<IntroPage> {
 
   Widget _buildNext(BuildContext context) {
     final gate = _args.canProceed?.call(_currentPage.value);
-    if (gate == null) return _nextButton(context, enabled: true);
     return ValBuilder(
-      listenable: gate,
-      builder: (allowed) => _nextButton(context, enabled: allowed),
+      listenable: _unsettled,
+      builder: (unsettled) {
+        if (gate == null) return _nextButton(context, enabled: !unsettled);
+        return ValBuilder(
+          listenable: gate,
+          builder: (allowed) => _nextButton(context, enabled: !unsettled && allowed),
+        );
+      },
     );
   }
 
@@ -485,10 +523,11 @@ final class _IntroPageState extends State<IntroPage> {
   var _advancing = false;
 
   Future<void> _onTapNext(BuildContext context) async {
-    if (_advancing) return;
+    if (_advancing || _scrolling || _snappingBack) return;
     _advancing = true;
     try {
       final page = _currentPage.value;
+      if (page != _settledPage) return;
       final gen = _pageGen;
       final startCount = _pageCount;
       if (page < 0 || page >= startCount) return;
@@ -497,8 +536,11 @@ final class _IntroPageState extends State<IntroPage> {
       // The gate as it is now, and again once the hook answered.
       bool open() => _args.canProceed?.call(page)?.value ?? true;
       bool sameStep() =>
+          !_scrolling &&
+          !_snappingBack &&
           _pageGen == gen &&
           _currentPage.value == page &&
+          _settledPage == page &&
           _pageCount == startCount &&
           hasNext == startHasNext &&
           page < _args.pages.length &&
@@ -591,7 +633,7 @@ final class _IntroPageState extends State<IntroPage> {
     _advancing = true;
     _programmaticBack = true;
     _snapGen++;
-    _snappingBack = false;
+    _setScrollState(snappingBack: false);
     try {
       await _pageController.previousPage(
         duration: context.motion(_switchDuration),
@@ -600,10 +642,17 @@ final class _IntroPageState extends State<IntroPage> {
     } finally {
       _programmaticBack = false;
       _advancing = false;
-      _scrolling = false;
-      if (mounted) {
-        _settledPage = _currentPage.value;
-        _clearGateListeners();
+      final stillActive =
+          _userDragging || (mounted && _pageController.hasClients && _pageController.position.isScrollingNotifier.value);
+      if (!stillActive) {
+        _setScrollState(scrolling: false, snappingBack: false);
+        if (mounted) {
+          _settledPage = _currentPage.value;
+          _clearGateListeners();
+        }
+      } else {
+        _setScrollState(scrolling: true, snappingBack: false);
+        if (mounted) _syncGateListeners();
       }
     }
   }
@@ -611,7 +660,7 @@ final class _IntroPageState extends State<IntroPage> {
   Future<void> _toNext() async {
     _movingOn = true;
     _snapGen++;
-    _snappingBack = false;
+    _setScrollState(snappingBack: false);
     try {
       await _pageController.nextPage(
         duration: context.motion(_switchDuration),
@@ -619,10 +668,17 @@ final class _IntroPageState extends State<IntroPage> {
       );
     } finally {
       _movingOn = false;
-      _scrolling = false;
-      if (mounted) {
-        _settledPage = _currentPage.value;
-        _clearGateListeners();
+      final stillActive =
+          _userDragging || (mounted && _pageController.hasClients && _pageController.position.isScrollingNotifier.value);
+      if (!stillActive) {
+        _setScrollState(scrolling: false, snappingBack: false);
+        if (mounted) {
+          _settledPage = _currentPage.value;
+          _clearGateListeners();
+        }
+      } else {
+        _setScrollState(scrolling: true, snappingBack: false);
+        if (mounted) _syncGateListeners();
       }
     }
   }

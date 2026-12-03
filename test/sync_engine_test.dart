@@ -263,6 +263,18 @@ void main() {
       SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.cursor';"),
       isEmpty,
     );
+
+    // When SQLite is bound to account B and a fresh coordinator has live user A
+    // (before A opens), resetLocal must not wipe B's bound SQLite state.
+    SqliteDb.instance.execute("INSERT OR REPLACE INTO sync_state (k, v) VALUES ('log.account', 'b');");
+    SqliteDb.instance.execute("INSERT OR REPLACE INTO sync_state (k, v) VALUES ('log.cursor', '99');");
+    final freshSync = LkcLogSync(client: client, app: 'test', enabled: enabled);
+    await freshSync.resetLocal();
+    expect(
+      SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.cursor';").single['v'],
+      '99',
+      reason: 'live user A must not clear SQLite state bound to account B',
+    );
   });
 
   test('a log Dart keeps carries the edits, and its snapshot covers them', () async {

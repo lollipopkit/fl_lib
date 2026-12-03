@@ -316,7 +316,7 @@ impl KeyRing {
     /// a remote (either in-flight in this process or recorded durably before
     /// promotion finished), preserving that staged key so recovery can finish.
     pub async fn store_secret_key(&self, key: &str) -> Result<()> {
-        let held = self.0.secret_key().await?.map(|k| k.format().to_string());
+        let held = self.0.secrets.secret_key().await?.as_deref().and_then(held_text);
         self.store_secret_key_replacing(key, held.as_deref()).await
     }
 
@@ -358,16 +358,7 @@ impl KeyRing {
         let replacing_different_key = existing.as_ref().is_some_and(|k| k.as_str() != formatted.as_str())
             || staged.as_ref().is_some_and(|k| k.format().as_str() != formatted.as_str());
         if replacing_different_key {
-            if pending.keys().any(|k| k.starts_with(WRITE_INTENT_PREFIX)) {
-                return Err(Error::Host("a secret key has an unresolved remote write intent; refusing conflicting import".into()));
-            }
-            let has_pending_write = {
-                let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-                !table.pending_writes.is_empty()
-            };
-            if has_pending_write {
-                return Err(Error::Host("a secret key has a pending remote commit; refusing conflicting import".into()));
-            }
+            self.0.ensure_no_unresolved_remote_writes(&pending)?;
         }
         if let Some(ref staged_key) = staged
             && staged_key.format().as_str() != formatted.as_str()
@@ -378,9 +369,8 @@ impl KeyRing {
                 return Err(Error::Host("a staged secret key has a committed remote write; refusing conflicting import".into()));
             }
         }
-        // Re-read the held key with no intervening awaits before writing so
-        // any key synced from iCloud Keychain during the checks above is not
-        // overwritten unasked.
+        // Re-read the held key immediately before writing to narrow the window
+        // in which an iCloud Keychain sync could land during the checks above.
         let latest = self.0.secrets.secret_key().await?.as_deref().and_then(held_text);
         if let Some(ref cur) = latest
             && cur.as_str() != formatted.as_str()
@@ -389,16 +379,7 @@ impl KeyRing {
             return Err(Error::SecretKeyChanged(cur.to_string()));
         }
         if latest.as_ref().is_some_and(|k| k.as_str() != formatted.as_str()) {
-            if pending.keys().any(|k| k.starts_with(WRITE_INTENT_PREFIX)) {
-                return Err(Error::Host("a secret key has an unresolved remote write intent; refusing conflicting import".into()));
-            }
-            let has_pending_write = {
-                let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-                !table.pending_writes.is_empty()
-            };
-            if has_pending_write {
-                return Err(Error::Host("a secret key has a pending remote commit; refusing conflicting import".into()));
-            }
+            self.0.ensure_no_unresolved_remote_writes(&pending)?;
         }
         self.0.secrets.import_secret_key(formatted).await?;
         init.committed_staged = None;
@@ -406,7 +387,22 @@ impl KeyRing {
         self.0.bump_recheck_gen();
         Ok(())
     }
+}
 
+impl RingInner {
+    fn ensure_no_unresolved_remote_writes(&self, pending: &HashMap<String, String>) -> Result<()> {
+        if pending.keys().any(|k| k.starts_with(WRITE_INTENT_PREFIX)) {
+            return Err(Error::Host("a secret key has an unresolved remote write intent; refusing conflicting import".into()));
+        }
+        let has_pending_write = {
+            let table = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            !table.pending_writes.is_empty()
+        };
+        if has_pending_write {
+            return Err(Error::Host("a secret key has a pending remote commit; refusing conflicting import".into()));
+        }
+        Ok(())
+    }
 }
 
 /// A held secret key's text to compare: its canonical form, or (one no

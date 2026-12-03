@@ -284,7 +284,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
             let mut resolved: Vec<Option<(Hlc, Read)>> = vec![None; chunk.len()];
             for _ in 0..MAX_REREADS {
                 let ids: Vec<(String, String)> = to_read.iter().map(|&(i, _)| (chunk[i].c.clone(), chunk[i].id.clone())).collect();
-                let read = match self.host.read(ids).await {
+                let read = match self.host.read(ids.clone()).await {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = self.record_signed_blobs(&sender.newly_signed).await;
@@ -302,29 +302,22 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                     let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
                     return Err(e);
                 }
-                let all_stamps = match self.host.all().await {
-                    Ok(all) => all,
+                let after_stamps = match self.host.stamps(ids).await {
+                    Ok(s) => s,
                     Err(e) => {
                         let _ = self.record_signed_blobs(&sender.newly_signed).await;
                         let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
                         return Err(e);
                     }
                 };
-                let mut latest: HashMap<(String, String), Hlc> = HashMap::new();
-                for s in all_stamps {
-                    latest
-                        .entry((s.c, s.id))
-                        .and_modify(|h| {
-                            if s.h > *h {
-                                *h = s.h;
-                            }
-                        })
-                        .or_insert(s.h);
+                if after_stamps.len() != to_read.len() {
+                    let _ = self.record_signed_blobs(&sender.newly_signed).await;
+                    let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
+                    return Err(Error::Host(format!("stamps {} of {} records", after_stamps.len(), to_read.len())));
                 }
                 let mut retry = Vec::new();
-                for ((idx, h_before), val) in to_read.into_iter().zip(read) {
-                    let r = &chunk[idx];
-                    match latest.get(&(r.c.clone(), r.id.clone())).copied() {
+                for (((idx, h_before), val), h_after) in to_read.into_iter().zip(read).zip(after_stamps) {
+                    match h_after {
                         Some(h_after) if h_after == h_before => {
                             resolved[idx] = Some((h_before, val));
                         }

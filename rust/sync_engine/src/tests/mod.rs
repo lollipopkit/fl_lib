@@ -83,6 +83,11 @@ impl Host for MemHost {
         Ok(all)
     }
 
+    async fn stamps(&self, ids: Vec<(String, String)>) -> Result<Vec<Option<Hlc>>> {
+        let s = self.lock();
+        Ok(ids.into_iter().map(|k| s.records.get(&k).map(|(h, _)| *h)).collect())
+    }
+
     async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
         Ok(self.all().await?.into_iter().filter(|r| r.h.device == self.device && after.is_none_or(|a| r.h > a)).collect())
     }

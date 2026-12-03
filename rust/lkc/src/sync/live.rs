@@ -24,13 +24,21 @@ impl<S: Store> SyncClient<S> {
             sync: Arc<SyncClient<S>>,
             session: Option<u64>,
             body: Option<Body>,
-            buffer: Vec<u8>,
+            parser: SseParser,
             wait: Duration,
             /// Waited before the next connection, once [Event::Lost] is out.
             retry: Option<Duration>,
         }
         let session = self.call_session().ok();
-        let start = Listen { chan, sync: self, session, body: None, buffer: Vec::new(), wait: Duration::from_secs(1), retry: None };
+        let start = Listen {
+            chan,
+            sync: self,
+            session,
+            body: None,
+            parser: SseParser::new(MAX_SSE_FRAME),
+            wait: Duration::from_secs(1),
+            retry: None,
+        };
         futures_util::stream::unfold(start, |mut st| async move {
             let session = st.session?;
             if st.sync.session.identity() != Some(session) {
@@ -47,7 +55,7 @@ impl<S: Store> SyncClient<S> {
                 if st.sync.session.identity() != Some(session) {
                     return None;
                 }
-                match take_event(&mut st.buffer) {
+                match st.parser.take_event() {
                     Ok(Some(event)) => {
                         if let Some(event) = st.sync.heard(&event) {
                             return Some((event, st));
@@ -57,7 +65,7 @@ impl<S: Store> SyncClient<S> {
                     Ok(None) => {}
                     Err(()) => {
                         st.body = None;
-                        st.buffer = Vec::new();
+                        st.parser.clear();
                         let wait = st.wait;
                         st.wait = (st.wait * 2).min(MAX_BACKOFF);
                         st.retry = Some(wait);
@@ -73,7 +81,7 @@ impl<S: Store> SyncClient<S> {
                     match connect {
                         Ok(body) => {
                             st.body = Some(body);
-                            st.buffer.clear();
+                            st.parser.clear();
                             st.wait = Duration::from_secs(1);
                             return Some((Event::Connected, st));
                         }
@@ -93,13 +101,14 @@ impl<S: Store> SyncClient<S> {
                 };
                 let lost = match next {
                     Some(Ok(chunk)) => {
-                        st.buffer.extend_from_slice(&chunk);
+                        st.parser.push(&chunk);
                         continue;
                     }
                     Some(Err(e)) => format!("the event stream failed: {e}"),
                     None => "the event stream ended".to_string(),
                 };
                 st.body = None;
+                st.parser.clear();
                 let wait = st.wait;
                 st.wait = (st.wait * 2).min(MAX_BACKOFF);
                 st.retry = Some(wait);
@@ -147,20 +156,102 @@ impl<S: Store> SyncClient<S> {
     }
 }
 
+/// Incremental SSE frame parser supporting LF, CRLF, and CR line endings
+/// across arbitrary chunk boundaries, with a per-frame size cap applied only
+/// to the event payload (excluding delimiter bytes).
+struct SseParser {
+    buffer: Vec<u8>,
+    /// The previous blank-line delimiter ended on a `\r` at the end of a chunk;
+    /// consume one optional leading `\n` on the next chunk so a split CRLF does
+    /// not leak into the following event or its frame-size budget.
+    skip_leading_lf: bool,
+    max_frame: usize,
+}
+
+impl SseParser {
+    fn new(max_frame: usize) -> Self {
+        Self { buffer: Vec::new(), skip_leading_lf: false, max_frame }
+    }
+
+    fn clear(&mut self) {
+        if self.buffer.capacity() > self.max_frame {
+            self.buffer = Vec::new();
+        } else {
+            self.buffer.clear();
+        }
+        self.skip_leading_lf = false;
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.skip_leading_lf && !bytes.is_empty() {
+            self.skip_leading_lf = false;
+            if bytes[0] == b'\n' {
+                bytes = &bytes[1..];
+            }
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The next complete event in the buffer (its `data:` lines as JSON), taken
+    /// out; comments (`: ping`) and other fields are skipped. Returns `Err(())`
+    /// when a single frame (complete or incomplete) exceeds `max_frame`.
+    fn take_event(&mut self) -> Result<Option<Value>, ()> {
+        loop {
+            let Some((block_end, next_start, trailing_cr)) = find_delimiter(&self.buffer) else {
+                let payload_len = self.buffer.len() - pending_delimiter_suffix(&self.buffer);
+                return if payload_len > self.max_frame { Err(()) } else { Ok(None) };
+            };
+            if block_end > self.max_frame {
+                return Err(());
+            }
+            let block: Vec<u8> = self.buffer.drain(..next_start).collect();
+            if trailing_cr {
+                self.skip_leading_lf = true;
+            }
+            let text = String::from_utf8_lossy(&block[..block_end]);
+            let data: String = sse_lines(&text).filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect::<Vec<_>>().join("\n");
+            if data.is_empty() {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str(&data) {
+                return Ok(Some(value));
+            }
+        }
+    }
+}
+
 /// Finds the first SSE blank-line delimiter in [buffer], supporting LF, CRLF,
-/// and CR line endings (including CRLF split across chunks).
-/// Returns `(block_end, next_start)`.
-fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
+/// and bare CR line endings (including CRLF split across chunks).
+/// Returns `(block_end, next_start, trailing_cr)` where `trailing_cr` is true
+/// when the blank-line terminator is a `\r` at the very end of [buffer] (so a
+/// following `\n` in the next chunk belongs to this delimiter and must be skipped).
+fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize, bool)> {
     let len = buffer.len();
+    if len == 0 {
+        return None;
+    }
+    // A leading blank line ends an empty event immediately rather than
+    // counting toward the following event's payload size.
+    match buffer[0] {
+        b'\n' => return Some((0, 1, false)),
+        b'\r' => {
+            if len == 1 {
+                return Some((0, 1, true));
+            }
+            let next = if buffer[1] == b'\n' { 2 } else { 1 };
+            return Some((0, next, false));
+        }
+        _ => {}
+    }
     let mut i = 0;
     while i < len {
-        let (first_end, first_was_crlf) = match buffer[i] {
-            b'\n' => (i + 1, false),
+        let first_end = match buffer[i] {
+            b'\n' => i + 1,
             b'\r' => {
                 if i + 1 == len {
                     return None;
                 }
-                if buffer[i + 1] == b'\n' { (i + 2, true) } else { (i + 1, false) }
+                if buffer[i + 1] == b'\n' { i + 2 } else { i + 1 }
             }
             _ => {
                 i += 1;
@@ -171,18 +262,15 @@ fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
             return None;
         }
         match buffer[first_end] {
-            b'\n' => return Some((i, first_end + 1)),
+            b'\n' => return Some((i, first_end + 1, false)),
             b'\r' => {
                 if first_end + 1 == len {
-                    if first_was_crlf {
-                        // Wait for a possible trailing `\n` of `\r\n\r\n`.
-                        return None;
-                    }
-                    // Bare `\r\r` or `\n\r` at buffer end: complete blank line.
-                    return Some((i, first_end + 1));
+                    // Dispatch immediately on CR (valid SSE line ending) and let
+                    // SseParser skip one optional trailing LF in the next chunk.
+                    return Some((i, first_end + 1, true));
                 }
                 let next = if buffer[first_end + 1] == b'\n' { first_end + 2 } else { first_end + 1 };
-                return Some((i, next));
+                return Some((i, next, false));
             }
             _ => i = first_end,
         }
@@ -190,36 +278,23 @@ fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Trailing bytes in an incomplete buffer that may be the first line ending of
+/// the upcoming blank-line delimiter (`\r\n`, `\n`, or `\r`), excluded from
+/// the incomplete frame's payload size so complete and incomplete frames share
+/// the exact same payload limit.
+fn pending_delimiter_suffix(buffer: &[u8]) -> usize {
+    if buffer.ends_with(b"\r\n") {
+        2
+    } else if matches!(buffer.last(), Some(b'\n' | b'\r')) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Splits an SSE frame block into lines across CRLF, LF, and bare CR endings.
 fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split('\n').flat_map(|part| part.strip_suffix('\r').unwrap_or(part).split('\r'))
-}
-
-/// The next complete event in [buffer] (its `data:` lines as JSON), taken
-/// out; comments (`: ping`) and other fields are skipped. Returns `Err(())`
-/// when a single frame (complete or incomplete) exceeds [`MAX_SSE_FRAME`].
-fn take_event(buffer: &mut Vec<u8>) -> Result<Option<Value>, ()> {
-    take_event_with_cap(buffer, MAX_SSE_FRAME)
-}
-
-pub(super) fn take_event_with_cap(buffer: &mut Vec<u8>, max_frame: usize) -> Result<Option<Value>, ()> {
-    loop {
-        let Some((block_end, next_start)) = find_delimiter(buffer) else {
-            return if buffer.len() > max_frame { Err(()) } else { Ok(None) };
-        };
-        if block_end > max_frame {
-            return Err(());
-        }
-        let block: Vec<u8> = buffer.drain(..next_start).collect();
-        let text = String::from_utf8_lossy(&block[..block_end]);
-        let data: String = sse_lines(&text).filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect::<Vec<_>>().join("\n");
-        if data.is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str(&data) {
-            return Ok(Some(value));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -227,33 +302,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn take_event_handles_crlf_cr_split_crlf_and_frame_cap() {
-        // CRLF split across chunks
-        let mut buf = b"data: {\"a\":1}\r\n\r".to_vec();
-        assert_eq!(take_event_with_cap(&mut buf, 1024), Ok(None));
-        buf.extend_from_slice(b"\ndata: {\"a\":2}\r\n\r\n");
-        assert_eq!(take_event_with_cap(&mut buf, 1024), Ok(Some(serde_json::json!({"a": 1}))));
-        assert_eq!(take_event_with_cap(&mut buf, 1024), Ok(Some(serde_json::json!({"a": 2}))));
-        assert_eq!(take_event_with_cap(&mut buf, 1024), Ok(None));
+    fn sse_parser_handles_crlf_cr_split_crlf_and_frame_cap() {
+        // \r\n\r dispatches immediately without waiting for another byte, and
+        // consumes the optional trailing \n on the next chunk.
+        let mut p = SseParser::new(1024);
+        p.push(b"data: {\"a\":1}\r\n\r");
+        assert_eq!(p.take_event(), Ok(Some(serde_json::json!({"a": 1}))));
+        assert_eq!(p.take_event(), Ok(None));
+        p.push(b"\ndata: {\"a\":2}\r\n\r\n");
+        assert_eq!(p.take_event(), Ok(Some(serde_json::json!({"a": 2}))));
+        assert_eq!(p.take_event(), Ok(None));
+
+        // \r\n\r followed directly by next event (no trailing \n) keeps all bytes.
+        p.push(b"data: {\"a\":3}\r\n\r");
+        assert_eq!(p.take_event(), Ok(Some(serde_json::json!({"a": 3}))));
+        p.push(b"data: {\"a\":4}\r\n\r\n");
+        assert_eq!(p.take_event(), Ok(Some(serde_json::json!({"a": 4}))));
+        assert_eq!(p.take_event(), Ok(None));
 
         // Bare CR delimiters and multi-line CR frame
-        let mut cr = b"id: 1\rdata: {\"b\":3}\r\r".to_vec();
-        assert_eq!(take_event_with_cap(&mut cr, 1024), Ok(Some(serde_json::json!({"b": 3}))));
-        assert!(cr.is_empty());
+        let mut cr = SseParser::new(1024);
+        cr.push(b"id: 1\rdata: {\"b\":3}\r\r");
+        assert_eq!(cr.take_event(), Ok(Some(serde_json::json!({"b": 3}))));
+        assert!(cr.buffer.is_empty());
 
         // Multiple small complete events in one buffer larger than cap remain valid
-        let mut multi = Vec::new();
+        let mut multi = SseParser::new(64);
         for i in 0..10 {
-            multi.extend_from_slice(format!("data: {{\"n\":{i}}}\n\n").as_bytes());
+            multi.push(format!("data: {{\"n\":{i}}}\n\n").as_bytes());
         }
-        assert!(multi.len() > 64);
+        assert!(multi.buffer.len() > 64);
         for i in 0..10 {
-            assert_eq!(take_event_with_cap(&mut multi, 64), Ok(Some(serde_json::json!({"n": i}))));
+            assert_eq!(multi.take_event(), Ok(Some(serde_json::json!({"n": i}))));
         }
-        assert_eq!(take_event_with_cap(&mut multi, 64), Ok(None));
+        assert_eq!(multi.take_event(), Ok(None));
+
+        // Exact cap event followed by split \n | \n succeeds (same limit for complete & incomplete)
+        let cap = 64;
+        let prefix = "data: {\"s\":\"";
+        let suffix = "\"}";
+        let pad = "a".repeat(cap - prefix.len() - suffix.len());
+        let exact = format!("{prefix}{pad}{suffix}");
+        assert_eq!(exact.len(), cap);
+        let mut split_lf = SseParser::new(cap);
+        split_lf.push(format!("{exact}\n").as_bytes());
+        assert_eq!(split_lf.take_event(), Ok(None));
+        split_lf.push(b"\n");
+        assert_eq!(split_lf.take_event(), Ok(Some(serde_json::json!({"s": pad}))));
+
+        // Exact cap event after mixed LF + split CRLF (\n\r | \n) does not count leftover \n
+        let mut mixed = SseParser::new(cap);
+        mixed.push(b"data: {\"k\":1}\n\r");
+        assert_eq!(mixed.take_event(), Ok(Some(serde_json::json!({"k": 1}))));
+        mixed.push(format!("\n{exact}\r\n").as_bytes());
+        assert_eq!(mixed.take_event(), Ok(None));
+        mixed.push(b"\r\n");
+        assert_eq!(mixed.take_event(), Ok(Some(serde_json::json!({"s": pad}))));
 
         // Oversized incomplete frame triggers Err(())
-        let mut huge = vec![b'x'; 65];
-        assert_eq!(take_event_with_cap(&mut huge, 64), Err(()));
+        let mut huge = SseParser::new(64);
+        huge.push(&[b'x'; 65]);
+        assert_eq!(huge.take_event(), Err(()));
+        // Oversized payload with trailing \n still triggers Err(())
+        let mut huge_lf = SseParser::new(64);
+        huge_lf.push(&[b'x'; 65]);
+        huge_lf.push(b"\n");
+        assert_eq!(huge_lf.take_event(), Err(()));
     }
 }

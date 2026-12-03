@@ -652,4 +652,10 @@ async fn a_held_value_no_longer_a_key_is_replaced_once_the_person_saw_it() {
     assert!(matches!(d.ring.store_secret_key_replacing(&typed, None).await, Err(Error::SecretKeyChanged(_))));
     d.ring.store_secret_key_replacing(&typed, Some("  S1-not-a-key ")).await.unwrap();
     assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(typed.as_str()));
+
+    // `store_secret_key` also replaces an unparseable held value instead of failing with Unreadable.
+    *d.secrets.secret_key.lock().unwrap() = Some("S1-corrupt".into());
+    let replacement = fl_lkc::secret_key::SecretKey::generate().format().to_string();
+    d.ring.store_secret_key(&replacement).await.unwrap();
+    assert_eq!(d.secrets.secret_key.lock().unwrap().as_deref(), Some(replacement.as_str()));
 }

@@ -627,6 +627,9 @@ impl Host for FailPutHost {
     async fn all(&self) -> Result<Vec<Stamped>> {
         self.inner.all().await
     }
+    async fn stamps(&self, ids: Vec<(String, String)>) -> Result<Vec<Option<Hlc>>> {
+        self.inner.stamps(ids).await
+    }
     async fn pending(&self, after: Option<Hlc>) -> Result<Vec<Stamped>> {
         self.inner.pending(after).await
     }
