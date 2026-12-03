@@ -1,0 +1,4 @@
+interface:
+  display_name: "fl_lib"
+  short_description: "Use fl_lib widgets, sheets, panes, theme, storage, sync, and utils in Flutter apps"
+  default_prompt: "Use $fl-lib to follow fl_lib widget, sheet, layout, storage, sync, and theming conventions."

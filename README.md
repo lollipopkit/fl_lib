@@ -54,5 +54,13 @@ dependencies:
 
 If consumed via `git:` instead of a submodule, pin both `fl_lib` and `fl_lib_scan` to the same full 40-character commit SHA (or add a `dependency_overrides` entry for `fl_lib`), because `fl_lib_scan` references `fl_lib` via `path: ../..`.
 
+### Agent Skill
+
+```bash
+npx skills add lppcg/fl_lib
+```
+
+Skill source lives in [`skills/fl-lib/SKILL.md`](skills/fl-lib/SKILL.md).
+
 ### Attention
-Remember to run `./export_all.dart` after changing any file in this library.
+`lib/fl_lib.dart` is maintained directly; add exports manually (preserving `show`/`hide` clauses) when introducing public APIs.
