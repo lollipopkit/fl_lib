@@ -59,7 +59,14 @@ impl SyncKey {
         let was_missing = self.ring.secret_key_missing.borrow().contains(&id);
         let was_mismatch = self.ring.mismatch.borrow().contains(&id);
         if recent && !awaiting && !was_missing && !was_mismatch && self.lock().opened.is_some() {
-            return Ok(None);
+            let epoch = self.lock().epoch;
+            let epochs = self.ring.secrets.epochs().await?;
+            if epochs.get(&id).copied().is_none_or(|floor| epoch >= floor) {
+                return Ok(None);
+            }
+            let mut s = self.lock();
+            s.opened = None;
+            s.checked_at = None;
         }
         // Flush any committed remote key-file PUT whose local signing watermark
         // save previously failed, without resending the PUT, even if the
@@ -131,7 +138,11 @@ impl SyncKey {
             // it still holds: one released meanwhile settles nothing and stops
             // there, its replacement's settlement standing.
             seen.read.settles = self.settles_now(seen.read.settles);
-            let current = || self.registered() && self.lock().opened.as_ref().is_some_and(|(v, _)| *v == seen.version);
+            let current = || {
+                self.registered()
+                    && self.file().store() == seen.read.store
+                    && self.lock().opened.as_ref().is_some_and(|(v, _)| *v == seen.version)
+            };
             if !self.ring.clear_pending_if_settled(&self.id(), self.forget_gen, &seen, &pwd, current).await? {
                 if !self.registered() {
                     break sk;
@@ -198,7 +209,8 @@ impl SyncKey {
         pwd: &str,
     ) -> Result<Option<(String, Option<String>)>> {
         let id = self.id();
-        let staged = self.ring.stage_write_intent(&id, self.forget_gen, epoch, pwd).await?;
+        let store = file.store();
+        let staged = self.ring.stage_write_intent(&id, self.forget_gen, epoch, pwd, &store).await?;
         self.ring.dispatching(&id, &staged.intent).await;
         // Admitted last: nothing is awaited between the check and the PUT, so
         // no account switch meanwhile sends it under another.
@@ -347,7 +359,7 @@ impl SyncKey {
         // persist the epoch, reconcile `pending`, and clear the write intent
         // BEFORE `set_secret_key` or `set_kept`, so a later or concurrent
         // `password_changed` matches `pwd` instead of keeping a stale entry.
-        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, self.settles_now(settles)).await {
+        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &file.store(), self.settles_now(settles)).await {
             init.committed_staged = None;
             return Err(e);
         }
@@ -437,17 +449,19 @@ impl SyncKey {
             let mut s = self.lock();
             s.opened = None;
             s.checked_at = None;
-        }
-        // Marked before the identities are saved: a save that fails too
-        // leaves the next rotation to finish this one.
-        if persist_err.is_some() {
-            self.lock().rotation_unsettled = true;
+            // Marked after every committed rotation so any local finalization
+            // failure (`use_identities`, `persist_err`, or `opened_at`) leaves
+            // the next `rotate()` to finalize this rotation without issuing
+            // another remote PUT.
+            s.rotation_unsettled = true;
         }
         self.use_identities(identities, true).await?;
         if let Some(detail) = persist_err {
             return Err(Error::Host(detail));
         }
-        self.opened_at(epoch, &version, &pwd, &sk).await
+        self.opened_at(epoch, &version, &pwd, &sk).await?;
+        self.lock().rotation_unsettled = false;
+        Ok(())
     }
 
     /// [other] first, then those kept here, at most [HISTORY] besides the

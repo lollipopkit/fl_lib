@@ -198,9 +198,9 @@ abstract final class SyncKeyring {
   static Future<void> Function()? debugDuringImport;
 
   static Future<void> _importWithoutKeys(String canonical, String? shown) async {
-    final current = await _heldSecretKey();
+    final initial = await _heldSecretKey();
     await debugDuringImport?.call();
-    _checkHeld(current, canonical, shown);
+    _checkHeld(initial, canonical, shown);
     final pending = _decoded(await _pendingProp.storage.read(key: _pendingProp.key));
     final extIntentRaw = pending['ext-intent:lkc-account-key'];
     if (extIntentRaw != null) {
@@ -220,6 +220,11 @@ abstract final class SyncKeyring {
     final staged = stagedRaw == null || stagedRaw.trim().isEmpty
         ? null
         : (normalizeSecretKey(stagedRaw) ?? stagedRaw.trim());
+    // Re-read immediately before writing (with no intervening awaits) to catch
+    // any key synced from iCloud Keychain during the reads above. Note that
+    // `flutter_secure_storage` / Apple Keychain lacks an atomic CAS primitive.
+    final current = await _heldSecretKey();
+    _checkHeld(current, canonical, shown);
     final replacingDifferentKey =
         (current != null && current != canonical) ||
         (staged != null && staged != canonical);

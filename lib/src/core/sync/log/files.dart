@@ -220,6 +220,18 @@ final class FileLogSync {
   String? _openedFor;
   Timer? _soon;
 
+  /// Monotonic carried-group change generation and last replayed generation.
+  /// Advanced only to the generation captured before `engine.reset()` or
+  /// `SyncSegmentEngine.forget()` succeeds, so concurrent group changes during
+  /// an in-flight reset are never lost.
+  var _groupsGen = 0;
+  var _groupsReplayedGen = 0;
+  bool get _groupsReplayPending => _groupsReplayedGen < _groupsGen;
+
+  void _markGroupsReplayed(int targetGen) {
+    if (_groupsReplayedGen < targetGen) _groupsReplayedGen = targetGen;
+  }
+
   /// Whether a local or remote reset is currently queued or in progress.
   bool get resetting => _queue.isResetting;
   bool get _resetting => _queue.isResetting;
@@ -304,24 +316,12 @@ final class FileLogSync {
     // A category carried or not: every device is read again from its start,
     // and everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (_resetting || !SqliteDb.isOpen) return;
+      _groupsGen++;
       unawaited(
         _queue.enqueue((token) async {
-          if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return;
+          if (!_groupsReplayPending || !token.isCurrent || _resetting || !SqliteDb.isOpen) return;
           try {
-            final engine = _engine;
-            if (engine == null) {
-              await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
-              return;
-            }
-            try {
-              await syncCall(engine.reset);
-            } on Object {
-              if (token.isCurrent && !_resetting && SqliteDb.isOpen) {
-                await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
-              }
-              return;
-            }
+            if (!await _applyPendingGroupReplay(token)) return;
             if (token.isCurrent && !_resetting) {
               await _runDirect((e) => e.run(), token);
             }
@@ -349,6 +349,31 @@ final class FileLogSync {
     unawaited(sync());
   }
 
+  /// Applies a pending carried-group cursor reset, advancing [_groupsReplayedGen]
+  /// only after `engine.reset()` or `SyncSegmentEngine.forget()` succeeds.
+  Future<bool> _applyPendingGroupReplay(SyncToken token) async {
+    if (!_groupsReplayPending) return true;
+    if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return false;
+    final targetGen = _groupsGen;
+    final engine = _engine;
+    if (engine == null) {
+      await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+      _markGroupsReplayed(targetGen);
+      return true;
+    }
+    try {
+      await syncCall(engine.reset);
+      _markGroupsReplayed(targetGen);
+      return true;
+    } on Object {
+      if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return false;
+      await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+      _engine = null;
+      _markGroupsReplayed(targetGen);
+      return true;
+    }
+  }
+
   /// Reads what other devices wrote, then writes what this one has.
   Future<void> sync() => _queue.enqueueCoalesced((token) => _runDirect((e) => e.run(), token));
 
@@ -371,6 +396,11 @@ final class FileLogSync {
         }
         _engine = null;
         _openedFor = null;
+        if (_groupsReplayPending) {
+          final targetGen = _groupsGen;
+          await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+          _markGroupsReplayed(targetGen);
+        }
         final engine = await _open(target);
         // SQLite `seg.store` is now bound to `target.id`; keep `_openedFor` in
         // sync so a later sync on another store knows to rebind.
@@ -437,6 +467,21 @@ final class FileLogSync {
     if (!isStillCurrent()) return;
     running.value = true;
     try {
+      if (_groupsReplayPending) {
+        final targetGen = _groupsGen;
+        try {
+          await syncCall(engine.reset);
+          _markGroupsReplayed(targetGen);
+        } on Object {
+          if (isStillCurrent() && SqliteDb.isOpen) {
+            await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+            _engine = null;
+            _markGroupsReplayed(targetGen);
+          }
+          rethrow;
+        }
+      }
+      if (!isStillCurrent()) return;
       await syncCall(() => action(engine));
       if (isStillCurrent()) {
         lastFailure.value = null;
@@ -511,7 +556,9 @@ final class FileLogSync {
       lastFailure.value = null;
       if (id != null) SyncKeyring.release(id);
       if (SqliteDb.isOpen) {
+        final targetGen = _groupsGen;
         await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+        _markGroupsReplayed(targetGen);
       }
     });
   }
@@ -545,7 +592,9 @@ final class FileLogSync {
         tooNew.value = false;
         lastFailure.value = null;
         if (SqliteDb.isOpen) {
+          final targetGen = _groupsGen;
           await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+          _markGroupsReplayed(targetGen);
         }
       }
     }

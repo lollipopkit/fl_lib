@@ -646,7 +646,17 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             }
             Ok(true) => {}
             Err(Error::SnapshotPersistFailed { log, seq, detail }) => {
-                *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingSnapshot { log, seq, body, named, created_at });
+                // Keep only the server-confirmed `log` (None when PUT omitted
+                // `Sync-Log`) so `flush_committed_snapshot` reconciles against
+                // `/snapshot` and verifies signatures instead of blindly
+                // binding an unconfirmed log.
+                *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingSnapshot {
+                    log,
+                    seq,
+                    body,
+                    named,
+                    created_at,
+                });
                 return Err(Error::Host(detail));
             }
             Err(e) => return Err(e),

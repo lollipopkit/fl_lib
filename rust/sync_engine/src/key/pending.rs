@@ -8,28 +8,43 @@ use serde_json::Value;
 pub(super) struct WriteIntent {
     pub(super) epoch: i64,
     pub(super) pwd: String,
+    /// Originating [`KeyFile::store`] identity; `None` only for legacy intents
+    /// persisted before store scoping was added.
+    // TODO(migration): require `store` once pre-store-scoped intents are gone.
+    pub(super) store: Option<String>,
 }
 
 impl WriteIntent {
     fn json(&self) -> Value {
-        serde_json::json!({ "epoch": self.epoch, "pwd": self.pwd })
+        match &self.store {
+            Some(store) => serde_json::json!({ "epoch": self.epoch, "pwd": self.pwd, "store": store }),
+            None => serde_json::json!({ "epoch": self.epoch, "pwd": self.pwd }),
+        }
     }
 
     pub(super) fn of(v: &Value) -> Option<Self> {
         let epoch = v["epoch"].as_i64()?;
         let pwd = v["pwd"].as_str()?.to_string();
-        (!pwd.is_empty()).then_some(Self { epoch, pwd })
+        let store = v.get("store").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        (!pwd.is_empty()).then_some(Self { epoch, pwd, store })
     }
 
     pub(super) fn is(&self, epoch: i64, pwd: &str) -> bool {
         self.epoch == epoch && self.pwd == pwd
     }
 
-    /// Process-salted digest of `(epoch, pwd)`, which stands for it in memory.
+    /// Process-salted digest of `(epoch, pwd, store)`, which stands for it in memory.
     pub(super) fn tag(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new_keyed(process_salt());
         h.update(&self.epoch.to_be_bytes());
+        h.update(&(self.pwd.len() as u64).to_be_bytes());
         h.update(self.pwd.as_bytes());
+        if let Some(store) = &self.store {
+            h.update(&[1]);
+            h.update(store.as_bytes());
+        } else {
+            h.update(&[0]);
+        }
         *h.finalize().as_bytes()
     }
 
@@ -123,17 +138,19 @@ impl Settles {
     }
 }
 
-/// One read of a key file: when it began, and how the file read settles
-/// attempts (taken with it, so a file bound since changes neither).
-#[derive(Clone, Copy)]
+/// One read of a key file: when it began, which store it read from, and how
+/// the file read settles attempts (taken with it, so a file bound since
+/// changes none of them).
+#[derive(Clone)]
 pub(super) struct Read {
     pub(super) began: MonoInstant,
+    pub(super) store: String,
     pub(super) settles: Settles,
 }
 
 impl Read {
     pub(super) fn of(file: &dyn KeyFile) -> Self {
-        Self { began: MonoInstant::now(), settles: Settles::of(file) }
+        Self { began: MonoInstant::now(), store: file.store(), settles: Settles::of(file) }
     }
 
     pub(super) fn seen(self, epoch: i64, version: String) -> Seen {
@@ -141,13 +158,14 @@ impl Read {
     }
 }
 
-/// A write verified on the remote: at [epoch] under [pwd], on a store that
+/// A write verified on the remote: at [epoch] under [pwd], on [store] that
 /// [settles] attempts so; by a read that began at [read], or (None) by that
 /// write's own acknowledgement, which settles no other attempt by its window.
 #[derive(Clone, Copy)]
 struct Settled<'a> {
     epoch: i64,
     pwd: &'a str,
+    store: &'a str,
     read: Option<MonoInstant>,
     settles: Settles,
 }
@@ -206,13 +224,27 @@ impl RingInner {
         {
             return Err(Error::Untrusted(format!("{id}: key file epoch rollback ({epoch} < {floor})")));
         }
+        let prev_floor = all.get(id).copied();
         let marker = two_fa_key(id);
-        if all.get(id).copied() == Some(epoch) && all.get(&marker).copied() == Some(1) {
+        if prev_floor == Some(epoch) && all.get(&marker).copied() == Some(1) {
             return Ok(());
         }
         all.insert(id.to_string(), epoch);
         all.insert(marker, 1);
-        self.secrets.set_epochs(all).await
+        self.secrets.set_epochs(all).await?;
+        // Invalidate cached open/recheck shortcuts whenever the verified floor
+        // advances past what the registered handle cached.
+        if prev_floor.is_none_or(|f| epoch > f) {
+            let handle = self.keys.lock().unwrap_or_else(|e| e.into_inner()).keys.get(id).cloned();
+            if let Some(h) = handle {
+                let mut s = h.lock();
+                if s.epoch < epoch {
+                    s.opened = None;
+                    s.checked_at = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn clear_epoch(&self, id: &str) -> Result<()> {
@@ -272,7 +304,10 @@ impl RingInner {
         let tested = refused.flatten();
         let removed_pwd = tested.is_some() && all.get(id).map(String::as_str) == tested && all.remove(id).is_some();
         let mut intents = WriteIntent::all_of(&all, id);
-        intents.retain(|i| !st.over_by(id, i, read.began, read.settles.window));
+        intents.retain(|i| {
+            let same_store = i.store.as_deref().is_none_or(|s| s == read.store);
+            !(same_store && st.over_by(id, i, read.began, read.settles.window))
+        });
         st.keep_since(id, &intents);
         if WriteIntent::put_all(&mut all, id, &intents) || removed_pwd {
             self.secrets.set_pending(all).await?;
@@ -288,17 +323,14 @@ impl RingInner {
         Ok(())
     }
 
-    /// Adds the pre-CAS write intent for one attempt on [id], beside those of
-    /// earlier attempts that may still have committed; an equal one already
-    /// there covers it too.
-    pub(super) async fn stage_write_intent(&self, id: &str, expected_forget_gen: u64, epoch: i64, pwd: &str) -> Result<StagedIntent> {
+    /// Adds the pre-CAS write intent for one attempt on [id] targeting [store],
+    /// beside those of earlier attempts that may still have committed; an equal
+    /// one already there covers it too.
+    pub(super) async fn stage_write_intent(&self, id: &str, expected_forget_gen: u64, epoch: i64, pwd: &str, store: &str) -> Result<StagedIntent> {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
         let mut all = self.secrets.pending().await?;
-        let intent = WriteIntent { epoch, pwd: pwd.to_string() };
-        // Its window starts anew under this lock, so no read settles it
-        // before it is dispatched ([Self::dispatching] starts it once more).
-        st.since.insert(PendingState::since_key(id, &intent), MonoInstant::now());
+        let intent = WriteIntent { epoch, pwd: pwd.to_string(), store: Some(store.to_string()) };
         let mut intents = WriteIntent::all_of(&all, id);
         let added = !intents.contains(&intent);
         if added {
@@ -306,6 +338,10 @@ impl RingInner {
             WriteIntent::put_all(&mut all, id, &intents);
             self.secrets.set_pending(all).await?;
         }
+        // Start the settle window only after durable staging succeeds (still
+        // holding `pending_lock`), so a queued read cannot remove an unsaved
+        // intent before `dispatching`.
+        st.since.insert(PendingState::since_key(id, &intent), MonoInstant::now());
         Ok(StagedIntent { intent, added })
     }
 
@@ -349,7 +385,7 @@ impl RingInner {
         settled: Settled<'_>,
         preserve_same_pending: bool,
     ) -> Result<()> {
-        let Settled { epoch: settled_epoch, pwd: settled_pwd, read, settles } = settled;
+        let Settled { epoch: settled_epoch, pwd: settled_pwd, store: settled_store, read, settles } = settled;
         let floor = self.secrets.epochs().await?.get(id).copied();
         let mut all = self.secrets.pending().await?;
         let current = self.secrets.password().await?;
@@ -363,10 +399,15 @@ impl RingInner {
         };
         let mut intents = WriteIntent::all_of(&all, id);
         intents.retain(|i| {
-            !i.is(settled_epoch, settled_pwd)
-                && !(settles.ordered && i.epoch == settled_epoch)
+            // Ordered-store epoch settlement and read-window settlement apply
+            // only to intents targeting the same store (or legacy intents with
+            // no recorded store) so a read/write on one store never drops
+            // another store's unresolved intents.
+            let same_store = i.store.as_deref().is_none_or(|s| s == settled_store);
+            !(same_store && i.is(settled_epoch, settled_pwd))
+                && !(same_store && settles.ordered && i.epoch == settled_epoch)
                 && floor.is_none_or(|f| i.epoch >= f)
-                && read.is_none_or(|began| !st.over_by(id, i, began, settles.window))
+                && read.is_none_or(|began| !(same_store && st.over_by(id, i, began, settles.window)))
         });
         st.keep_since(id, &intents);
         let removed_intent = WriteIntent::put_all(&mut all, id, &intents);
@@ -398,11 +439,11 @@ impl RingInner {
     /// `(committed_pwd, sk)`, persisting the 2FA epoch and reconciling
     /// `pending[id]` + clearing the pre-CAS write intent only once both are
     /// durable, without losing a concurrent `password_changed`.
-    pub(super) async fn record_committed_write(&self, id: &str, expected_forget_gen: u64, epoch: i64, committed_pwd: &str, settles: Settles) -> Result<()> {
+    pub(super) async fn record_committed_write(&self, id: &str, expected_forget_gen: u64, epoch: i64, committed_pwd: &str, store: &str, settles: Settles) -> Result<()> {
         self.set_epoch_2fa(id, expected_forget_gen, epoch).await?;
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
-        let settled = Settled { epoch, pwd: committed_pwd, read: None, settles };
+        let settled = Settled { epoch, pwd: committed_pwd, store, read: None, settles };
         self.reconcile_pending_locked(&mut st, id, settled, true).await
     }
 
@@ -424,7 +465,13 @@ impl RingInner {
         if !current() {
             return Ok(false);
         }
-        let settled = Settled { epoch: seen.epoch, pwd: opened_pwd, read: Some(seen.read.began), settles: seen.read.settles };
+        let settled = Settled {
+            epoch: seen.epoch,
+            pwd: opened_pwd,
+            store: &seen.read.store,
+            read: Some(seen.read.began),
+            settles: seen.read.settles,
+        };
         self.reconcile_pending_locked(&mut st, id, settled, false).await?;
         Ok(true)
     }
@@ -438,13 +485,13 @@ impl KeyRing {
     #[cfg(test)]
     pub(crate) async fn refused_for_test(&self, id: &str, tested: Option<&str>) -> Result<()> {
         let forget_gen = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).forget_gen_of(id);
-        let read = Read { began: MonoInstant::now(), settles: Settles { ordered: true, window: SETTLE_WINDOW } };
+        let read = Read { began: MonoInstant::now(), store: id.to_string(), settles: Settles { ordered: true, window: SETTLE_WINDOW } };
         self.0.refused_password_for(id, forget_gen, tested, read, || true).await
     }
 
     #[cfg(test)]
     pub(crate) async fn intent_since(&self, id: &str, epoch: i64, pwd: &str) -> Option<MonoInstant> {
-        let intent = WriteIntent { epoch, pwd: pwd.to_string() };
+        let intent = WriteIntent { epoch, pwd: pwd.to_string(), store: Some(id.to_string()) };
         self.0.pending_lock.lock().await.since.get(&PendingState::since_key(id, &intent)).copied()
     }
 

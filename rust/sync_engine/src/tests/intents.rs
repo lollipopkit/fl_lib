@@ -879,4 +879,64 @@ async fn a_rotation_committed_before_its_watermark_failed_is_finished_not_made_a
     let opens = kept.lines().filter_map(|l| l.parse::<age::x25519::Identity>().ok()).any(|i| age::decrypt(&i, &sealed).is_ok_and(|p| p == b"fourth"));
     assert!(opens, "the kept identities open what was sealed under the rotation");
     assert_eq!(key.open(&sealed).unwrap(), b"fourth");
+
+    // Local finalization failure (e.g. `set_kept` failing) even when remote PUT
+    // succeeded without `persist_err` must STILL mark `rotation_unsettled` so
+    // retrying `rotate()` finalizes without issuing a second PUT.
+    d.secrets.fail_set_kept.store(true, Ordering::SeqCst);
+    assert!(key.rotate().await.is_err());
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 5);
+    d.secrets.fail_set_kept.store(false, Ordering::SeqCst);
+    key.rotate().await.unwrap();
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 5, "no duplicate PUT after local finalization retry");
+}
+
+#[tokio::test]
+async fn ordered_store_settlement_preserves_other_stores_intents() {
+    struct StoredKeyFile {
+        inner: KeyFileOf,
+        store_id: String,
+    }
+    impl KeyFile for StoredKeyFile {
+        fn id(&self) -> String { self.inner.id() }
+        fn store(&self) -> String { self.store_id.clone() }
+        fn orders_writes(&self) -> bool { self.inner.orders_writes() }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> { self.inner.read() }
+        fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            self.inner.write(body, if_version)
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> { self.inner.can_create() }
+    }
+
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("pw");
+    a.key(&file).await.unwrap();
+
+    let b = Device::new("pw");
+    *b.secrets.secret_key.lock().unwrap() = a.secrets.secret_key.lock().unwrap().clone();
+    let other_store_intent = json!({ "epoch": 0, "pwd": "lost-on-a", "store": "store-a" });
+    let same_store_intent = json!({ "epoch": 0, "pwd": "lost-on-b", "store": "store-b" });
+    b.secrets
+        .pending
+        .lock()
+        .unwrap()
+        .insert("intent:account".into(), json!([other_store_intent, same_store_intent]).to_string());
+
+    let store_b = Arc::new(StoredKeyFile { inner: KeyFileOf(file.clone(), "account".into()), store_id: "store-b".into() });
+    b.ring.of(store_b, true).await.unwrap();
+
+    let kept = intents_of(&b, "account").expect("store-a's intent must remain");
+    assert_eq!(kept, vec![other_store_intent], "store-b's ordered settlement must not drop store-a's intent");
+}
+
+#[tokio::test]
+async fn cached_open_rejects_advanced_epoch_floor() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let key = d.key(&file).await.unwrap();
+    // Advance verified epoch floor externally above the cached epoch (0 -> 5).
+    d.secrets.epochs.lock().unwrap().insert("account".into(), 5);
+    // Both recent-open shortcut and same-version cached open must reject epoch 0 < 5.
+    assert!(matches!(key.check(false, true).await, Err(Error::Untrusted(_))));
+    assert!(matches!(key.check(true, true).await, Err(Error::Untrusted(_))));
 }

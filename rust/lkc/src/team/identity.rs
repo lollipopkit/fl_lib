@@ -246,6 +246,17 @@ impl<S: Store> AccountKeyFile<S> {
         self.fetch_with(passphrase, None, true).await
     }
 
+    /// Downloads and opens the account key without performing any legacy
+    /// re-seal write; returns `(key, etag, legacy)`.
+    async fn read_opened(&self, passphrase: &str, secret_key: Option<&SecretKey>, allow_legacy: bool) -> Result<Option<(AccountKey, String, bool)>, TeamError> {
+        let Some((sealed, etag, _)) = self.sync.download_bytes(FILE).await? else { return Ok(None) };
+        let (key, legacy) = AccountKey::open_with(&sealed, passphrase, secret_key, allow_legacy)?;
+        if key.user_id != self.user_id {
+            return Err(TeamError::Untrusted("the account key is of another account".into()));
+        }
+        Ok(Some((key, etag, legacy)))
+    }
+
     /// Fetches the account key with `(passphrase, secret_key)`, re-sealing a
     /// legacy passphrase-only file with `secret_key` when `allow_legacy` lets
     /// it open. A re-seal that fails for any reason but a race still answers
@@ -255,11 +266,7 @@ impl<S: Store> AccountKeyFile<S> {
     pub async fn fetch_with(&self, passphrase: &str, secret_key: Option<&SecretKey>, allow_legacy: bool) -> Result<Option<Opened>, TeamError> {
         let mut raced = false;
         loop {
-            let Some((sealed, etag, _)) = self.sync.download_bytes(FILE).await? else { return Ok(None) };
-            let (key, legacy) = AccountKey::open_with(&sealed, passphrase, secret_key, allow_legacy)?;
-            if key.user_id != self.user_id {
-                return Err(TeamError::Untrusted("the account key is of another account".into()));
-            }
+            let Some((key, etag, legacy)) = self.read_opened(passphrase, secret_key, allow_legacy).await? else { return Ok(None) };
             let two_factor = secret_key.is_some() && !legacy;
             if legacy && let Some(sk) = secret_key {
                 match self.write_with(&key, passphrase, Some(sk), Condition::Match(etag.clone())).await {
@@ -325,7 +332,7 @@ impl<S: Store> AccountKeyFile<S> {
     }
 
     pub async fn change_passphrase_with(&self, old: &str, new: &str, secret_key: Option<&SecretKey>, allow_legacy: bool) -> Result<(), TeamError> {
-        let Some(Opened { key, etag, .. }) = self.fetch_with(old, secret_key, allow_legacy).await? else { return Err(TeamError::NotFound) };
+        let Some((key, etag, _)) = self.read_opened(old, secret_key, allow_legacy).await? else { return Err(TeamError::NotFound) };
         self.write_with(&key, new, secret_key, Condition::Match(etag)).await?;
         Ok(())
     }
@@ -371,9 +378,11 @@ impl<S: Store> TeamClient<S> {
             // A head of another key is followed only by a signature of the
             // one before: a head without its tail is not reset either.
             let other_head = head.signing_key.as_deref().is_some_and(|k| k != signing_key);
-            // A chain records were made on, with no head key to tell it by.
-            let headless_chain = head.next_seq > 1 && head.signing_key.is_none();
-            if refuse_reset && prev.is_none() && (head.prev_signing_key.is_some() || other_head || headless_chain) {
+            // Any existing chain (next_seq > 1, a recorded tail, or another
+            // head signing key) requires chaining from `prev`; only an empty
+            // chain allows an unsigned publication.
+            let existing_chain = head.next_seq > 1;
+            if refuse_reset && prev.is_none() && (head.prev_signing_key.is_some() || other_head || existing_chain) {
                 return Err(TeamError::Untrusted("remote signing key head differs from local account key; refusing silent reset".into()));
             }
             let message = crypto::user_key_message(key.user_id(), seq, &recipient, &key.signing_raw(), &tail);
@@ -532,5 +541,57 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(matches!(made.await.unwrap(), Err(TeamError::Sync(Kind::SignedOut, _))));
         assert_eq!(writes.load(Ordering::SeqCst), 0, "nothing written");
+    }
+
+    #[tokio::test]
+    async fn change_passphrase_on_legacy_key_does_single_write_and_publish_no_reset_refuses_next_seq_gt_1() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::Client;
+        use crate::fake::{Fake, Response};
+        use crate::session::{Session, Stored};
+
+        #[derive(Clone)]
+        struct Kept;
+        impl Store for Kept {
+            async fn save(&self, _: Option<Stored>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let key = AccountKey::generate("u1");
+        let pub_key = key.signing_public();
+        let legacy = key.seal_with("old-pw", None).unwrap();
+        let puts = Arc::new(AtomicUsize::new(0));
+        let p = puts.clone();
+        let fake = Fake::start(move |r| match (r.method.as_str(), r.path()) {
+            ("GET", "/v2/sync/lkc/identity.age") => Response::status(200).header("ETag", "\"e1\"").body(legacy.clone()),
+            ("PUT", "/v2/sync/lkc/identity.age") => {
+                p.fetch_add(1, Ordering::SeqCst);
+                Response::status(204).header("ETag", "\"e2\"")
+            }
+            ("GET", "/v2/keys") => Response::json(
+                200,
+                serde_json::json!({
+                    "data": {
+                        "recipient": "age1different",
+                        "signing_key": pub_key,
+                        "next_seq": 3
+                    }
+                }),
+            ),
+            _ => Response::status(404),
+        })
+        .await;
+        let client = Arc::new(Client::with(&fake.issuer(), "app", &fake.base).unwrap());
+        let stored = Stored { access: "tok".into(), refresh: Some("r".into()), expires_at: crate::now_ms() + 3_600_000, refreshing: false };
+        let session = Arc::new(Session::restore(client, Kept, Some(stored)).await);
+
+        let files = AccountKeyFile::new(session.clone(), "u1");
+        files.change_passphrase_with("old-pw", "new-pw", Some(&SecretKey::generate()), true).await.unwrap();
+        assert_eq!(puts.load(Ordering::SeqCst), 1, "must not perform an intermediate legacy-upgrade PUT");
+
+        let tc = TeamClient::new(session);
+        assert!(matches!(tc.publish_no_reset(&key).await, Err(TeamError::Untrusted(_))));
     }
 }

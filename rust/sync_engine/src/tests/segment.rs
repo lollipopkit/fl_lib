@@ -15,7 +15,12 @@ async fn devices_converge_on_segments() {
     sa.sync().await.unwrap();
     sb.sync().await.unwrap();
     sa.sync().await.unwrap();
-    assert_eq!(a.host.values(), b.host.values());
+    let expected = BTreeMap::from([
+        (("k".to_string(), "a".to_string()), json!(1)),
+        (("k".to_string(), "b".to_string()), json!(2)),
+    ]);
+    assert_eq!(a.host.values(), expected);
+    assert_eq!(b.host.values(), expected);
     assert!(files.names().iter().any(|n| n.starts_with("seg-")));
 }
 

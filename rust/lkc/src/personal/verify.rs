@@ -158,6 +158,9 @@ impl PersonalAuth {
             verify_sig(s, &msg, &what)?;
             first_signed = Some(first_signed.map_or(batch.seq, |f| f.min(batch.seq)));
         }
+        if first_signed.is_some() && log.is_none() {
+            return Err(untrusted(format!("{app}/log: signed batch missing log id")));
+        }
         let stripped = |v: &PersonalVersions| match unsigned.iter().find(|&&seq| v.log_requires_signature(app, log, seq)) {
             Some(seq) => Err(untrusted(format!("{app}/log batch {seq}: server stripped signature"))),
             None => Ok(()),

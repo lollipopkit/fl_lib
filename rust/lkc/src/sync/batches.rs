@@ -41,12 +41,13 @@ impl<S: Store> SyncClient<S> {
                             let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                             if slot.generation == auth_gen {
                                 let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.generation == auth_gen {
+                                if guard.generation == auth_gen && guard.session == Some(session) {
                                     match guard.batches.get(&commit_key) {
                                         Some((cur_id, appended))
                                             if *cur_id == entry_id && guard.observed_log.as_deref() == Some(appended.log.as_str()) =>
                                         {
                                             let (_, appended) = guard.batches.remove(&commit_key).expect("entry present");
+                                            guard.recovered_batches.insert(commit_key.clone(), (entry_id, appended.clone()));
                                             CacheCheck::Hit(appended)
                                         }
                                         Some((cur_id, appended))
@@ -58,6 +59,14 @@ impl<S: Store> SyncClient<S> {
                                             guard.batches.remove(&commit_key);
                                             CacheCheck::Gone
                                         }
+                                        None => match guard.recovered_batches.get(&commit_key) {
+                                            Some((id, appended))
+                                                if *id == entry_id && guard.observed_log.as_deref() == Some(appended.log.as_str()) =>
+                                            {
+                                                CacheCheck::Hit(appended.clone())
+                                            }
+                                            _ => CacheCheck::Gone,
+                                        },
                                         _ => CacheCheck::Gone,
                                     }
                                 } else {
@@ -77,12 +86,13 @@ impl<S: Store> SyncClient<S> {
                         }
                     }
                     Err(e) => {
+                        self.same_session(session)?;
                         if e.kind == Kind::Invalid {
                             let still_valid = {
                                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.generation == auth_gen {
                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.generation == auth_gen {
+                                    if guard.generation == auth_gen && guard.session == Some(session) {
                                         match guard.batches.get(&commit_key) {
                                             Some((cur_id, appended))
                                                 if *cur_id == entry_id && guard.observed_log.as_deref() == Some(appended.log.as_str()) =>

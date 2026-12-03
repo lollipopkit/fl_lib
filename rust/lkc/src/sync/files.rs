@@ -160,7 +160,7 @@ impl<S: Store> SyncClient<S> {
                                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.generation == auth_gen {
                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.generation == auth_gen {
+                                    if guard.generation == auth_gen && guard.session == Some(session) {
                                         match guard.files.get(&commit_key) {
                                             Some((cur_id, _, _)) if *cur_id == entry_id => {
                                                 let (_, etag, _) = guard.files.remove(&commit_key).expect("entry present");
@@ -191,12 +191,13 @@ impl<S: Store> SyncClient<S> {
                             }
                         }
                         Err(e) => {
+                            self.same_session(session)?;
                             if e.kind == Kind::Invalid {
                                 let still_valid = {
                                     let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                     if slot.generation == auth_gen {
                                         let guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                        (guard.generation == auth_gen)
+                                        (guard.generation == auth_gen && guard.session == Some(session))
                                             .then(|| {
                                                 guard.files.get(&commit_key).and_then(|(cur_id, etag, version)| {
                                                     (*cur_id == entry_id).then(|| (etag.clone(), *version))
@@ -524,19 +525,23 @@ impl<S: Store> SyncClient<S> {
             }
             _ => Ok(()),
         };
+        let start_session = self.call_session()?;
         let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
-            // Unsigned as it began: put in place only while no signing came
-            // since, so it never replaces what a later, verified read put there.
+            // Unsigned as it began: put in place only while the same session
+            // holds and no signing came since, so it never replaces what a
+            // later session or verified read put there.
             let start_gen = self.personal_generation();
             let (lock, to) = self.dest_lock(to);
             let _guard = lock.lock().await;
             let mut part = None;
             let mut digest = [0u8; 32];
-            let fetched = self.fetch_with(path, Target::FileHashed(&to, &mut part, &mut digest), known, |_| {}).await?;
+            let fetched = self
+                .under_session(Some(start_session), self.fetch_with(path, Target::FileHashed(&to, &mut part, &mut digest), known, |_| {}))
+                .await?;
             not_asked(&fetched)?;
             if let Fetched::Saved(_) = &fetched {
                 let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged file"))?;
-                self.publish_unsigned(start_gen, staged, &to)?;
+                self.publish_unsigned(start_session, start_gen, staged, &to)?;
             }
             return Ok(fetched);
         };
@@ -558,7 +563,9 @@ impl<S: Store> SyncClient<S> {
         let mut signed = None;
         let mut digest = [0u8; 32];
         let fetched = loop {
-            let fetched = self.fetch_with(path, Target::FileHashed(to, &mut part, &mut digest), known, |r| signed = Signed::of(r)).await?;
+            let fetched = self
+                .under_session(Some(start_session), self.fetch_with(path, Target::FileHashed(to, &mut part, &mut digest), known, |r| signed = Signed::of(r)))
+                .await?;
             self.ensure_personal_gen(auth_gen)?;
             // A watermark raised while it was asked (a read not under this
             // lock) leaves what is held below it: read anew.
@@ -590,11 +597,11 @@ impl<S: Store> SyncClient<S> {
                     if signed_only && version.is_none_or(|v| v < floor) {
                         return Err(Error::new(Kind::Changed, format!("{name}: a newer version than the one read")));
                     }
-                    self.publish_verified(auth_gen, staged, to)
+                    self.publish_verified(start_session, auth_gen, staged, to)
                 })
                 .await?;
             } else {
-                self.publish_verified(auth_gen, staged, to)?;
+                self.publish_verified(start_session, auth_gen, staged, to)?;
             }
         }
         Ok(fetched)
@@ -609,8 +616,11 @@ impl<S: Store> SyncClient<S> {
     /// `block_in_place` (which a current-thread runtime refuses) fits there.
     /// [staged], read with no personal auth under [start_gen], in [to]'s
     /// place while that is still so (as [Self::publish_verified]).
-    pub(super) fn publish_unsigned(&self, start_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
+    pub(super) fn publish_unsigned(&self, start_session: u64, start_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        if self.session.identity() != Some(start_session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during download"));
+        }
         if slot.generation != start_gen || (self.team.is_none() && slot.auth.is_some()) {
             return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
         }
@@ -620,8 +630,11 @@ impl<S: Store> SyncClient<S> {
         Ok(())
     }
 
-    pub(super) fn publish_verified(&self, auth_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
+    pub(super) fn publish_verified(&self, start_session: u64, auth_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        if self.session.identity() != Some(start_session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during download"));
+        }
         if slot.generation != auth_gen || slot.auth.is_none() {
             return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
         }
@@ -751,7 +764,25 @@ async fn create_part(to: &Path) -> Result<(tokio::fs::File, PartGuard), Error> {
 }
 
 pub(super) async fn read_file(from: &Path) -> Result<Vec<u8>, Error> {
-    tokio::fs::read(from).await.map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", from.display())))
+    read_file_limited(from, MAX_BYTES).await
+}
+
+pub(super) async fn read_file_limited(from: &Path, max: u64) -> Result<Vec<u8>, Error> {
+    use tokio::io::AsyncReadExt as _;
+    let io = |e: std::io::Error| Error::new(Kind::Invalid, format!("{}: {e}", from.display()));
+    let file = tokio::fs::File::open(from).await.map_err(io)?;
+    if let Ok(meta) = file.metadata().await
+        && meta.is_file()
+        && meta.len() > max
+    {
+        return Err(Error::new(Kind::TooLarge, format!("{} bytes", meta.len())));
+    }
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf).await.map_err(io)?;
+    if buf.len() as u64 > max {
+        return Err(Error::new(Kind::TooLarge, format!(">{max} bytes")));
+    }
+    Ok(buf)
 }
 
 pub(super) async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, Error> {

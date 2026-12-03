@@ -796,3 +796,13 @@ async fn only_a_rotation_of_the_key_held_replaces_it() {
     auth.update_key(key.rotated()).await.unwrap();
     auth.update_key(key.clone()).await.unwrap_err();
 }
+
+#[tokio::test]
+async fn signed_batch_without_log_id_is_rejected_without_persisting_floor() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key.clone());
+    let batch = signed_batch(&auth, &key, 10, "idem-123456789012", b"op").await;
+    let err = auth.verify_batches_observed("serverbox", None, &[batch], &Live).await.unwrap_err();
+    assert_eq!(err.kind, Kind::Untrusted);
+    assert!(keeper.saved.lock().unwrap().is_empty(), "must not persist unscoped signing floor");
+}

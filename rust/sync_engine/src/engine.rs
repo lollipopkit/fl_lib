@@ -274,21 +274,81 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         };
         let mut sender = Sender::new(known_legacy);
         let mut ops = Vec::new();
+        const MAX_REREADS: usize = 4;
         for chunk in records.chunks(READ_CHUNK) {
-            let read = match self.host.read(chunk.iter().map(|r| (r.c.clone(), r.id.clone())).collect()).await {
-                Ok(r) => r,
-                Err(e) => {
+            // Re-verify stamps after `host.read` (seqlock style) so each
+            // emitted op pairs a value with the exact stamp of the state it
+            // was read from, while preserving `snapshot_h: r.h` for cursor
+            // accounting.
+            let mut to_read: Vec<(usize, Hlc)> = chunk.iter().enumerate().map(|(i, r)| (i, r.h)).collect();
+            let mut resolved: Vec<Option<(Hlc, Read)>> = vec![None; chunk.len()];
+            for _ in 0..MAX_REREADS {
+                let ids: Vec<(String, String)> = to_read.iter().map(|&(i, _)| (chunk[i].c.clone(), chunk[i].id.clone())).collect();
+                let read = match self.host.read(ids).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.record_signed_blobs(&sender.newly_signed).await;
+                        let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
+                        return Err(e);
+                    }
+                };
+                if read.len() != to_read.len() {
+                    let _ = self.record_signed_blobs(&sender.newly_signed).await;
+                    let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
+                    return Err(Error::Host(format!("read {} of {} records", read.len(), to_read.len())));
+                }
+                if let Err(e) = self.host.stamp().await {
                     let _ = self.record_signed_blobs(&sender.newly_signed).await;
                     let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
                     return Err(e);
                 }
-            };
-            if read.len() != chunk.len() {
-                let _ = self.record_signed_blobs(&sender.newly_signed).await;
-                let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
-                return Err(Error::Host(format!("read {} of {} records", read.len(), chunk.len())));
+                let all_stamps = match self.host.all().await {
+                    Ok(all) => all,
+                    Err(e) => {
+                        let _ = self.record_signed_blobs(&sender.newly_signed).await;
+                        let _ = self.record_legacy_blobs(&sender.newly_legacy).await;
+                        return Err(e);
+                    }
+                };
+                let mut latest: HashMap<(String, String), Hlc> = HashMap::new();
+                for s in all_stamps {
+                    latest
+                        .entry((s.c, s.id))
+                        .and_modify(|h| {
+                            if s.h > *h {
+                                *h = s.h;
+                            }
+                        })
+                        .or_insert(s.h);
+                }
+                let mut retry = Vec::new();
+                for ((idx, h_before), val) in to_read.into_iter().zip(read) {
+                    let r = &chunk[idx];
+                    match latest.get(&(r.c.clone(), r.id.clone())).copied() {
+                        Some(h_after) if h_after == h_before => {
+                            resolved[idx] = Some((h_before, val));
+                        }
+                        Some(h_after) => {
+                            retry.push((idx, h_after));
+                        }
+                        // Record was forgotten from host metadata: skip rather
+                        // than emitting a forged tombstone under a stale stamp.
+                        None => {
+                            resolved[idx] = Some((h_before, Read::Silent));
+                        }
+                    }
+                }
+                if retry.is_empty() {
+                    break;
+                }
+                to_read = retry;
             }
-            for (r, d) in chunk.iter().zip(read) {
+            for (r, item) in chunk.iter().zip(resolved) {
+                let Some((emit_h, d)) = item else {
+                    self.record_signed_blobs(&sender.newly_signed).await?;
+                    self.record_legacy_blobs(&sender.newly_legacy).await?;
+                    return Ok((ops, false, sender.bindings()));
+                };
                 let d = match d {
                     Read::Unread => {
                         self.record_signed_blobs(&sender.newly_signed).await?;
@@ -299,7 +359,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                     Read::Gone => None,
                     Read::Value(v) => Some(v),
                 };
-                match sender.send(self, Op { c: r.c.clone(), id: r.id.clone(), h: r.h, d }, false).await {
+                match sender.send(self, Op { c: r.c.clone(), id: r.id.clone(), h: emit_h, d }, false).await {
                     Ok(SendOutcome::Sent(op)) => ops.push(PreparedOp { op, snapshot_h: r.h }),
                     Ok(SendOutcome::Skip) => continue,
                     Ok(SendOutcome::Unread) => {

@@ -82,7 +82,7 @@ async fn cached_append_and_snapshot_invalidated_when_personal_log_changes() {
 
     // 4. Snapshot at seq 1 (<= head 1) on log-2 fails local persistence -> cached for log-2.
     keeper.fail.store(true, Ordering::SeqCst);
-    let err = sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap_err();
+    let err = sync.put_snapshot_bytes("1a02", 1, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-log2".into(), seq: 1, log: None }));
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
 
@@ -93,7 +93,7 @@ async fn cached_append_and_snapshot_invalidated_when_personal_log_changes() {
 
     // 6. Retrying put_snapshot_bytes MUST NOT reuse log-2 cached result; it sends PUT #2,
     //    which the server rejects because seq 1 exceeds empty head 0.
-    let snap_err = sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap_err();
+    let snap_err = sync.put_snapshot_bytes("1a02", 1, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(snap_err.kind, Kind::Refused("sync_snapshot_stale".into()));
     assert_eq!(snap_calls.load(Ordering::SeqCst), 2);
 }

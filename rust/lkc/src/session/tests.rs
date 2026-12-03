@@ -247,8 +247,10 @@ async fn a_session_is_said_ended_once_another_signs_in_or_it_signs_out() {
     session.sign_in(Tokens::stored("b2".into(), Some("s2".into()), now_ms() + 3_600_000)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), ended).await.expect("said ended").unwrap();
     let second = session.identity().unwrap();
+    let mut ended_second = std::pin::pin!(session.ended(second));
+    assert!(futures_util::poll!(&mut ended_second).is_pending(), "second session is still active");
     session.forget("gone".into()).await;
-    tokio::time::timeout(Duration::from_secs(5), session.ended(second)).await.expect("signed out");
+    tokio::time::timeout(Duration::from_secs(5), ended_second).await.expect("signed out");
 }
 
 #[tokio::test]

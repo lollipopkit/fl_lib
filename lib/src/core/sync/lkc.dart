@@ -20,40 +20,55 @@ final class LkcRemoteStorage
   /// The version last read or written of each file, null when there is none.
   final _known = <String, String?>{};
   final _written = <String, String>{};
+  String? _cacheAccount;
+
+  void _syncCacheAccount(String? account) {
+    if (_cacheAccount != account) {
+      _known.clear();
+      _written.clear();
+      _cacheAccount = account;
+    }
+  }
 
   /// The account and the app: another account's files are another remote.
   @override
   String get identity => 'lkc|${client.user.value?.id ?? ''}|$app';
 
-  Future<T> _call<T>(
+  Future<(String, T)> _call<T>(
     String relativePath,
-    Future<T> Function(LkcSync sync) f,
-  ) async {
+    Future<T> Function(LkcSync sync) f, {
+    String? expectedAccount,
+  }) async {
     final sync = _sync ??= await client.sync(app);
     // The account and session the call is made for: each request of it goes
-    // under that session, none under one signed in meanwhile.
+    // under that session, none under one signed in meanwhile. Never dispatch
+    // while the account profile for the active session has not loaded yet.
     final account = client.user.value?.id;
     final session = sync.sessionIdentity();
+    if (account == null || session == null || (expectedAccount != null && account != expectedAccount)) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
+    _syncCacheAccount(account);
     try {
-      if (account != null) {
-        final authed = await client.ensurePersonalAuth(app);
-        // An account whose key is sealed with a secret key not here signs
-        // its files: nothing goes unsigned, whatever this device saw so far.
-        if (!authed &&
-            (client.user.value == null ||
-                SyncKeyring.accountKeySealedFor(account) ||
-                await client.personalRequiresSignature(app, name: relativePath.isEmpty ? null : relativePath))) {
-          throw await client.personalAuthUnavailable();
+      final authed = await client.ensurePersonalAuth(app);
+      // An account whose key is sealed with a secret key not here signs
+      // its files: nothing goes unsigned, whatever this device saw so far.
+      if (!authed &&
+          (client.user.value?.id != account ||
+              SyncKeyring.accountKeySealedFor(account) ||
+              await client.personalRequiresSignature(app, name: relativePath.isEmpty ? null : relativePath))) {
+        if (client.user.value?.id != account) {
+          throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
         }
+        throw await client.personalAuthUnavailable();
       }
-      if (client.user.value?.id != account) {
+      if (client.user.value?.id != account || sync.sessionIdentity() != session) {
         throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
       }
-      if (session == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
-      return await f(sync.pinned(identity: session));
+      return (account, await f(sync.pinned(identity: session)));
     } on LkcSyncError catch (e) {
       if (e.kind == LkcSyncErrorKind.changed) {
-        _known.remove(relativePath);
+        if (_cacheAccount == account) _known.remove(relativePath);
         throw RemoteChangedException(relativePath);
       }
       throw e.exception;
@@ -69,17 +84,32 @@ final class LkcRemoteStorage
   /// Conditional on the version last read; one never read is asked for first.
   @override
   Future<void> upload({required String relativePath, String? localPath}) async {
-    if (!_known.containsKey(relativePath)) await _head(relativePath);
-    final etag = await _call(
+    final startAccount = client.user.value?.id;
+    if (startAccount == null) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
+    _syncCacheAccount(startAccount);
+    if (!_known.containsKey(relativePath)) {
+      await _head(relativePath, expectedAccount: startAccount);
+    }
+    if (client.user.value?.id != startAccount) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
+    final ifMatch = _known[relativePath];
+    final (account, etag) = await _call(
       relativePath,
       (s) => s.upload(
         name: relativePath,
         from: _local(relativePath, localPath),
-        ifMatch: _known[relativePath],
+        ifMatch: ifMatch,
       ),
+      expectedAccount: startAccount,
     );
-    _known[relativePath] = etag;
-    _written[relativePath] = etag;
+    if (client.user.value?.id == account) {
+      _syncCacheAccount(account);
+      _known[relativePath] = etag;
+      _written[relativePath] = etag;
+    }
   }
 
   @override
@@ -87,11 +117,14 @@ final class LkcRemoteStorage
     required String relativePath,
     String? localPath,
   }) async {
-    final fetched = await _call(
+    final (account, fetched) = await _call(
       relativePath,
       (s) => s.download(name: relativePath, to: _local(relativePath, localPath)),
     );
-    _known[relativePath] = fetched.etag;
+    if (client.user.value?.id == account) {
+      _syncCacheAccount(account);
+      _known[relativePath] = fetched.etag;
+    }
     if (fetched.missing) {
       throw const LkcException(code: LkcCode.notFound, status: 404);
     }
@@ -99,12 +132,22 @@ final class LkcRemoteStorage
 
   @override
   Future<void> delete(String relativePath) async {
-    await _call(
+    final startAccount = client.user.value?.id;
+    if (startAccount == null) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
+    _syncCacheAccount(startAccount);
+    final ifMatch = _known[relativePath];
+    final (account, _) = await _call(
       relativePath,
-      (s) => s.delete(name: relativePath, ifMatch: _known[relativePath]),
+      (s) => s.delete(name: relativePath, ifMatch: ifMatch),
+      expectedAccount: startAccount,
     );
-    _known[relativePath] = null;
-    _written.remove(relativePath);
+    if (client.user.value?.id == account) {
+      _syncCacheAccount(account);
+      _known[relativePath] = null;
+      _written.remove(relativePath);
+    }
   }
 
   /// Throws when homebase cannot say: a sync must not take that for absent
@@ -115,7 +158,7 @@ final class LkcRemoteStorage
 
   @override
   Future<List<String>> list() async {
-    final files = await _call('', (s) => s.list());
+    final (_, files) = await _call('', (s) => s.list());
     return [for (final f in files) f.name];
   }
 
@@ -130,7 +173,10 @@ final class LkcRemoteStorage
   }
 
   @override
-  String? writtenTag(String relativePath) => _written[relativePath];
+  String? writtenTag(String relativePath) {
+    _syncCacheAccount(client.user.value?.id);
+    return _written[relativePath];
+  }
 
   /// Drops cached ETags after remote files are deleted out-of-band.
   void clearCache() {
@@ -138,9 +184,16 @@ final class LkcRemoteStorage
     _written.clear();
   }
 
-  Future<String?> _head(String relativePath) async {
-    final etag = await _call(relativePath, (s) => s.head(name: relativePath));
-    _known[relativePath] = etag;
+  Future<String?> _head(String relativePath, {String? expectedAccount}) async {
+    final (account, etag) = await _call(
+      relativePath,
+      (s) => s.head(name: relativePath),
+      expectedAccount: expectedAccount,
+    );
+    if (client.user.value?.id == account) {
+      _syncCacheAccount(account);
+      _known[relativePath] = etag;
+    }
     return etag;
   }
 }

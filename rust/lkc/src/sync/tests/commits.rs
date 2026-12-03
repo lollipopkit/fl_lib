@@ -765,11 +765,12 @@ async fn a_receipt_kept_under_one_session_is_not_answered_under_the_next() {
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     keeper.fail.store(true, Ordering::SeqCst);
-    assert!(sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    let err = sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap_err();
+    assert!(matches!(err.committed, Some(Committed::Snapshot { log: Some(ref l), .. }) if l == "7a2b"));
     keeper.fail.store(false, Ordering::SeqCst);
     // Signed in again: the write is judged anew, not answered from before.
     sync.session().sign_in(crate::Tokens::received("a2".into(), Some("r2".into()), crate::now_ms() + 3_600_000)).await.unwrap();
-    sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap();
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2);
 }
 

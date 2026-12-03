@@ -148,6 +148,10 @@ pub(super) struct RingInner {
     /// Serializes secret-key generation/staging/import/persistence across all
     /// remotes sharing this [`KeyRing`].
     pub(super) secret_key_init: Mutex<SecretKeyInitState>,
+    /// Per-remote lifecycle locks serializing [`KeyRing::forget`] cleanup
+    /// (keychain, epochs, pending) with same-ID handle registration so a new
+    /// lookup cannot race with an in-flight forget's metadata removal.
+    lifecycle_locks: StdMutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 
 /// A lookup's hold on its handle until it returns it: one that fails or is
@@ -228,6 +232,16 @@ impl RingInner {
         }
     }
 
+    pub(super) fn lifecycle_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.lifecycle_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.strong_count() > 0);
+        if let Some(lock) = map.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
 }
 
 /// Every [SyncKey] of this process, one per key file, and what the backup
@@ -249,6 +263,7 @@ impl KeyRing {
             kept_lock: Mutex::new(()),
             pending_lock: Mutex::new(PendingState::default()),
             secret_key_init: Mutex::new(SecretKeyInitState::default()),
+            lifecycle_locks: StdMutex::new(HashMap::new()),
         }))
     }
 
@@ -296,6 +311,10 @@ impl KeyRing {
         let id = file.id();
         validate_remote_id(&id)?;
         let (key, start_lkc_tokens) = {
+            // Wait for any in-flight `forget(id)` to finish clearing keychain
+            // and metadata before registering a fresh handle for `id`.
+            let id_lock = self.0.lifecycle_lock(&id);
+            let _lifecycle = id_lock.lock().await;
             // Rebound under the pending lock: a settlement that found the
             // handle and its store current writes before this replaces them.
             let _settling = self.0.pending_lock.lock().await;
@@ -447,6 +466,8 @@ impl KeyRing {
     /// [release], and what this device knew of its file goes too.
     pub async fn forget(&self, id: &str) -> Result<()> {
         validate_remote_id(id)?;
+        let id_lock = self.0.lifecycle_lock(id);
+        let _lifecycle = id_lock.lock().await;
         {
             let mut table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
             table.lkc_known.remove(id);

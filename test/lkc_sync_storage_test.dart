@@ -128,6 +128,8 @@ void main() {
       baseUrl: homebase.base,
       cache: LkcMemoryCache(),
     );
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    client.user.value = LkcUser(id: 'u1', name: 'u1', group: 'user', createdAt: now, updatedAt: now);
     storage = LkcRemoteStorage(client, 'test');
   });
 
@@ -190,6 +192,23 @@ void main() {
     homebase.skewMs = 60000;
     await storage.versionTag('bak.age');
     expect(SyncClock.offsetMs, closeTo(60000, 2000));
+  });
+
+  test('refuses to dispatch while session is active but account profile has not loaded', () async {
+    final unloadedClient = LkcClient(
+      oidc: LkcOidc(
+        clientId: 'test',
+        redirectUrl: 'test://auth/callback',
+        issuer: homebase.base.resolve('/auth/v1/'),
+      ),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    );
+    final unloadedStorage = LkcRemoteStorage(unloadedClient, 'test');
+    await expectLater(
+      unloadedStorage.list(),
+      throwsA(isA<LkcException>().having((e) => e.reason, 'reason', 'signed_out')),
+    );
   });
 
   test('signed app refuses unsigned access when credentials are missing', () async {

@@ -4,8 +4,9 @@ use super::*;
 
 tokio::task_local! {
     /// The session every request of a call made through
-    /// [SyncClient::under_session] goes under.
-    static PINNED_SESSION: u64;
+    /// [SyncClient::under_session] goes under (`None` explicitly uses the
+    /// live session, overriding any outer pin).
+    static PINNED_SESSION: Option<u64>;
 }
 
 /// The session a response's request was sent under.
@@ -13,12 +14,21 @@ tokio::task_local! {
 struct SentUnder(u64);
 
 impl<S: Store> SyncClient<S> {
+    fn effective_pin(&self) -> Result<Option<u64>, Error> {
+        let task_pin = PINNED_SESSION.try_with(|s| *s).ok().flatten();
+        match (self.pinned_session, task_pin) {
+            (Some(client_pin), Some(p)) if client_pin != p => Err(Error::new(Kind::SignedOut, "session changed during request")),
+            (Some(client_pin), _) => Ok(Some(client_pin)),
+            (None, p) => Ok(p),
+        }
+    }
+
     /// The session a call goes under: the one it is pinned to
-    /// ([Self::under_session]), refused once another is signed in; else the
-    /// one signed in now.
+    /// ([Self::under_session] or the client's fixed pin), refused once another
+    /// is signed in; else the one signed in now.
     pub(super) fn call_session(&self) -> Result<u64, Error> {
         let now = self.session.identity();
-        match PINNED_SESSION.try_with(|s| *s).ok() {
+        match self.effective_pin()? {
             Some(pinned) if now == Some(pinned) => Ok(pinned),
             Some(_) => Err(Error::new(Kind::SignedOut, "session changed during request")),
             None => now.ok_or_else(|| Error::new(Kind::SignedOut, "signed out")),
@@ -26,13 +36,10 @@ impl<S: Store> SyncClient<S> {
     }
 
     /// [call] with each request it sends made under session [identity] only:
-    /// one signed in since is refused before it is sent. `None`: the one
-    /// signed in at each request.
+    /// one signed in since is refused before it is sent. `None`: clears any
+    /// outer pin so each request uses the session signed in at that moment.
     pub async fn under_session<T>(&self, identity: Option<u64>, call: impl Future<Output = T>) -> T {
-        match identity {
-            Some(identity) => PINNED_SESSION.scope(identity, call).await,
-            None => call.await,
-        }
+        PINNED_SESSION.scope(identity, call).await
     }
 
     /// The version a write's `204` names.
@@ -96,8 +103,8 @@ impl<S: Store> SyncClient<S> {
         path: &str,
         build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Error> {
-        // Within [SyncClient::under_session], under that session only.
-        let pinned = PINNED_SESSION.try_with(|s| *s).ok();
+        // Within [SyncClient::under_session] or a pinned client, under that session only.
+        let pinned = self.effective_pin()?;
         if let (Some(p), Some((s, _, _))) = (pinned, bound)
             && p != s
         {

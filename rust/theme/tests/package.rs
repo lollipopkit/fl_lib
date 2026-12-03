@@ -558,6 +558,11 @@ fn a_variant_draws_the_package_s_icons() {
     // Its own bytes for the same icon: one key, two files.
     let replaced: &[(&str, &[u8])] = &[("icons/tab_server.png", &png), ("variants/a/icons/tab_server.png", &png)];
     refused(&bundle(&data, replaced), "a variant's icon file");
+    // Only under variant directory: rejected before asset lookup with clear icons/ error.
+    let variant_only: &[(&str, &[u8])] = &[("variants/a/icons/tab_server.png", &png)];
+    let err = fl_theme::install(&bundle(&data, variant_only)).unwrap_err().to_string();
+    assert!(err.contains("icons/"), "expected package-level icons/ error, got: {err}");
+    assert!(!err.contains("size limit"), "must not misreport as size limit: {err}");
 }
 
 #[test]

@@ -119,12 +119,13 @@ abstract class SyncIface<T extends Mergeable, I> {
   Future<bool> _skippable(
     RemoteStorage<I> rs,
     String? localTag,
-    String? remoteTag,
-  ) async {
+    String? remoteTag, {
+    String? identity,
+  }) async {
     if (localTag == null || remoteTag == null) return false;
     final last = await _believedCheckpoint();
     if (last == null) return false;
-    return last.$1 == _remoteKey(rs, remoteTag) && last.$2 == localTag;
+    return last.$1 == _remoteKey(rs, remoteTag, identity: identity) && last.$2 == localTag;
   }
 
   /// [syncCheckpoint], unless it has aged out — see [syncCheckpointTtl]. Also
@@ -149,11 +150,11 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// cannot install). A remote that writes conditionally only grows past what
   /// was synced; one that does not is believed for [syncCheckpointTtl], as
   /// [_skippable] believes it.
-  Future<bool> _uploaded(RemoteStorage<I> rs, String? localTag) async {
+  Future<bool> _uploaded(RemoteStorage<I> rs, String? localTag, {String? identity}) async {
     if (localTag == null) return false;
     final last = await _believedCheckpoint();
     if (last == null || last.$2 != localTag) return false;
-    return last.$1.startsWith(_remoteKey(rs, ''));
+    return last.$1.startsWith(_remoteKey(rs, '', identity: identity));
   }
 
   /// The backend's identity travels with its tag.
@@ -167,10 +168,10 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// server does not end up in a second preference key. Truncated because this
   /// is a discriminator, not a commitment: 12 hex characters is 48 bits, and a
   /// collision costs one skipped sync rather than a wrong one.
-  String _remoteKey(RemoteStorage<I> rs, String tag) {
-    final identity = rs.identity;
-    if (identity.isEmpty) return '${rs.runtimeType}:$tag';
-    final digest = sha256.convert(utf8.encode(identity)).toString();
+  String _remoteKey(RemoteStorage<I> rs, String tag, {String? identity}) {
+    final resolved = identity ?? rs.identity;
+    if (resolved.isEmpty) return '${rs.runtimeType}:$tag';
+    final digest = sha256.convert(utf8.encode(resolved)).toString();
     return '${rs.runtimeType}@${digest.substring(0, 12)}:$tag';
   }
 
@@ -181,8 +182,11 @@ abstract class SyncIface<T extends Mergeable, I> {
       Loggers.app.warning('No remote storage available');
       return;
     }
+    final expectedIdentity = _currentSyncIdentity ?? rs.identity;
+    if (rs.identity != expectedIdentity) return;
 
     await saveToFile();
+    if (rs.identity != expectedIdentity) return;
     await rs.upload(relativePath: Paths.bakName);
   }
 
@@ -297,16 +301,19 @@ abstract class SyncIface<T extends Mergeable, I> {
     // every launch, and most launches changed nothing on either side. What
     // used to happen then was a full download, a decrypt, a merge that wrote
     // nothing, a re-encrypt and a full upload. This is one request.
+    final startIdentity = rs.identity;
     final localTag = await localVersionTag;
     final beforeRemote = localTag == null
         ? null
         : await rs.versionTag(Paths.bakName);
-    if (await _skippable(rs, localTag, beforeRemote)) return;
+    if (rs.identity != startIdentity) return;
+    if (await _skippable(rs, localTag, beforeRemote, identity: startIdentity)) return;
 
     for (var attempt = 1; ; attempt++) {
       try {
-        return await _cycle(rs, attempt == 1 ? beforeRemote : null);
+        return await _cycle(rs, attempt == 1 ? beforeRemote : null, startIdentity);
       } on RemoteChangedException {
+        if (rs.identity != startIdentity) return;
         if (attempt == _attempts) rethrow;
         Loggers.app.info('Sync: the remote changed meanwhile, merging again');
       }
@@ -325,22 +332,27 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// storage a cycle is downloading from (e.g. while switching sync channels).
   RemoteStorage<I>? get currentSyncStorage => _currentSyncStorage;
   RemoteStorage<I>? _currentSyncStorage;
+  String? _currentSyncIdentity;
 
   /// Download, merge, upload, record. [beforeRemote] is the remote's tag as
   /// read before, null when not read.
-  Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote) async {
+  Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote, String startIdentity) async {
     _currentSyncStorage = rs;
+    _currentSyncIdentity = startIdentity;
     try {
-      await _runCycle(rs, beforeRemote);
+      await _runCycle(rs, beforeRemote, startIdentity);
     } finally {
       _currentSyncStorage = null;
+      _currentSyncIdentity = null;
     }
   }
 
-  Future<void> _runCycle(RemoteStorage<I> rs, String? beforeRemote) async {
+  Future<void> _runCycle(RemoteStorage<I> rs, String? beforeRemote, String startIdentity) async {
     final localBefore = await localVersionTag;
-    final uploaded = await _uploaded(rs, localBefore);
+    if (rs.identity != startIdentity) return;
+    final uploaded = await _uploaded(rs, localBefore, identity: startIdentity);
     final remoteExists = await rs.exists(Paths.bakName);
+    if (rs.identity != startIdentity) return;
 
     // Only try to merge if the remote backup file exists
     if (remoteExists) {
@@ -348,19 +360,22 @@ abstract class SyncIface<T extends Mergeable, I> {
         await rs.download(relativePath: Paths.bakName);
       } catch (e, s) {
         Loggers.app.warning('Download backup', e, s);
-        lastFailure.value = e;
+        if (rs.identity == startIdentity) lastFailure.value = e;
         return;
       }
+      if (rs.identity != startIdentity) return;
 
       final T dlBak;
       try {
         dlBak = await fromFile(Paths.bak);
+        if (rs.identity != startIdentity) return;
         await dlBak.merge();
       } catch (e, s) {
         Loggers.app.warning('Merge backup', e, s);
-        lastFailure.value = e;
+        if (rs.identity == startIdentity) lastFailure.value = e;
         return;
       }
+      if (rs.identity != startIdentity) return;
 
       bool short;
       try {
@@ -369,6 +384,7 @@ abstract class SyncIface<T extends Mergeable, I> {
         Loggers.app.warning('Compare with the remote backup', e, s);
         short = true;
       }
+      if (rs.identity != startIdentity) return;
       if (uploaded && !short) {
         // Both tags as read before: if the remote moved since, the next sync
         // finds it moved and merges again; if this device was edited during
@@ -378,7 +394,7 @@ abstract class SyncIface<T extends Mergeable, I> {
         // which the other side, edited by nobody, does not answer.
         if (beforeRemote != null && localBefore != null) {
           await saveSyncCheckpoint(
-            _remoteKey(rs, beforeRemote),
+            _remoteKey(rs, beforeRemote, identity: startIdentity),
             localBefore,
             DateTime.now().millisecondsSinceEpoch,
           );
@@ -389,8 +405,10 @@ abstract class SyncIface<T extends Mergeable, I> {
 
     // Upload merged or new backup
     await Future.delayed(const Duration(milliseconds: 77));
+    if (rs.identity != startIdentity) return;
     final writtenBefore = _writtenTag(rs);
     await backup(rs);
+    if (rs.identity != startIdentity) return;
 
     // Only here, and only on the path that got this far. Every early return
     // above leaves the checkpoint alone, so a failed download or an unreadable
@@ -399,7 +417,7 @@ abstract class SyncIface<T extends Mergeable, I> {
     // Both tags are re-read: the merge may have changed local data, and the
     // upload should have changed the remote.
     final afterLocal = await localVersionTag;
-    if (afterLocal == null) return;
+    if (afterLocal == null || rs.identity != startIdentity) return;
 
     // A conditional write names the version it made: that is what this
     // device wrote, with no window for another's write to slip in. Unchanged
@@ -412,7 +430,7 @@ abstract class SyncIface<T extends Mergeable, I> {
         return;
       }
       await saveSyncCheckpoint(
-        _remoteKey(rs, written),
+        _remoteKey(rs, written, identity: startIdentity),
         afterLocal,
         DateTime.now().millisecondsSinceEpoch,
       );
@@ -420,7 +438,7 @@ abstract class SyncIface<T extends Mergeable, I> {
     }
 
     final afterRemote = await rs.versionTag(Paths.bakName);
-    if (afterRemote == null) return;
+    if (afterRemote == null || rs.identity != startIdentity) return;
 
     // **The remote has to have actually moved.** [backup] is overridable and
     // an override may decline to upload by *returning* rather than throwing —
@@ -440,7 +458,7 @@ abstract class SyncIface<T extends Mergeable, I> {
       return;
     }
     await saveSyncCheckpoint(
-      _remoteKey(rs, afterRemote),
+      _remoteKey(rs, afterRemote, identity: startIdentity),
       afterLocal,
       DateTime.now().millisecondsSinceEpoch,
     );

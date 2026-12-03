@@ -106,8 +106,7 @@ abstract final class LkcAccountKeyStore {
   /// Hidden here only while a copy stays there (or may: it could not be
   /// read), so one another device writes later is read.
   static Future<void> clearHere(String uid) => _serial(uid, () async {
-    if (await _prop(uid).removeHere()) {
-      await _hidden(uid).write('1', limited: false);
-    }
+    final stayed = await _prop(uid).removeHere();
+    await _hidden(uid).write(stayed ? '1' : null, limited: false);
   });
 }

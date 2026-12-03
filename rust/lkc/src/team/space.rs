@@ -69,7 +69,13 @@ fn digest(body: &[u8]) -> [u8; KEY_LEN] {
 impl<S: Store, K: Keeper> TeamSpace<S, K> {
     pub(crate) fn new(teams: Arc<Teams<S, K>>, team: &str, app: &str, ring: Arc<Keyring>) -> Result<Self, TeamError> {
         let canonical = canonical(team)?;
-        let sync = Arc::new(SyncClient::for_team(teams.client().session().clone(), &canonical, app, ring.epoch()));
+        let sync = Arc::new(SyncClient::for_team(
+            teams.client().session().clone(),
+            teams.client().identity(),
+            &canonical,
+            app,
+            ring.epoch(),
+        ));
         Ok(Self {
             teams,
             owner: format!("team:{canonical}"),

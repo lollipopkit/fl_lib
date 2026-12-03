@@ -60,7 +60,7 @@ pub(super) fn install_assets(assets: &Assets, installation_id: String) -> Result
                 return fail("A variant cannot carry icon images");
             }
             let variant_name = label(overrides.get("name"), "variant name")?;
-            let (view, origin) = variant_assets(assets, key);
+            let (view, origin) = variant_assets(assets, key)?;
             let mut overrides = overrides.clone();
             overrides.remove("name");
             let (mut theme, theme_used) = prepare(&merge(&base, &overrides), &view)?;
@@ -284,9 +284,9 @@ fn prepare(data: &Table, assets: &AssetView<'_>) -> Result<(Theme, HashSet<Strin
 }
 
 /// The files one variant sees: the package's own, with any its directory
-/// carries in their place (not an icon: those are the package's), and where
-/// each replacement came from.
-fn variant_assets<'a>(assets: &'a Assets, key: &str) -> (AssetView<'a>, IndexMap<String, String>) {
+/// carries in their place (icons are package-level only and rejected under
+/// variant directories), and where each replacement came from.
+fn variant_assets<'a>(assets: &'a Assets, key: &str) -> Result<(AssetView<'a>, IndexMap<String, String>)> {
     let prefix = format!("variants/{key}/");
     let mut view: AssetView<'a> = assets
         .iter()
@@ -296,13 +296,21 @@ fn variant_assets<'a>(assets: &'a Assets, key: &str) -> (AssetView<'a>, IndexMap
     let mut origin = IndexMap::new();
     for (path, bytes) in assets {
         let Some(name) = path.strip_prefix(&prefix) else { continue };
-        if name.is_empty() || name.starts_with("icons/") {
+        if name.is_empty() {
+            continue;
+        }
+        if name.starts_with("icons/") {
+            if !is_directory_entry(path) {
+                return fail(format!(
+                    "Invalid icons.images asset '{path}': variant '{key}' cannot carry icons; place icon files under package-level icons/"
+                ));
+            }
             continue;
         }
         view.insert(name, bytes.as_slice());
         origin.insert(name.to_string(), path.clone());
     }
-    (view, origin)
+    Ok((view, origin))
 }
 
 /// [base] with [overrides] over it: a table merges key by key, anything else

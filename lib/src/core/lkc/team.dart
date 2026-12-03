@@ -23,8 +23,8 @@ final class LkcTeamAccount {
     return key == null || key.isEmpty ? null : key;
   }
 
-  /// The open keys, and whose.
-  (String, LkcTeamKeys)? _open;
+  /// The open keys, whose, and the session-bound [LkcTeams] they were opened on.
+  (String, LkcTeams, LkcTeamKeys)? _open;
 
   /// One open at a time: each sees the keys the one before opened, so one
   /// account never has two trusts written over each other.
@@ -38,7 +38,9 @@ final class LkcTeamAccount {
 
   /// The teams with the account key kept here; null until [unlock].
   Future<LkcTeamKeys?> open() => _serial(() async {
-    if (_open case (final account, final open) when account == _account) return open;
+    if (_open case (final account, final teams, final open) when account == _account && teams.current()) {
+      return open;
+    }
     final key = await LkcAccountKeyStore.held(_account);
     if (key == null) return null;
     return _opened(key);
@@ -68,7 +70,7 @@ final class LkcTeamAccount {
       final key = opened.key();
       await _put(uid, key);
       await client.updatePersonalAuthKey(key);
-      return _opened(key);
+      return _opened(key, teams: t);
     });
     return (teams, await teams.rewrapTeams());
   }
@@ -93,7 +95,7 @@ final class LkcTeamAccount {
       if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
       await _put(uid, key);
       await client.updatePersonalAuthKey(key);
-      return _opened(key);
+      return _opened(key, teams: t);
     });
     return (teams, await teams.rewrapTeams());
   }
@@ -113,17 +115,24 @@ final class LkcTeamAccount {
     await client.resetPersonalAuth(clearCachedKey: true);
   });
 
-  /// [key] open: under the keys already open for its account when there
-  /// are, so one trust is kept, never two written over each other.
-  Future<LkcTeamKeys> _opened(LkcAccountKey key) async {
-    if (_open case (final account, final open) when account == key.userId()) {
-      final teams = open.withKey(key: key);
-      _open = (account, teams);
-      return teams;
+  /// [key] open: under the keys already open for its account and session when
+  /// still current, so one trust is kept, never two written over each other.
+  Future<LkcTeamKeys> _opened(LkcAccountKey key, {LkcTeams? teams}) async {
+    final uid = key.userId();
+    if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+    if (_open case (final account, final cachedTeams, final open)
+        when account == uid && cachedTeams.current()) {
+      final updated = open.withKey(key: key);
+      _open = (account, cachedTeams, updated);
+      return updated;
+    }
+    final activeTeams = teams != null && teams.current() ? teams : await client.teams();
+    if (client.user.value?.id != uid || !activeTeams.current()) {
+      throw StateError('LK Cloud: account changed');
     }
     // Kept under the account the key is of, whoever is signed in later.
-    final trustProp = SecureProp('lkcTeamTrust.${key.userId()}', storage: SecureStore.synced);
-    final teams = await (await client.teams()).open(
+    final trustProp = SecureProp('lkcTeamTrust.$uid', storage: SecureStore.synced);
+    final opened = await activeTeams.open(
       key: key,
       trust: await trustProp.read() ?? '',
       save: (json) async {
@@ -135,7 +144,10 @@ final class LkcTeamAccount {
         }
       },
     );
-    _open = (key.userId(), teams);
-    return teams;
+    if (client.user.value?.id != uid || !activeTeams.current()) {
+      throw StateError('LK Cloud: account changed');
+    }
+    _open = (uid, activeTeams, opened);
+    return opened;
   }
 }

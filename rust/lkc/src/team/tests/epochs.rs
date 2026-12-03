@@ -240,7 +240,7 @@ async fn an_earlier_epoch_that_does_not_check_is_left_out() {
 async fn a_stale_epoch_names_the_current() {
     let (state, fake, alice, bob) = setup().await;
     keyed(&state, &alice, &bob).await;
-    let sync = SyncClient::for_team(alice.teams.client().session().clone(), TEAM, "serverbox", 0);
+    let sync = SyncClient::for_team(alice.teams.client().session().clone(), alice.teams.client().identity(), TEAM, "serverbox", 0);
     let body = b"age-encryption.org/v1\n".to_vec();
     let err = sync.upload_bytes("x", body.clone(), Condition::Absent).await.unwrap_err();
     assert_eq!(err.kind, sync::Kind::StaleEpoch(1));

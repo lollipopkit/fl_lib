@@ -378,6 +378,28 @@ impl KeyRing {
                 return Err(Error::Host("a staged secret key has a committed remote write; refusing conflicting import".into()));
             }
         }
+        // Re-read the held key with no intervening awaits before writing so
+        // any key synced from iCloud Keychain during the checks above is not
+        // overwritten unasked.
+        let latest = self.0.secrets.secret_key().await?.as_deref().and_then(held_text);
+        if let Some(ref cur) = latest
+            && cur.as_str() != formatted.as_str()
+            && shown.as_deref() != Some(cur.as_str())
+        {
+            return Err(Error::SecretKeyChanged(cur.to_string()));
+        }
+        if latest.as_ref().is_some_and(|k| k.as_str() != formatted.as_str()) {
+            if pending.keys().any(|k| k.starts_with(WRITE_INTENT_PREFIX)) {
+                return Err(Error::Host("a secret key has an unresolved remote write intent; refusing conflicting import".into()));
+            }
+            let has_pending_write = {
+                let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+                !table.pending_writes.is_empty()
+            };
+            if has_pending_write {
+                return Err(Error::Host("a secret key has a pending remote commit; refusing conflicting import".into()));
+            }
+        }
         self.0.secrets.import_secret_key(formatted).await?;
         init.committed_staged = None;
         let _ = self.0.secrets.set_pending_secret_key(None).await;

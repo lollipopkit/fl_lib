@@ -188,6 +188,7 @@ void main() {
               Center(child: Text('page-0')),
               Center(child: Text('page-1')),
               Center(child: Text('page-2')),
+              Center(child: Text('page-3')),
             ],
             canProceed: (page) => page == 1 ? gate : null,
             onBeforeNext: (page) => page == 2 ? () async => true : null,
@@ -677,5 +678,143 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('page-1'), findsOneWidget);
     expect(doneCalls, 0);
+  });
+
+  testWidgets('closing page 0 gate mid-drag after viewport center crosses settles back on page 0', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate = true.vn;
+    addTearDown(gate.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Drag past halfway (> 200px) so PageView fires onPageChanged(1), then close
+    // page 0's gate before releasing.
+    final drag = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await drag.moveBy(const Offset(-20, 0));
+    await drag.moveBy(const Offset(-240, 0));
+    await tester.pump();
+    gate.value = false;
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(find.text('page-0'), findsOneWidget);
+    expect(find.text('page-1'), findsNothing);
+  });
+
+  testWidgets('closing page 0 gate mid-fling cancels fling and settles cleanly on page 0', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate = true.vn;
+    addTearDown(gate.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.fling(find.byType(PageView), const Offset(-100, 0), 1200);
+    await tester.pump(const Duration(milliseconds: 20));
+    gate.value = false;
+    await tester.pumpAndSettle();
+
+    expect(find.text('page-0'), findsOneWidget);
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, closeTo(0.0, 0.5));
+  });
+
+  testWidgets('pending onBeforeNext does not authorize completion after step changes on rebuild', (tester) async {
+    final pendingA = Completer<bool>();
+    var doneCalls = 0;
+    var hookBCalls = 0;
+
+    Widget buildIntro({required bool replaced}) => MaterialApp(
+      localizationsDelegates: const [LibLocalizations.delegate],
+      home: IntroPage(
+        args: IntroPageArgs(
+          pages: replaced
+              ? const [Center(key: ValueKey('step-b'), child: Text('step-b'))]
+              : const [
+                  Center(key: ValueKey('step-a'), child: Text('step-a')),
+                  Center(key: ValueKey('step-2'), child: Text('step-2')),
+                ],
+          onBeforeNext: replaced
+              ? (_) => () async {
+                  hookBCalls++;
+                  return true;
+                }
+              : (page) => page == 0 ? () => pendingA.future : null,
+          onDone: (_) => doneCalls++,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildIntro(replaced: false));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+
+    // Parent rebuilds replacing the step at index 0 with a new final step.
+    await tester.pumpWidget(buildIntro(replaced: true));
+    await tester.pump();
+
+    pendingA.complete(true);
+    await tester.pumpAndSettle();
+    expect(doneCalls, 0);
+    expect(hookBCalls, 0);
+  });
+
+  testWidgets('harmless resize rebuild with inline closures preserves pending onBeforeNext completion', (tester) async {
+    final pending = Completer<bool>();
+    var doneCalls = 0;
+
+    Widget buildIntro(double maxWidth) => MaterialApp(
+      localizationsDelegates: const [LibLocalizations.delegate],
+      home: IntroPage(
+        args: IntroPageArgs(
+          maxWidth: maxWidth,
+          pages: const [Center(key: ValueKey('only'), child: Text('only'))],
+          onBeforeNext: (_) => () => pending.future,
+          onDone: (_) => doneCalls++,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildIntro(600));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+
+    // Simulate window resize rebuilding IntroPageArgs with fresh inline closures.
+    await tester.pumpWidget(buildIntro(800));
+    await tester.pump();
+
+    pending.complete(true);
+    await tester.pumpAndSettle();
+    expect(doneCalls, 1);
   });
 }

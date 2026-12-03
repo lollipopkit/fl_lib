@@ -78,7 +78,7 @@ impl SecretKey {
         let cleaned: Zeroizing<String> = Zeroizing::new(
             input
                 .chars()
-                .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+                .filter(|c| !c.is_whitespace() && *c != '-')
                 .map(|c| match c.to_ascii_uppercase() {
                     'I' | 'L' => '1',
                     'O' => '0',
@@ -154,9 +154,11 @@ mod tests {
         assert_eq!(text.len(), 38);
         assert!(text.starts_with("S1-"));
         assert_eq!(SecretKey::parse(&text).unwrap(), key);
-        // Case, whitespace, dashes and Crockford confusables are tolerated.
+        // Case, whitespace (including Unicode NBSP), dashes and Crockford confusables are tolerated.
         let messy = format!("  {}  ", text.to_lowercase().replace('-', " "));
         assert_eq!(SecretKey::parse(&messy).unwrap(), key);
+        let nbsp = text.replace('-', "\u{00A0}");
+        assert_eq!(SecretKey::parse(&nbsp).unwrap(), key);
     }
 
     #[test]

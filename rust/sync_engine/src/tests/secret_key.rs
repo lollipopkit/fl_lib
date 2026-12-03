@@ -81,10 +81,12 @@ async fn secret_key_missing_stays_distinct_across_cache_and_recheck_and_blocks_b
         format!("# Test sync key, epoch 99\n{}", attacker_id.to_string().expose_secret())
     };
     *file.file.lock().unwrap() = Some((crate::key::seal_with_password(attacker_text.as_bytes(), "weak123").unwrap(), "v-evil".into()));
+    let before = file.file.lock().unwrap().clone().unwrap();
     assert!(matches!(ka.check(true, true).await, Err(Error::PasswordMismatch(_))));
-    // Remote file must NOT be re-sealed with attacker's key.
-    let still = file.file.lock().unwrap().clone().unwrap().0;
-    assert!(crate::key::open_with_password(&still, &fl_lkc::secret_key::SecretKey::parse(&sk_a).unwrap().combine_passphrase("weak123")).unwrap().is_none());
+    // Remote file (both bytes and version) must NOT be rewritten.
+    let still = file.file.lock().unwrap().clone().unwrap();
+    assert_eq!(still, before);
+    assert!(crate::key::open_with_password(&still.0, &fl_lkc::secret_key::SecretKey::parse(&sk_a).unwrap().combine_passphrase("weak123")).unwrap().is_none());
 
     // Pending password is preserved while secret key is missing, and completes
     // once the secret key is supplied.
@@ -125,7 +127,7 @@ async fn disabling_auto_generate_pauses_legacy_upgrade_without_flagging_2fa_miss
         format!("# Test sync key, epoch 0\n{}", old_id.to_string().expose_secret())
     };
     let legacy_bytes = crate::key::seal_with_password(old_text.as_bytes(), "legacy-pw").unwrap();
-    *legacy_file.file.lock().unwrap() = Some((legacy_bytes.clone(), "v1".into()));
+    *legacy_file.file.lock().unwrap() = Some((legacy_bytes.clone(), "v-legacy".into()));
 
     let a = Device::new("legacy-pw");
     *a.secrets.secret_key.lock().unwrap() = None;
@@ -143,7 +145,8 @@ async fn disabling_auto_generate_pauses_legacy_upgrade_without_flagging_2fa_miss
     let chosen = fl_lkc::secret_key::SecretKey::generate().format().to_string();
     *a.secrets.secret_key.lock().unwrap() = Some(chosen.clone());
     let ka = a.key(&legacy_file).await.unwrap();
-    let upgraded = legacy_file.file.lock().unwrap().clone().unwrap().0;
+    let (upgraded, upgraded_ver) = legacy_file.file.lock().unwrap().clone().unwrap();
+    assert_ne!(upgraded_ver, "v-legacy", "upgrade must receive a distinct version");
     assert!(crate::key::open_with_password(&upgraded, "legacy-pw").unwrap().is_none());
 
     // 3. Device B with auto-generate disabled probes the already-2FA remote:
@@ -332,16 +335,20 @@ async fn a_key_file_sealed_with_a_secret_key_is_told_without_writing() {
     let probe = || Arc::new(KeyFileOf(file.clone(), "account".into())) as Arc<dyn KeyFile>;
     assert!(!none.ring.sealed_with_secret_key(probe()).await.unwrap());
 
-    a.key(&file).await.unwrap();
+    let ka = a.key(&file).await.unwrap();
+    let sk_a = a.secrets.secret_key.lock().unwrap().clone().unwrap();
     let before = file.file.lock().unwrap().clone();
     assert!(none.ring.sealed_with_secret_key(probe()).await.unwrap());
     assert!(none.ring.secret_key_missing().borrow().contains("account"));
     assert_eq!(*file.file.lock().unwrap(), before);
     assert!(none.secrets.secret_key.lock().unwrap().is_none());
 
-    // Asked again once a key is stored.
+    // Importing Device A's key clears the missing-key status and opens the file.
+    none.ring.store_secret_key(&sk_a).await.unwrap();
     none.ring.recheck().await;
     assert!(none.ring.secret_key_missing().borrow().is_empty());
+    let kn = none.key(&file).await.unwrap();
+    assert_eq!(kn.open(&ka.seal(b"ok").unwrap()).unwrap(), b"ok");
 }
 
 #[tokio::test]

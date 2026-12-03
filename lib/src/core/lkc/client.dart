@@ -415,18 +415,18 @@ final class LkcClient {
     var key = await LkcAccountKeyStore.held(uid);
     if (!stillValid()) return false;
     if (key == null) {
-      final pwd = await SecureStoreProps.bakPwd.read(limited: false);
-      if (!stillValid()) return false;
-      if (pwd == null || pwd.isEmpty) return false;
-      final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
-      if (!stillValid()) return false;
-      // Its passphrase record stays while a key it may make is not settled.
-      key = await LkcAccountKeyStore.creating(
-        uid,
-        () => secretKey == null || secretKey.isEmpty
+      // Register creation before reading credentials so a concurrent password
+      // change sees this attempt via `creationsSince` and retains its recovery
+      // record until the key file is settled.
+      key = await LkcAccountKeyStore.creating(uid, () async {
+        final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+        if (!stillValid() || pwd == null || pwd.isEmpty) return null;
+        final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+        if (!stillValid()) return null;
+        return secretKey == null || secretKey.isEmpty
             ? SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
-            : _accountKeyWith(uid, pwd, secretKey, stillValid),
-      );
+            : _accountKeyWith(uid, pwd, secretKey, stillValid);
+      });
       if (key == null || !stillValid()) return false;
       key = await LkcAccountKeyStore.keep(uid, key, stillValid: stillValid);
       if (key == null) return false;
@@ -809,7 +809,9 @@ final class LkcClient {
       } on LkcSyncError catch (e) {
         if (e.kind != LkcSyncErrorKind.untrusted) rethrow;
         Loggers.app.info('Personal auth opened anew for another account key: $e');
-        await resetPersonalAuth();
+        if (identical(_personalAuth?.$2, auth)) {
+          _detachPersonalAuth();
+        }
       }
     }
   }

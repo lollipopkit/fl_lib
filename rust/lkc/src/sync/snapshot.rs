@@ -53,7 +53,7 @@ impl<S: Store> SyncClient<S> {
                             let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                             if slot.generation == auth_gen {
                                 let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.generation == auth_gen {
+                                if guard.generation == auth_gen && guard.session == Some(session) {
                                     match guard.snapshots.get(&commit_key) {
                                         Some((cur_id, _, _)) if *cur_id != entry_id => CacheCheck::Replaced(*cur_id),
                                         // Committed as another log's than this write asks
@@ -105,12 +105,13 @@ impl<S: Store> SyncClient<S> {
                                 {
                                     Ok(compatible) => compatible,
                                     Err(e) => {
+                                        self.same_session(session)?;
                                         if e.kind == Kind::Invalid {
                                             let still_valid = {
                                                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                                 if slot.generation == auth_gen {
                                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                                    if guard.generation == auth_gen {
+                                                    if guard.generation == auth_gen && guard.session == Some(session) {
                                                         match guard.snapshots.get(&commit_key) {
                                                             Some((cur_id, _, _))
                                                                 if *cur_id == entry_id
@@ -142,10 +143,11 @@ impl<S: Store> SyncClient<S> {
                                         return Err(e);
                                     }
                                 };
+                                self.same_session(session)?;
                                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.generation == auth_gen {
                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.generation == auth_gen {
+                                    if guard.generation == auth_gen && guard.session == Some(session) {
                                         match guard.snapshots.get(&commit_key) {
                                             Some((cur_id, _, _)) if *cur_id == entry_id => {
                                                 if compatible {
@@ -159,7 +161,12 @@ impl<S: Store> SyncClient<S> {
                                                 expected_id = Some(*cur_id);
                                                 continue;
                                             }
-                                            None => break,
+                                            None => {
+                                                if let Some(recovered) = guard.recovered_etag(&commit_key, entry_id) {
+                                                    return Ok(recovered);
+                                                }
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -193,12 +200,13 @@ impl<S: Store> SyncClient<S> {
                         }
                     }
                     Err(e) => {
+                        self.same_session(session)?;
                         if e.kind == Kind::Invalid {
                             let still_valid = {
                                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.generation == auth_gen {
                                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.generation == auth_gen {
+                                    if guard.generation == auth_gen && guard.session == Some(session) {
                                         match guard.snapshots.get(&commit_key) {
                                             Some((cur_id, SnapshotLogBinding::Confirmed(k) | SnapshotLogBinding::Assumed(k), _))
                                                 if *cur_id == entry_id && k != log =>
@@ -469,6 +477,7 @@ impl<S: Store> SyncClient<S> {
         // Staged beside [to] and put in its place only once its answer is
         // checked (and, with personal auth, verified): what is there stays
         // otherwise.
+        let start_session = self.call_session()?;
         let auth = self.personal_auth_with_gen();
         let (lock, to) = self.dest_lock(to);
         let to = to.as_path();
@@ -479,9 +488,12 @@ impl<S: Store> SyncClient<S> {
         let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
         let start_gen = self.personal_generation();
         let fetched = self
-            .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::FileHashed(to, &mut part, &mut digest), None, |response| {
-                found = answered_snapshot(response);
-            })
+            .under_session(
+                Some(start_session),
+                self.fetch_with(&format!("{}/snapshot", self.app_path()?), Target::FileHashed(to, &mut part, &mut digest), None, |response| {
+                    found = answered_snapshot(response);
+                }),
+            )
             .await?;
         if let Some((auth_gen, _)) = &auth {
             self.ensure_personal_gen(*auth_gen)?;
@@ -494,7 +506,7 @@ impl<S: Store> SyncClient<S> {
                 };
                 let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged snapshot file"))?;
                 let Some((auth_gen, auth)) = auth else {
-                    self.publish_unsigned(start_gen, staged, to)?;
+                    self.publish_unsigned(start_session, start_gen, staged, to)?;
                     return Ok(Some(snap));
                 };
                 // One on a log a later request observed replaced is not taken.
@@ -504,7 +516,7 @@ impl<S: Store> SyncClient<S> {
                     return Err(superseded_log());
                 }
                 self.ensure_personal_gen(auth_gen)?;
-                self.publish_verified(auth_gen, staged, to)?;
+                self.publish_verified(start_session, auth_gen, staged, to)?;
                 Ok(Some(snap))
             }
             Fetched::Unchanged => Err(Error::new(Kind::Invalid, "a snapshot answered 304")),
@@ -517,7 +529,10 @@ impl<S: Store> SyncClient<S> {
     }
 
     /// Like [`Self::download_snapshot_bytes`], also answering whether personal
-    /// auth verified this read's signature.
+    /// auth was attached for this read (not that a signature was verified: the
+    /// flag is also `true` for accepted unsigned legacy snapshots and 404
+    /// responses; callers should check `snap.signed`, as `LkcLog::snapshot`
+    /// does).
     pub async fn download_snapshot_bytes_checked(&self) -> Result<(Option<(Snapshot, Vec<u8>)>, bool), Error> {
         let mut body = Vec::new();
         let auth = self.personal_auth_with_gen();

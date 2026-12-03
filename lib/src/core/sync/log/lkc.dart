@@ -49,6 +49,18 @@ final class LkcLogSync {
   /// The account whose key was read last.
   String? _account;
 
+  /// Monotonic carried-group change generation and last replayed generation.
+  /// Advanced only to the generation captured before `engine.reset()` or
+  /// `SyncLogEngine.forget()` succeeds, so concurrent group changes during
+  /// an in-flight reset are never lost.
+  var _groupsGen = 0;
+  var _groupsReplayedGen = 0;
+  bool get _groupsReplayPending => _groupsReplayedGen < _groupsGen;
+
+  void _markGroupsReplayed(int targetGen) {
+    if (_groupsReplayedGen < targetGen) _groupsReplayedGen = targetGen;
+  }
+
   /// Whether the last read stopped at a newer build's batch.
   final tooNew = ValueNotifier(false);
 
@@ -75,7 +87,8 @@ final class LkcLogSync {
     // A category carried or not: the log is read again from its start, and
     // everything here sent, so neither side misses what was left out.
     SyncGroups.changes.addListener(() {
-      if (!_resetting && SqliteDb.isOpen) _carriedChanged();
+      _groupsGen++;
+      _carriedChanged();
     });
     // Signed out, or in as someone else: the next run opens anew, and what
     // this device knew of the account before goes.
@@ -111,21 +124,9 @@ final class LkcLogSync {
   void _carriedChanged() {
     unawaited(
       _queue.enqueue((token) async {
-        if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return;
+        if (!_groupsReplayPending || !token.isCurrent || _resetting || !SqliteDb.isOpen) return;
         try {
-          final opened = _opened;
-          if (opened == null) {
-            await syncCall(() => SyncLogEngine.forget(host: _host.call));
-            return;
-          }
-          try {
-            await syncCall(opened.engine.reset);
-          } on Object {
-            if (token.isCurrent && !_resetting && SqliteDb.isOpen) {
-              await syncCall(() => SyncLogEngine.forget(host: _host.call));
-            }
-            return;
-          }
+          if (!await _applyPendingGroupReplay(token)) return;
           if (token.isCurrent && !_resetting) {
             await _runDirect((s) => s.run(), token);
           }
@@ -134,6 +135,31 @@ final class LkcLogSync {
         }
       }),
     );
+  }
+
+  /// Applies a pending carried-group cursor reset, advancing [_groupsReplayedGen]
+  /// only after `engine.reset()` or `SyncLogEngine.forget()` succeeds.
+  Future<bool> _applyPendingGroupReplay(SyncToken token) async {
+    if (!_groupsReplayPending) return true;
+    if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return false;
+    final targetGen = _groupsGen;
+    final opened = _opened;
+    if (opened == null) {
+      await syncCall(() => SyncLogEngine.forget(host: _host.call));
+      _markGroupsReplayed(targetGen);
+      return true;
+    }
+    try {
+      await syncCall(opened.engine.reset);
+      _markGroupsReplayed(targetGen);
+      return true;
+    } on Object {
+      if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return false;
+      await syncCall(() => SyncLogEngine.forget(host: _host.call));
+      _opened = null;
+      _markGroupsReplayed(targetGen);
+      return true;
+    }
   }
 
   /// Reads what other devices sent, then sends what this one has.
@@ -171,38 +197,54 @@ final class LkcLogSync {
     if (lastFailure.value is SyncPasswordMismatch || lastFailure.value is SyncSecretKeyMissing) {
       lastFailure.value = null;
     }
-    await _runDirect((s) => s.run(), token);
-    return token.isCurrent && !_resetting && _wanted;
+    return await _runDirect((s) => s.run(), token);
   });
 
   /// Signed in again (as the same account) since [opened] was.
   static bool _stale(_Opened opened) => opened.sync.sessionIdentity() != opened.session;
 
-  Future<_Opened?> _ensureOpened(SyncToken token) async {
+  Future<_Opened?> _ensureOpened(
+    SyncToken token, {
+    void Function(LkcSync sync, BigInt session)? onPinned,
+  }) async {
     final existing = _opened;
     if (existing != null && !_stale(existing)) {
+      onPinned?.call(existing.sync, existing.session);
       return existing;
     }
     _opened = null;
-    final opened = await _openDirect(token);
+    final opened = await _openDirect(token, onPinned: onPinned);
     if (!token.isCurrent) return null;
     return _opened = opened;
   }
 
-  Future<void> _runDirect(
+  Future<bool> _runDirect(
     Future<void> Function(SyncLogEngine) run,
     SyncToken token, {
     bool force = false,
   }) async {
+    (LkcSync, BigInt)? pinnedSession;
+    _Opened? pinned;
+    bool sessionStale() => pinnedSession != null && pinnedSession!.$1.sessionIdentity() != pinnedSession!.$2;
     bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
-    bool isStillCurrent() => token.isCurrent && allowed();
-    if (!isStillCurrent()) return;
+    bool isStillCurrent() => token.isCurrent && allowed() && !sessionStale();
+    if (!isStillCurrent()) return false;
     final SyncLogEngine engine;
     try {
-      final opened = await _ensureOpened(token);
-      if (opened == null || !isStillCurrent()) {
+      final opened = await _ensureOpened(
+        token,
+        onPinned: (sync, session) => pinnedSession = (sync, session),
+      );
+      if (opened == null) {
         if (force && !_wanted && token.isCurrent) _opened = null;
-        return;
+        return false;
+      }
+      pinned = opened;
+      pinnedSession = (opened.sync, opened.session);
+      if (!isStillCurrent()) {
+        if (_stale(opened) && identical(_opened, opened)) _opened = null;
+        if (force && !_wanted && token.isCurrent) _opened = null;
+        return false;
       }
       engine = opened.engine;
       // The password still opens the key: nothing syncs while it does not.
@@ -210,25 +252,43 @@ final class LkcLogSync {
       _ensureAccount(opened.account, actual: k.id(), releaseOnMismatch: true);
     } catch (e, s) {
       if (token.isCurrent) _opened = null;
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent()) return false;
       // Switching accounts while opening: the next run opens the new one's.
-      if (e is LkcException && e.reason == 'account_changed') return;
+      if (e is LkcException && e.reason == 'account_changed') return false;
       lastFailure.value = e;
       if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing && e is! SyncSecretKeyMissing) {
         Loggers.app.warning('LK Cloud log sync: opening', e, s);
       }
-      return;
+      return false;
     }
     if (!isStillCurrent()) {
+      if (_stale(pinned) && identical(_opened, pinned)) _opened = null;
       if (force && !_wanted && token.isCurrent) _opened = null;
-      return;
+      return false;
     }
     running.value = true;
+    var succeeded = false;
     try {
+      if (_groupsReplayPending) {
+        final targetGen = _groupsGen;
+        try {
+          await syncCall(engine.reset);
+          _markGroupsReplayed(targetGen);
+        } on Object {
+          if (isStillCurrent() && SqliteDb.isOpen) {
+            await syncCall(() => SyncLogEngine.forget(host: _host.call));
+            _opened = null;
+            _markGroupsReplayed(targetGen);
+          }
+          rethrow;
+        }
+      }
+      if (!isStillCurrent()) return false;
       await syncCall(() => run(engine));
       if (isStillCurrent()) {
         lastFailure.value = null;
         lastSyncAt.value = DateTime.now();
+        succeeded = true;
       }
     } catch (e, s) {
       if (isStillCurrent()) {
@@ -240,12 +300,15 @@ final class LkcLogSync {
     } finally {
       if (isStillCurrent()) {
         tooNew.value = engine.tooNew();
+      } else if (_stale(pinned) && identical(_opened, pinned)) {
+        _opened = null;
       }
       if (force && !_wanted && token.isCurrent) {
         _opened = null;
       }
       running.value = false;
     }
+    return succeeded;
   }
 
   void _ensureAccount(String uid, {String? actual, bool releaseOnMismatch = false}) {
@@ -270,13 +333,17 @@ final class LkcLogSync {
   }
 
   /// Opens an engine while [token] says this opening is still current.
-  Future<_Opened> _openDirect(SyncToken token) async {
+  Future<_Opened> _openDirect(
+    SyncToken token, {
+    void Function(LkcSync sync, BigInt session)? onPinned,
+  }) async {
     final user = client.user.value;
     if (user == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     final uid = user.id;
     // The engine and its key on one session: requests go under it, none
     // under a later one.
     final (sync, session) = await _pinned(uid);
+    onPinned?.call(sync, session);
     final k = await key(on: sync);
     _ensureAccount(uid, actual: k.id(), releaseOnMismatch: true);
     await _bindDirect(uid, () => token.isCurrent);
@@ -355,6 +422,11 @@ final class LkcLogSync {
     _account = null;
   }
 
+  String? _sqliteBoundAccount() {
+    if (!SqliteDb.isOpen) return null;
+    return SqliteDb.instance.select("SELECT v FROM sync_state WHERE k = 'log.account';").firstOrNull?['v'] as String?;
+  }
+
   /// Clears local log cursor/state and releases the cached sync key without
   /// modifying remote data; the next sync reads from the beginning.
   Future<void> resetLocal() {
@@ -363,17 +435,24 @@ final class LkcLogSync {
     _opened = null;
     running.value = false;
     return _queue.enqueueReset((_) async {
+      final boundUid = _sqliteBoundAccount();
       final currentUid = client.user.value?.id;
-      final canForgetLocal = targetId == null || currentUid == null || currentUid == targetId;
+      final effectiveTarget = targetId ?? boundUid;
+      final canForgetLocal = effectiveTarget == null ||
+          boundUid == effectiveTarget ||
+          (boundUid == null && currentUid == null) ||
+          currentUid == effectiveTarget;
       if (canForgetLocal) {
         _opened = null;
-        _account = null;
+        if (_account == null || _account == effectiveTarget) _account = null;
         running.value = false;
         tooNew.value = false;
         lastFailure.value = null;
-        if (targetId != null) SyncKeyring.release(targetId);
+        if (effectiveTarget != null) SyncKeyring.release(effectiveTarget);
         if (SqliteDb.isOpen) {
+          final targetGen = _groupsGen;
           await syncCall(() => SyncLogEngine.forget(host: _host.call));
+          _markGroupsReplayed(targetGen);
         }
       }
     });
@@ -407,15 +486,18 @@ final class LkcLogSync {
         throw e.exception;
       }
       await SyncKeyring.wipe(user.id);
+      final boundUid = _sqliteBoundAccount();
       final currentUid = client.user.value?.id;
-      if (currentUid == null || currentUid == user.id) {
+      if (boundUid == user.id || (boundUid == null && currentUid == null) || currentUid == user.id) {
         _opened = null;
-        _account = null;
+        if (_account == null || _account == user.id) _account = null;
         running.value = false;
         tooNew.value = false;
         lastFailure.value = null;
         if (SqliteDb.isOpen) {
+          final targetGen = _groupsGen;
           await syncCall(() => SyncLogEngine.forget(host: _host.call));
+          _markGroupsReplayed(targetGen);
         }
       }
     });

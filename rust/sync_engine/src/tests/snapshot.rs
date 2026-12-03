@@ -268,6 +268,8 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     let deleted_srv = deleted_blobs.clone();
     let head_srv = head.clone();
     let serve_seq2_srv = serve_seq2.clone();
+    let seq2_snap_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let seq2_snap_body_srv = seq2_snap_body.clone();
     let pub_key_srv = pub_key.clone();
     let rec_srv = recipient.clone();
     let b_sig_str = b_sig.signature.clone();
@@ -380,6 +382,9 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
                         )
                     } else {
                         last_snap_srv.store(req_seq, Ordering::SeqCst);
+                        if req_seq == 2 {
+                            *seq2_snap_body_srv.lock().unwrap() = Some(buf[header_end..header_end + content_len].to_vec());
+                        }
                         let n = snap_puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
                         ("204 No Content", format!("ETag: \"snap-e{n}\"\r\nSync-Log: 6f1c\r\n"), Vec::new())
                     }
@@ -439,6 +444,7 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
 
     d.host.edit("servers", "s1", Some(json!({ "name": "box1" })));
     let transport = Arc::new(LkcLog::new(sync_client, "u1".into()).unwrap());
+    let key_decode = key.clone();
     let log_sync = LogSync::new(d.host.clone(), transport, key);
 
     // 1. Snapshot at seq 1 commits remotely, local save fails -> deferred.
@@ -458,6 +464,11 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     assert_eq!(d.host.value("servers", "from_b"), Some(b_val));
     let deleted = deleted_blobs.lock().unwrap().clone();
     assert_eq!(deleted, vec!["op-truly-dead.age".to_string()]);
+    let sealed_seq2 = seq2_snap_body.lock().unwrap().clone().expect("seq-2 snapshot body captured");
+    let plain_seq2 = key_decode.open(&sealed_seq2).unwrap();
+    let (decoded_ops, _) = crate::engine::parse(&plain_seq2).unwrap();
+    let referenced_blobs: HashSet<&str> = decoded_ops.iter().filter_map(|op| crate::engine::blob_of(&op.d)).collect();
+    assert!(referenced_blobs.contains(live_blob_name.as_str()), "seq-2 snapshot must reference live_blob_name");
 
     server.abort();
 }

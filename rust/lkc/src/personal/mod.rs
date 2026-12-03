@@ -384,24 +384,41 @@ impl PersonalAuth {
     /// ends that session only.
     pub async fn ensure_published<S: Store>(&self, session: &Arc<Session<S>>, identity: u64, force: bool) -> Result<(), Error> {
         match self.publish(session, identity, force).await {
-            Err(e) if e.kind == Kind::Untrusted && self.refresh_key().await == Refresh::Rotated => self.publish(session, identity, true).await,
-            other => other,
+            Ok(()) => Ok(()),
+            Err(err) if err.0.kind == Kind::Untrusted => {
+                let (e, attempted) = *err;
+                let _ = self.refresh_key().await;
+                let current = self.key.read().await.signing_public();
+                if current != attempted {
+                    self.publish(session, identity, true).await.map_err(|err| err.0)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(err) => Err(err.0),
         }
     }
 
-    async fn publish<S: Store>(&self, session: &Arc<Session<S>>, identity: u64, force: bool) -> Result<(), Error> {
+    async fn publish<S: Store>(&self, session: &Arc<Session<S>>, identity: u64, force: bool) -> Result<(), Box<(Error, String)>> {
         let mut done = self.published.lock().await;
         if *done && !force {
             return Ok(());
         }
         let key = self.key.read().await.clone();
-        TeamClient::under(session.clone(), identity).publish_no_reset(&key).await.map_err(|e| match e {
-            TeamError::SignedOut => Error::new(Kind::SignedOut, e.to_string()),
-            TeamError::Unreachable(d) => Error::new(Kind::Unreachable, d),
-            TeamError::Refused(r) => Error::new(Kind::Refused(r), "publish signing key refused"),
-            TeamError::Untrusted(d) => Error::new(Kind::Untrusted, d),
-            other => Error::new(Kind::Invalid, format!("publish signing key: {other}")),
-        })?;
+        let attempted = key.signing_public();
+        TeamClient::under(session.clone(), identity)
+            .publish_no_reset(&key)
+            .await
+            .map_err(|e| {
+                let err = match e {
+                    TeamError::SignedOut => Error::new(Kind::SignedOut, e.to_string()),
+                    TeamError::Unreachable(d) => Error::new(Kind::Unreachable, d),
+                    TeamError::Refused(r) => Error::new(Kind::Refused(r), "publish signing key refused"),
+                    TeamError::Untrusted(d) => Error::new(Kind::Untrusted, d),
+                    other => Error::new(Kind::Invalid, format!("publish signing key: {other}")),
+                };
+                Box::new((err, attempted))
+            })?;
         *done = true;
         Ok(())
     }

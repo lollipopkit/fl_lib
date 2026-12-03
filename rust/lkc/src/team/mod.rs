@@ -449,6 +449,10 @@ impl<S: Store> TeamClient<S> {
         &self.session
     }
 
+    pub fn identity(&self) -> Option<u64> {
+        self.identity
+    }
+
     async fn call<T: serde::de::DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T, TeamError> {
         let client = self.session.client();
         let url = client.api_url(path);

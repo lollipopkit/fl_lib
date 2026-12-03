@@ -348,15 +348,18 @@ impl Clock {
     fn record(&self, sent: i64, received: i64, response: &reqwest::Response) {
         let server = response.headers().get("x-server-time").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
         let Some(server) = server else { return };
-        let trip = received - sent;
-        if trip < 0 {
+        let Some(trip) = received.checked_sub(sent).filter(|&t| t >= 0) else {
             return;
-        }
+        };
+        let midpoint = sent + trip / 2;
+        let Some(offset) = server.checked_sub(midpoint) else {
+            return;
+        };
         let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         if samples.len() == SAMPLES {
             samples.pop_front();
         }
-        samples.push_back((trip, server - (sent + received) / 2));
+        samples.push_back((trip, offset));
     }
 
     fn offset_ms(&self) -> i64 {
@@ -463,6 +466,10 @@ struct PendingCommits {
     /// local watermark persistence and could still insert a recovery entry.
     file_mutations: HashMap<String, FileMutationTracker>,
     batches: HashMap<BatchCommitKey, (u64, Appended)>,
+    /// Batch entries a retry recovered, `(entry_id, appended)`: another retry
+    /// holding the same entry answers that outcome instead of posting again.
+    /// Dropped once the log or session changes.
+    recovered_batches: HashMap<BatchCommitKey, (u64, Appended)>,
     /// Cached snapshot commits keyed by `(log, seq, digest)`, storing
     /// `(entry_id, log_binding, etag)` so a confirmed log replacement invalidates
     /// stale entries while entries for different logs never collide.
@@ -522,6 +529,7 @@ impl PendingCommits {
             return false;
         }
         self.batches.clear();
+        self.recovered_batches.clear();
         self.snapshots.clear();
         self.recovered_snapshots.clear();
         self.observed_log = None;
@@ -568,8 +576,10 @@ impl PendingCommits {
     fn retain_for_log(&mut self, observed_log: &str) {
         if self.observed_log.as_deref() != Some(observed_log) {
             self.recovered_snapshots.clear();
+            self.recovered_batches.clear();
         }
         self.batches.retain(|_, (_, appended)| appended.log == observed_log);
+        self.recovered_batches.retain(|_, (_, appended)| appended.log == observed_log);
         self.snapshots.retain(|_, (_, binding, _)| match binding {
             SnapshotLogBinding::Confirmed(k) => k == observed_log,
             SnapshotLogBinding::Assumed(_) | SnapshotLogBinding::Unknown => true,
@@ -656,6 +666,9 @@ impl<S: Store> LogObserver for PendingLogObserver<'_, S> {
 /// team's (`SyncClient::for_team`).
 pub struct SyncClient<S: Store> {
     session: Arc<Session<S>>,
+    /// Session identity pinned for every request made through this client
+    /// (for example a [`crate::team::TeamSpace`] tied to one account's session).
+    pinned_session: Option<u64>,
     app: String,
     team: Option<TeamSpace>,
     /// Personal-space Ed25519 signer/verifier and monotonic version tracker.
@@ -691,6 +704,7 @@ impl<S: Store> SyncClient<S> {
     pub fn new(session: Arc<Session<S>>, app: &str) -> Self {
         Self {
             session,
+            pinned_session: None,
             app: app.to_string(),
             team: None,
             personal: Mutex::new(PersonalSlot::default()),
@@ -731,6 +745,7 @@ impl<S: Store> SyncClient<S> {
         pending.files.clear();
         pending.recovered_files.clear();
         pending.batches.clear();
+        pending.recovered_batches.clear();
         pending.snapshots.clear();
         pending.recovered_snapshots.clear();
     }
@@ -757,6 +772,7 @@ impl<S: Store> SyncClient<S> {
                 pending.verified_files.clear();
                 pending.file_mutations.clear();
                 pending.batches.clear();
+                pending.recovered_batches.clear();
                 pending.snapshots.clear();
                 pending.recovered_snapshots.clear();
                 pending.observed_log = None;
@@ -829,12 +845,14 @@ impl<S: Store> SyncClient<S> {
         lock
     }
 
-    /// [app]'s files of team [team] (its id), written under key [epoch].
-    pub(crate) fn for_team(session: Arc<Session<S>>, team: &str, app: &str, epoch: i64) -> Self {
+    /// [app]'s files of team [team] (its id), written under key [epoch],
+    /// pinned to [identity] when given.
+    pub(crate) fn for_team(session: Arc<Session<S>>, identity: Option<u64>, team: &str, app: &str, epoch: i64) -> Self {
         // Canonical, so homebase's events name it alike however it was given.
         let team = Some(TeamSpace { id: canonical(team).unwrap_or_else(|_| team.to_string()), epoch: AtomicI64::new(epoch) });
         Self {
             session,
+            pinned_session: identity,
             app: app.to_string(),
             team,
             personal: Mutex::new(PersonalSlot::default()),
