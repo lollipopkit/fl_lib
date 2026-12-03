@@ -161,6 +161,8 @@ impl<S: Store> SyncClient<S> {
 /// to the event payload (excluding delimiter bytes).
 struct SseParser {
     buffer: Vec<u8>,
+    /// Next byte offset in `buffer` where a new blank-line delimiter could start.
+    scan_from: usize,
     /// The previous blank-line delimiter ended on a `\r` at the end of a chunk;
     /// consume one optional leading `\n` on the next chunk so a split CRLF does
     /// not leak into the following event or its frame-size budget.
@@ -170,7 +172,7 @@ struct SseParser {
 
 impl SseParser {
     fn new(max_frame: usize) -> Self {
-        Self { buffer: Vec::new(), skip_leading_lf: false, max_frame }
+        Self { buffer: Vec::new(), scan_from: 0, skip_leading_lf: false, max_frame }
     }
 
     fn clear(&mut self) {
@@ -179,6 +181,7 @@ impl SseParser {
         } else {
             self.buffer.clear();
         }
+        self.scan_from = 0;
         self.skip_leading_lf = false;
     }
 
@@ -197,14 +200,19 @@ impl SseParser {
     /// when a single frame (complete or incomplete) exceeds `max_frame`.
     fn take_event(&mut self) -> Result<Option<Value>, ()> {
         loop {
-            let Some((block_end, next_start, trailing_cr)) = find_delimiter(&self.buffer) else {
-                let payload_len = self.buffer.len() - pending_delimiter_suffix(&self.buffer);
-                return if payload_len > self.max_frame { Err(()) } else { Ok(None) };
+            let (block_end, next_start, trailing_cr) = match find_delimiter(&self.buffer, self.scan_from) {
+                Ok(found) => found,
+                Err(next_scan) => {
+                    self.scan_from = next_scan;
+                    let payload_len = self.buffer.len() - pending_delimiter_suffix(&self.buffer);
+                    return if payload_len > self.max_frame { Err(()) } else { Ok(None) };
+                }
             };
             if block_end > self.max_frame {
                 return Err(());
             }
             let block: Vec<u8> = self.buffer.drain(..next_start).collect();
+            self.scan_from = 0;
             if trailing_cr {
                 self.skip_leading_lf = true;
             }
@@ -220,36 +228,41 @@ impl SseParser {
     }
 }
 
-/// Finds the first SSE blank-line delimiter in [buffer], supporting LF, CRLF,
-/// and bare CR line endings (including CRLF split across chunks).
-/// Returns `(block_end, next_start, trailing_cr)` where `trailing_cr` is true
-/// when the blank-line terminator is a `\r` at the very end of [buffer] (so a
-/// following `\n` in the next chunk belongs to this delimiter and must be skipped).
-fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize, bool)> {
+/// Finds the first SSE blank-line delimiter in [buffer] starting at [start],
+/// supporting LF, CRLF, and bare CR line endings (including CRLF split across
+/// chunks).
+/// Returns `Ok((block_end, next_start, trailing_cr))` when found (where
+/// `trailing_cr` is true when the blank-line terminator is a `\r` at the very
+/// end of [buffer], so a following `\n` in the next chunk must be skipped), or
+/// `Err(next_scan)` with the earliest byte offset that could start a delimiter
+/// once more bytes arrive.
+fn find_delimiter(buffer: &[u8], start: usize) -> Result<(usize, usize, bool), usize> {
     let len = buffer.len();
     if len == 0 {
-        return None;
+        return Err(0);
     }
     // A leading blank line ends an empty event immediately rather than
     // counting toward the following event's payload size.
-    match buffer[0] {
-        b'\n' => return Some((0, 1, false)),
-        b'\r' => {
-            if len == 1 {
-                return Some((0, 1, true));
+    if start == 0 {
+        match buffer[0] {
+            b'\n' => return Ok((0, 1, false)),
+            b'\r' => {
+                if len == 1 {
+                    return Ok((0, 1, true));
+                }
+                let next = if buffer[1] == b'\n' { 2 } else { 1 };
+                return Ok((0, next, false));
             }
-            let next = if buffer[1] == b'\n' { 2 } else { 1 };
-            return Some((0, next, false));
+            _ => {}
         }
-        _ => {}
     }
-    let mut i = 0;
+    let mut i = start;
     while i < len {
         let first_end = match buffer[i] {
             b'\n' => i + 1,
             b'\r' => {
                 if i + 1 == len {
-                    return None;
+                    return Err(i);
                 }
                 if buffer[i + 1] == b'\n' { i + 2 } else { i + 1 }
             }
@@ -259,23 +272,23 @@ fn find_delimiter(buffer: &[u8]) -> Option<(usize, usize, bool)> {
             }
         };
         if first_end >= len {
-            return None;
+            return Err(i);
         }
         match buffer[first_end] {
-            b'\n' => return Some((i, first_end + 1, false)),
+            b'\n' => return Ok((i, first_end + 1, false)),
             b'\r' => {
                 if first_end + 1 == len {
                     // Dispatch immediately on CR (valid SSE line ending) and let
                     // SseParser skip one optional trailing LF in the next chunk.
-                    return Some((i, first_end + 1, true));
+                    return Ok((i, first_end + 1, true));
                 }
                 let next = if buffer[first_end + 1] == b'\n' { first_end + 2 } else { first_end + 1 };
-                return Some((i, next, false));
+                return Ok((i, next, false));
             }
             _ => i = first_end,
         }
     }
-    None
+    Err(len)
 }
 
 /// Trailing bytes in an incomplete buffer that may be the first line ending of
@@ -368,5 +381,30 @@ mod tests {
         huge_lf.push(&[b'x'; 65]);
         huge_lf.push(b"\n");
         assert_eq!(huge_lf.take_event(), Err(()));
+
+        // Byte-by-byte streaming advances scan_from incrementally and preserves
+        // all delimiter variants across arbitrary 1-byte boundaries.
+        let stream = b"\n\r\ndata: {\"seq\":1}\r\n\r\ndata: {\"seq\":2}\n\ndata: {\"seq\":3}\r\rdata: {\"seq\":4}\n\r\n";
+        let mut inc = SseParser::new(1024);
+        let mut got = Vec::new();
+        for &b in stream {
+            inc.push(&[b]);
+            while let Some(ev) = inc.take_event().unwrap() {
+                got.push(ev);
+            }
+            if !inc.buffer.is_empty() {
+                assert!(inc.scan_from >= inc.buffer.len().saturating_sub(2));
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                serde_json::json!({"seq": 1}),
+                serde_json::json!({"seq": 2}),
+                serde_json::json!({"seq": 3}),
+                serde_json::json!({"seq": 4}),
+            ]
+        );
+        assert_eq!(inc.scan_from, 0);
     }
 }

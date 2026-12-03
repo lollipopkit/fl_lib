@@ -842,7 +842,19 @@ void main() {
     await drag.up();
     await tester.pump(const Duration(milliseconds: 50));
     gate0.value = false;
-    await tester.pump(const Duration(milliseconds: 100));
+
+    // Advance until the correction toward page 0 is visibly underway between
+    // the 0/1 midpoint (200px) and page 1 (400px).
+    for (var i = 0; i < 120; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final px = scrollable.position.pixels;
+      if (scrollable.position.isScrollingNotifier.value && px < 400.0 && px > 200.0) {
+        break;
+      }
+    }
+    expect(scrollable.position.isScrollingNotifier.value, isTrue);
+    expect(scrollable.position.pixels, lessThan(400.0));
+    expect(scrollable.position.pixels, greaterThan(200.0));
 
     // Briefly hold and release while still above the 0/1 midpoint (> 200px).
     final hold = await tester.startGesture(tester.getCenter(find.byType(PageView)));

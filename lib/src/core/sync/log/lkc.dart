@@ -445,13 +445,17 @@ final class LkcLogSync {
       final canForgetLocal = effectiveTarget == null ||
           boundUid == effectiveTarget ||
           (boundUid == null && (currentUid == null || currentUid == effectiveTarget));
+      if (targetId != null) {
+        SyncKeyring.release(targetId);
+      } else if (canForgetLocal && effectiveTarget != null) {
+        SyncKeyring.release(effectiveTarget);
+      }
       if (canForgetLocal) {
         _opened = null;
         if (_account == null || _account == effectiveTarget) _account = null;
         running.value = false;
         tooNew.value = false;
         lastFailure.value = null;
-        if (effectiveTarget != null) SyncKeyring.release(effectiveTarget);
         if (SqliteDb.isOpen) {
           final targetGen = _groupsGen;
           await syncCall(() => SyncLogEngine.forget(host: _host.call));
