@@ -35,6 +35,7 @@ void main() async {
           ScaffoldMessenger.of(
             context,
           ).showSnackBar(SnackBar(content: Text(message)));
+          return true;
         },
       ),
     );

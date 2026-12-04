@@ -20,7 +20,7 @@ void main() {
       EditorPageArgs(
         lang: ProgLang.markdown,
         text: '# Hello\n\nA paragraph.\n\n![logo](https://example.com/logo.png)',
-        onSave: (_) {},
+        onSave: (_) => true,
       ),
     );
 
@@ -36,7 +36,7 @@ void main() {
   testWidgets('edit and preview swap the source and the rendered view', (tester) async {
     await pumpEditor(
       tester,
-      EditorPageArgs(lang: ProgLang.markdown, text: '# Hello', onSave: (_) {}),
+      EditorPageArgs(lang: ProgLang.markdown, text: '# Hello', onSave: (_) => true),
     );
 
     await tester.tap(find.byTooltip(libL10n.edit));
@@ -55,7 +55,7 @@ void main() {
     addTearDown(() => dir!.delete(recursive: true));
     final file = File('${dir!.path}/README.MD')..writeAsStringSync('# From disk');
 
-    await tester.pumpWidget(_app(EditorPageArgs(path: file.path, onSave: (_) {})));
+    await tester.pumpWidget(_app(EditorPageArgs(path: file.path, onSave: (_) => true)));
     expect(find.byType(SizedLoading), findsOneWidget);
     final save = find.widgetWithIcon(IconButton, Icons.save);
     expect(tester.widget<IconButton>(save).onPressed, isNull);
@@ -74,7 +74,7 @@ void main() {
   testWidgets('other languages stay a source editor', (tester) async {
     await pumpEditor(
       tester,
-      EditorPageArgs(lang: ProgLang.json, text: '{"name":"x"}', onSave: (_) {}),
+      EditorPageArgs(lang: ProgLang.json, text: '{"name":"x"}', onSave: (_) => true),
     );
 
     expect(find.byType(CodeEditor), findsOneWidget);
