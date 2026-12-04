@@ -11,11 +11,14 @@ void main(List<String> args) async {
   await build(args, (input, output) async {
     await FlutterRustBridgeNativeAssetsBuilder(
       cratePath: 'rust/ffi',
-      extraCargoEnvironmentVariables: reproducibleCargoEnvironment(
-        environment: Platform.environment,
-        packageRoot: Directory.fromUri(input.packageRoot).path,
-        isWindows: Platform.isWindows,
-      ),
+      extraCargoEnvironmentVariables: {
+        ...reproducibleCargoEnvironment(
+          environment: Platform.environment,
+          packageRoot: Directory.fromUri(input.packageRoot).path,
+          isWindows: Platform.isWindows,
+        ),
+        ...debugBuildCargoEnvironment(linkingEnabled: input.config.linkingEnabled),
+      },
     ).run(input: input, output: output);
   });
 }
