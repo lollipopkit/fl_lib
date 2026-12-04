@@ -45,8 +45,9 @@ final class EditorPageArgs {
   /// The theme of the editor in dark mode
   final HighlightTheme? darkTheme;
 
-  /// The callback when the editor is saved
-  final void Function(EditorPageRet) onSave;
+  /// Persists the saved buffer and answers whether it went through. Returning
+  /// `false` keeps the buffer unsaved and leaves the editor open.
+  final FutureOr<bool> Function(EditorPageRet) onSave;
 
   /// Whether to soft wrap the text
   final bool softWrap;
@@ -108,6 +109,7 @@ class _EditorPageState extends State<EditorPage> {
   /// What was last read or written: unsaved edits are a difference from it.
   var _savedText = '';
   var _dirty = false;
+  var _saving = false;
 
   /// The lines last compared: the controller also notifies for the caret and
   /// the selection, which leave the lines as they were.
@@ -161,7 +163,7 @@ class _EditorPageState extends State<EditorPage> {
   @override
   Widget build(BuildContext context) {
     return PopGuard(
-      enabled: _dirty,
+      enabled: _dirty || _saving,
       confirm: _confirmLeave,
       child: Scaffold(
         backgroundColor: _previewing ? null : _codeTheme['root']?.backgroundColor,
@@ -209,7 +211,7 @@ class _EditorPageState extends State<EditorPage> {
         IconButton(
           icon: const Icon(Icons.save),
           tooltip: libL10n.save,
-          onPressed: _loaded ? _onSave : null,
+          onPressed: _loaded && !_saving ? _onSave : null,
         )
       ],
     );
@@ -248,6 +250,7 @@ class _EditorPageState extends State<EditorPage> {
         );
       },
       findBuilder: (context, controller, readOnly) => CodeFindPanelView(controller: controller, readOnly: readOnly),
+      readOnly: _saving,
       toolbarController: widget.args?.toolbarController ?? (isMobile ? AdaptiveSelectionToolbarController() : null),
     );
   }
@@ -264,6 +267,8 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void _markLoaded() => setState(() => _loaded = true);
+
+  void _setSaving(bool value) => setState(() => _saving = value);
 
   void _togglePreview() {
     setState(() => _previewing = !_previewing);
@@ -319,36 +324,50 @@ extension on _EditorPageState {
     context.pop();
   }
 
-  /// Writes the text where it came from; false when that failed.
+  /// Writes the text where it came from; false when that failed or was declined.
   Future<bool> _save() async {
-    final text = _controller.text;
-    final path = widget.args?.path;
-    if (path != null) {
-      final (res, _) = await context.showLoadingSheet(
-        fn: () => File(path).writeAsString(text),
-      );
-      if (res == null) {
-        Toast.error(libL10n.fail);
+    if (_saving) return false;
+    _setSaving(true);
+    try {
+      final text = _controller.text;
+      final path = widget.args?.path;
+      final EditorPageRet ret;
+      if (path != null) {
+        final (res, _) = await context.showLoadingSheet(
+          fn: () => File(path).writeAsString(text),
+        );
+        if (res == null) {
+          Toast.error(libL10n.fail);
+          return false;
+        }
+        if (!mounted) return false;
+        ret = EditorPageRet(EditorPageRetType.path, path);
+      } else {
+        ret = EditorPageRet(EditorPageRetType.text, text);
+      }
+      final onSave = widget.args?.onSave;
+      if (onSave != null && !await onSave(ret)) {
         return false;
       }
-      if (!mounted) return true;
-      widget.args?.onSave(EditorPageRet(EditorPageRetType.path, path));
-    } else {
-      widget.args?.onSave(EditorPageRet(EditorPageRetType.text, text));
+      _savedText = text;
+      _comparedLines = null;
+      if (mounted) _onChanged();
+      return true;
+    } finally {
+      if (mounted) _setSaving(false);
     }
-    _savedText = text;
-    _comparedLines = null;
-    _onChanged();
-    return true;
   }
 
   void _onSave() async {
     if (!await _save() || !mounted) return;
-    if (widget.args?.closeAfterSave ?? _kCloseAfterSave) context.pop();
+    if ((widget.args?.closeAfterSave ?? _kCloseAfterSave) && !_dirty) {
+      context.pop();
+    }
   }
 
   /// Save and leave, leave without saving, or stay.
   Future<bool> _confirmLeave() async {
+    if (_saving) return false;
     // `popSheet`, not `pop`. `showSheet` puts the sheet on the root
     // navigator, while this context's nearest navigator is the one holding
     // the *page* — a different one wherever the editor was pushed inside a

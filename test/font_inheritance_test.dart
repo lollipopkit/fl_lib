@@ -150,7 +150,7 @@ void main() {
       await tester.pumpWidget(_app(EditorPage(args: EditorPageArgs(
         text: 'echo hello',
         fontFamily: font,
-        onSave: (_) {},
+        onSave: (_) => true,
       ))));
       await tester.pumpAndSettle();
       final style = tester.widget<CodeEditor>(find.byType(CodeEditor)).style!;
