@@ -1,10 +1,13 @@
 //! Homebase's sync for real: signs in with a device code (approve it in a
 //! browser), writes, races, reads and removes a file of its own, appends to and
 //! snapshots a log of an app of its own ([`LOG_APP`]), then revokes the
-//! session. With `LKC_KEY_PASSPHRASE` (the account key's password), it does so
-//! again signed under the account key, on [SIGNED_APP]. Needs an account whose
-//! plan has sync; leaves only those logs' snapshots and the batches they
-//! cover, which homebase drops a day later (never a token printed):
+//! session. With `LKC_KEY_PASSPHRASE` (the account key's password, plus
+//! optional `LKC_SECRET_KEY` for two-factor accounts), it does so again signed
+//! under the account key, on [SIGNED_APP]. Needs an account whose plan has
+//! sync; leaves those logs' snapshots and covered batches (which homebase drops
+//! a day later), and on a fresh account may also leave `lkc/identity.age` and a
+//! published public-key record — use a dedicated test account so a normal
+//! account is not initialized by the example (never a token printed):
 //! `LKC_KEY_PASSPHRASE=$(op read op://Dev/lkc-key-password/password) cargo run -p fl_lkc --example sync_e2e`
 //! (from `rust/`).
 
@@ -12,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fl_lkc::personal::{BoxFuture, PersonalAuth, PersonalVersions, VersionKeeper};
+use fl_lkc::secret_key::SecretKey;
 use fl_lkc::sync::{Condition, DIRECT_MAX, Event, Fetched, Kind, LogRead, Snapshot, SyncClient};
 use fl_lkc::team::TeamClient;
 use fl_lkc::team::identity::AccountKeyFile;
@@ -70,7 +74,8 @@ async fn main() {
     session.sign_in(tokens).await.expect("session");
 
     let passphrase = std::env::var("LKC_KEY_PASSPHRASE").ok();
-    let result = tokio::spawn(run(session.clone(), me, passphrase)).await;
+    let secret_key = std::env::var("LKC_SECRET_KEY").ok().map(|s| SecretKey::parse(&s).expect("LKC_SECRET_KEY"));
+    let result = tokio::spawn(run(session.clone(), me, passphrase, secret_key)).await;
     session.sign_out("the e2e run ended".into()).await;
     println!("signed out");
     if let Err(e) = result {
@@ -79,7 +84,7 @@ async fn main() {
     println!("all passed");
 }
 
-async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<String>) {
+async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<String>, secret_key: Option<SecretKey>) {
     let dir = std::env::temp_dir().join(format!("fl-lkc-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("e2e-{}.age", fl_lkc::now_ms());
@@ -137,15 +142,19 @@ async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<Strin
     // The signed run keeps nothing on disk.
     let _ = std::fs::remove_dir_all(&dir);
     match passphrase {
-        Some(p) => signed(session, &me, &p).await,
+        Some(p) => signed(session, &me, &p, secret_key.as_ref()).await,
         None => println!("signed log skipped: no LKC_KEY_PASSPHRASE"),
     }
 }
 
 /// Batches, a snapshot and a blob signed under the account key: each read
 /// answers verified only once personal auth checked it.
-async fn signed(session: Arc<Session<Memory>>, me: &str, passphrase: &str) {
-    let key = AccountKeyFile::new(session.clone(), me).load_or_create(passphrase).await.expect("the account key");
+async fn signed(session: Arc<Session<Memory>>, me: &str, passphrase: &str, secret_key: Option<&SecretKey>) {
+    let opened = AccountKeyFile::new(session.clone(), me)
+        .load_or_create_with(passphrase, secret_key, true)
+        .await
+        .expect("the account key");
+    let key = opened.key;
     TeamClient::new(session.clone()).publish_no_reset(&key).await.expect("publish it");
     let sync = SyncClient::new(session, SIGNED_APP);
     let (_, verified) = sync.read_log_checked(0, None, Some(1)).await.expect("read unchecked");
@@ -154,7 +163,7 @@ async fn signed(session: Arc<Session<Memory>>, me: &str, passphrase: &str) {
 
     let head = match sync.read_log_checked(0, None, Some(1)).await.expect("read the signed log") {
         (LogRead::Page { head, .. }, true) => head,
-        (LogRead::Compacted { log, snapshot_seq }, true) => match sync.read_log_checked(snapshot_seq, log.as_deref(), Some(1)).await.expect("read past the snapshot") {
+        (LogRead::Compacted { log, snapshot_seq }, _) => match sync.read_log_checked(snapshot_seq, log.as_deref(), Some(1)).await.expect("read past the snapshot") {
             (LogRead::Page { head, .. }, true) => head,
             other => panic!("{other:?}"),
         },

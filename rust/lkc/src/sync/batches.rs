@@ -9,8 +9,10 @@ impl<S: Store> SyncClient<S> {
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
         // Refused before anything is flushed, published or signed for it.
         appendable(key, body.len())?;
-        let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
-            return self.append_signed(key, body, None).await;
+        let (auth_gen, auth) = self.personal_auth_snapshot();
+        let Some(auth) = auth else {
+            let bound = Some((self.call_session()?, auth_gen, false));
+            return self.append_signed_bytes(bound, key, bytes::Bytes::from(body), None).await;
         };
         // Each attempt, retries too, goes under the session and auth it began with.
         let session = self.call_session()?;
@@ -163,7 +165,8 @@ impl<S: Store> SyncClient<S> {
 
     /// [append], signed by its writer ([sig], no version).
     pub async fn append_signed(&self, key: &str, body: Vec<u8>, sig: Option<&WriteSig>) -> Result<Appended, Error> {
-        let bound = Some((self.call_session()?, self.personal_generation(), false));
+        let (auth_gen, _) = self.personal_auth_snapshot();
+        let bound = Some((self.call_session()?, auth_gen, false));
         self.append_signed_bytes(bound, key, bytes::Bytes::from(body), sig).await
     }
 
@@ -211,15 +214,17 @@ impl<S: Store> SyncClient<S> {
         if let Some(limit) = limit {
             query.push_str(&format!("&limit={limit}"));
         }
-        let auth = self.personal_auth_with_gen();
-        let ticket = auth.as_ref().map_or(0, |(auth_gen, _)| self.observation_ticket(*auth_gen));
+        let (generation, auth) = self.personal_auth_snapshot();
+        let ticket = auth.as_ref().map_or(0, |_| self.observation_ticket(generation));
         // Sent, and answered, under the session and auth it began with.
-        let generation = auth.as_ref().map_or_else(|| self.personal_generation(), |(g, _)| *g);
-        let bound = Some((self.call_session()?, generation, auth.is_some()));
+        let session = self.call_session()?;
+        let bound = Some((session, generation, auth.is_some()));
         let response = self.send_for(bound, Method::GET, &format!("{}/log?{query}", self.app_path()?), |r| r).await?;
         if response.status() == StatusCode::GONE {
-            // Validated before anything is invalidated: a malformed 410 must
-            // not drop recovery entries.
+            // A 410 header is only an unauthenticated compaction hint; never
+            // mutate log observations or drop pending recovery receipts until
+            // the follow-up snapshot/page is verified, and never claim
+            // `verified = true` for it.
             let compacted_log = header_non_empty(&response, "sync-log");
             if compacted_log.as_deref().is_some_and(|l| !valid_log_id(l)) {
                 return Err(Error::new(Kind::Invalid, "a 410 with a malformed Sync-Log"));
@@ -228,25 +233,13 @@ impl<S: Store> SyncClient<S> {
                 .and_then(|v| v.parse::<i64>().ok())
                 .filter(|seq| *seq >= 0)
                 .ok_or_else(|| Error::new(Kind::Invalid, "a 410 without a valid Sync-Snapshot-Seq"))?;
-            if let Some((auth_gen, auth)) = &auth {
-                self.ensure_personal_gen(*auth_gen)?;
-                if let Some(ref log_id) = compacted_log
-                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await?
-                {
-                    return Err(superseded_log());
-                }
-                // A binding not saved yet is saved now, or kept for a later
-                // try; the answer stands either way, unless another log was
-                // observed meanwhile.
-                let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
-                self.ensure_personal_gen(*auth_gen)?;
-                if let Some(ref log_id) = compacted_log
-                    && !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, Some(log_id), ticket)).await?
-                {
-                    return Err(superseded_log());
-                }
+            if auth.is_some() {
+                self.ensure_personal_gen(generation)?;
+                self.same_session(session)?;
+            } else {
+                self.ensure_unsigned_unchanged(session, generation)?;
             }
-            return Ok((LogRead::Compacted { log: compacted_log, snapshot_seq }, auth.is_some()));
+            return Ok((LogRead::Compacted { log: compacted_log, snapshot_seq }, false));
         }
         let mut page: WirePage = self.json_within(response, MAX_LOG_PAGE).await?;
         page.log = answered_log(page.log)?;
@@ -257,29 +250,37 @@ impl<S: Store> SyncClient<S> {
                 return Err(Error::new(Kind::Invalid, format!("batch {}: digest mismatch", b.seq)));
             }
             // Each the one after the last: none left out of what is applied.
-            let expected = after + 1 + batches.len() as i64;
+            let expected = i64::try_from(batches.len())
+                .ok()
+                .and_then(|n| after.checked_add(1)?.checked_add(n))
+                .ok_or_else(|| Error::new(Kind::Invalid, "batch sequence overflow"))?;
             if b.seq != expected {
                 return Err(Error::new(Kind::Invalid, format!("batch {} where {expected} was due", b.seq)));
             }
             batches.push(Batch { seq: b.seq, body, epoch: b.epoch, idempotency_key: b.idempotency_key, signed: b.signed });
         }
-        if let Some((auth_gen, auth)) = &auth {
-            self.ensure_personal_gen(*auth_gen)?;
+        if let Some(auth) = &auth {
+            self.ensure_personal_gen(generation)?;
+            self.same_session(session)?;
             // A page sent before one that observed another log binds nothing
             // and is not taken: the log is read again from there.
-            let bound = auth.verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at(*auth_gen, ticket)).await?;
-            self.ensure_personal_gen(*auth_gen)?;
-            if !bound || !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await? {
+            let bound_ok = auth.verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at(generation, ticket)).await?;
+            self.ensure_personal_gen(generation)?;
+            self.same_session(session)?;
+            if !bound_ok || !auth.ordered_observation(|| self.retain_log_commits(generation, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
             // Its log read on: a batch binding not saved yet is saved now, or
             // kept for a later try; the page stands either way, unless
             // another log was observed meanwhile.
-            let _ = auth.flush_pending_versions(&self.app, &self.observer(*auth_gen)).await;
-            self.ensure_personal_gen(*auth_gen)?;
-            if !auth.ordered_observation(|| self.retain_log_commits(*auth_gen, page.log.as_deref(), ticket)).await? {
+            let _ = auth.flush_pending_versions(&self.app, &self.observer(generation)).await;
+            self.ensure_personal_gen(generation)?;
+            self.same_session(session)?;
+            if !auth.ordered_observation(|| self.retain_log_commits(generation, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
+        } else {
+            self.ensure_unsigned_unchanged(session, generation)?;
         }
         Ok((LogRead::Page { log: page.log, batches, head: page.head, snapshot_seq: page.snapshot_seq, more: page.more }, auth.is_some()))
     }

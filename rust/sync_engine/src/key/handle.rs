@@ -61,7 +61,7 @@ impl SyncKey {
         if recent && !awaiting && !was_missing && !was_mismatch && self.lock().opened.is_some() {
             let epoch = self.lock().epoch;
             let epochs = self.ring.secrets.epochs().await?;
-            if epochs.get(&id).copied().is_none_or(|floor| epoch >= floor) {
+            if self.ring.recheck_gen() == started_gen && epochs.get(&id).copied().is_none_or(|floor| epoch >= floor) {
                 return Ok(None);
             }
             let mut s = self.lock();

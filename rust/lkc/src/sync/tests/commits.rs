@@ -787,11 +787,12 @@ async fn a_receipt_for_another_log_than_the_one_asked_for_is_not_answered() {
     .await;
     let keeper = TestKeeper::new();
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
-    // Committed on log 7a2b; its binding not saved.
+    // Asked for log 8c3d, server answered Sync-Log: 7a2b; its binding not saved.
     keeper.fail.store(true, Ordering::SeqCst);
-    assert!(sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    assert!(sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
     keeper.fail.store(false, Ordering::SeqCst);
-    // The same bytes for log 8c3d: signed and sent for it.
+    // Retrying for log 8c3d finds the same receipt key but rejects the
+    // conflicting 7a2b binding and sends a fresh PUT.
     let _ = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await;
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").iter().filter(|r| r.method == "PUT").count(), 2);
 }

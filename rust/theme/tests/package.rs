@@ -567,11 +567,23 @@ fn a_variant_draws_the_package_s_icons() {
 
 #[test]
 fn a_package_laid_out_by_value_writes_the_same_files() {
-    let png = png();
+    let png_a = png();
+    let png_b = png_sized(2, 2);
+    assert_ne!(png_a, png_b);
     let mut data = package("none");
     data["schema"] = json!({"min": 3, "max": 3});
     data["icons"] = json!({"images": {"tab.server": "icons/tab_server.png"}});
-    data["variants"] = json!({"a": {"name": "A"}, "b": {"name": "B"}});
-    let p = ok(&bundle(&data, &[("icons/tab_server.png", &png)]));
+    data["variants"] = json!({
+        "a": {"name": "A", "background": {"type": "image", "image": "background.png"}},
+        "b": {"name": "B", "background": {"type": "image", "image": "background.png"}}
+    });
+    let p = ok(&bundle(
+        &data,
+        &[
+            ("icons/tab_server.png", &png_a),
+            ("variants/a/background.png", &png_a),
+            ("variants/b/background.png", &png_b),
+        ],
+    ));
     assert_eq!(p.layout().unwrap(), p.clone().into_layout().unwrap());
 }

@@ -367,12 +367,18 @@ void main() {
     await writeStarted.future;
 
     // Concurrently attempt to import conflicting secret key B while write is in flight.
-    // Attach expectLater immediately so an early rejection is captured cleanly.
+    // Wait until the import has entered SyncKeyring before releasing the remote write.
+    final importEntered = Completer<void>();
+    SyncKeyring.debugOnStoreSecretKeyEnter = () {
+      if (!importEntered.isCompleted) importEntered.complete();
+    };
+    addTearDown(() => SyncKeyring.debugOnStoreSecretKeyEnter = null);
     final keyB = SyncKeyring.generateSecretKey();
     final importAssertion = expectLater(
       _storeOverHeld(keyB),
-      throwsA(anything),
+      throwsA(isA<SyncSecretKeyChanged>()),
     );
+    await importEntered.future;
 
     // Allow the remote write with staged key A to commit and promote.
     releaseWrite.complete();

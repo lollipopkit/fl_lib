@@ -109,12 +109,8 @@ abstract final class SyncKeyring {
 
   /// The key of [account] on LK Cloud. Without [create] (a restore, nothing
   /// synced), none is made where there is none: [SyncKeyNotHere].
-  static Future<SyncKeyHandle> ofLkc(LkcSync sync, String account, {bool create = true}) {
-    if (_accountKeySealedFor != null && _accountKeySealedFor != account) {
-      _accountKeySealedFor = null;
-    }
-    return _said(() => _ring.ofLkc(lkc: sync, account: account, create: create));
-  }
+  static Future<SyncKeyHandle> ofLkc(LkcSync sync, String account, {bool create = true}) =>
+      _said(() => _ring.ofLkc(lkc: sync, account: account, create: create));
 
   /// The key beside a folder's segments.
   static Future<SyncKeyHandle> ofFiles(SyncKeyFile file, {bool create = true}) =>
@@ -155,6 +151,9 @@ abstract final class SyncKeyring {
   /// [replacing] is the key the person was shown as held here (null: none)
   /// when they chose [key]: another held by then (from iCloud Keychain, say)
   /// is never replaced unasked, [SyncSecretKeyChanged] says which.
+  @visibleForTesting
+  static void Function()? debugOnStoreSecretKeyEnter;
+
   static Future<void> storeSecretKey(String key, {required String? replacing}) async {
     final canonical = normalizeSecretKey(key);
     if (canonical == null) {
@@ -162,6 +161,7 @@ abstract final class SyncKeyring {
     }
     final shown = replacing == null || replacing.trim().isEmpty ? null : (normalizeSecretKey(replacing) ?? replacing.trim());
     return withSecretKeyLock(() async {
+      debugOnStoreSecretKeyEnter?.call();
       if (ready) {
         // Checked as it is written, under the lock of every write of the slots.
         await _said(() => _ring.storeSecretKey(key: canonical, replacing: shown));
@@ -246,9 +246,6 @@ abstract final class SyncKeyring {
   /// sealed with a secret key, read only: one to import here. Said through
   /// [secretKeyMissing].
   static Future<bool> lkcSealedWithSecretKey(LkcSync sync, String account) {
-    if (_accountKeySealedFor != null && _accountKeySealedFor != account) {
-      _accountKeySealedFor = null;
-    }
     final SyncKeys ring;
     final (BigInt, BigInt) probeGens;
     try {
@@ -541,6 +538,7 @@ abstract final class SyncKeyring {
     secretKeyGenerated.value = null;
     allowAutoGenerateSecretKey = null;
     debugOnExternalStage = null;
+    debugOnStoreSecretKeyEnter = null;
     debugDuringImport = null;
     _accountKeySealedFor = null;
     _lastLkcAccount = (false, null);

@@ -325,7 +325,7 @@ impl SyncKey {
     pub(super) async fn take(&self, file: &Arc<dyn KeyFile>, (epoch, version): (i64, String), remote: Vec<String>, pwd: &str, sk: &SecretKey, observed: Read) -> Result<Option<Seen>> {
         let current = self.lock().identities.first().cloned();
         match current {
-            Some(current) if !remote.contains(&current) => {
+            Some(current) if !file.orders_writes() && !remote.contains(&current) => {
                 // The file's newest stays first: every device then seals with it.
                 let mut order = vec![remote[0].clone(), current];
                 order.extend(remote.iter().skip(1).cloned());
@@ -368,16 +368,15 @@ impl SyncKey {
     pub(super) async fn opened_at(&self, epoch: i64, version: &str, pwd: &str, sk: &SecretKey) -> Result<()> {
         let id = self.id();
         let tag = cred_tag(pwd, Some(sk));
-        // Persist the 2FA epoch and marker BEFORE caching `s.opened`, so a
-        // metadata persistence failure leaves the opening state uncached and
-        // retryable.
+        // Hold `pending_lock` across `set_epoch_2fa` and the `s.epoch`/`s.opened`
+        // update (same lock order as `record_committed_write`) so a concurrent
+        // higher-epoch commit cannot race between them and get overwritten by
+        // this older epoch.
+        let _settling = self.ring.pending_lock.lock().await;
         if let Err(e) = self.ring.set_epoch_2fa(&id, self.forget_gen, epoch).await {
             self.lock().opened = None;
             return Err(e);
         }
-        // A settlement in progress checks `opened` under this lock: it is not
-        // replaced by a newer open midway.
-        let _settling = self.ring.pending_lock.lock().await;
         {
             let mut table = self.ring.keys.lock().unwrap_or_else(|e| e.into_inner());
             let mut s = self.lock();

@@ -321,7 +321,7 @@ impl MemFiles {
 
 impl BlobStore for MemFiles {
     async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
-        self.files.lock().unwrap().insert(name, (body, now_ms()));
+        self.files.lock().unwrap().entry(name).or_insert_with(|| (body, now_ms()));
         Ok(())
     }
 
@@ -341,7 +341,8 @@ impl BlobStore for MemFiles {
 
 impl Files for MemFiles {
     async fn write(&self, name: String, body: Vec<u8>) -> Result<()> {
-        self.put_blob(name, body).await
+        self.files.lock().unwrap().insert(name, (body, now_ms()));
+        Ok(())
     }
 }
 

@@ -413,12 +413,23 @@ fn resolved_dir(dir: &Path) -> PathBuf {
     }
 }
 
-/// Where a file write began: the session, and the personal auth generation
-/// it is recorded under for recovery (none for a write not tracked so).
+/// How personal signing state was observed when a file write began.
+#[derive(Clone, Copy)]
+enum PersonalOrigin {
+    /// Personal signing attached at this generation (tracked for recovery).
+    Signed(u64),
+    /// Personal signing unattached at this generation (must stay unattached).
+    Unsigned(u64),
+    /// Team or caller-signed write: snapshot personal state when locking.
+    Any,
+}
+
+/// Where a file write began: the session, and the personal auth state it is
+/// bound to.
 #[derive(Clone, Copy)]
 struct Origin {
     session: u64,
-    personal: Option<u64>,
+    personal: PersonalOrigin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -796,12 +807,15 @@ impl<S: Store> SyncClient<S> {
         self.personal.lock().unwrap_or_else(|e| e.into_inner()).generation
     }
 
-    fn personal_auth_with_gen(&self) -> Option<(u64, Arc<PersonalAuth>)> {
-        if self.team.is_some() {
-            return None;
-        }
+    fn personal_auth_snapshot(&self) -> (u64, Option<Arc<PersonalAuth>>) {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        slot.auth.as_ref().map(|a| (slot.generation, a.clone()))
+        let auth = if self.team.is_some() { None } else { slot.auth.clone() };
+        (slot.generation, auth)
+    }
+
+    fn personal_auth_with_gen(&self) -> Option<(u64, Arc<PersonalAuth>)> {
+        let (auth_gen, auth) = self.personal_auth_snapshot();
+        auth.map(|a| (auth_gen, a))
     }
 
     fn ensure_personal_gen(&self, expected_gen: u64) -> Result<(), Error> {

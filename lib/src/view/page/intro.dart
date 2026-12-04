@@ -186,7 +186,11 @@ final class _IntroPageState extends State<IntroPage> {
         !Widget.canUpdate(oldPages[page], newPages[page]);
     if (stepChanged) {
       _pageGen++;
-      if (newPages.isNotEmpty && page >= newPages.length) {
+      _activeHookToken = null;
+      if (newPages.isEmpty) {
+        _currentPage.value = 0;
+        _settledPage = 0;
+      } else if (page >= newPages.length) {
         _currentPage.value = newPages.length - 1;
         _settledPage = _currentPage.value;
       }
@@ -326,6 +330,30 @@ final class _IntroPageState extends State<IntroPage> {
       _userDragging = false;
       if (_snappingBack) return false;
       if (!_movingOn && !_programmaticBack && _enforceBarrierOnFling()) return false;
+      if (!_movingOn && !_programmaticBack && _pageController.hasClients) {
+        final pos = _pageController.position;
+        final viewport = pos.viewportDimension;
+        final page = _currentPage.value;
+        if (viewport > 0 && (pos.pixels - page * viewport).abs() > precisionErrorTolerance) {
+          // Pointer-scroll emits ScrollEndNotification before Flutter starts
+          // the snap ballistic simulation; keep watching the starting gate
+          // until the scroll is truly idle at a legal page boundary.
+          final checkGen = _snapGen;
+          scheduleMicrotask(() {
+            if (_disposed || !mounted || _snappingBack || _movingOn || _programmaticBack || checkGen != _snapGen) {
+              return;
+            }
+            if (!_pageController.hasClients) return;
+            final cur = _pageController.position;
+            if (cur.isScrollingNotifier.value || _userDragging) return;
+            if (_enforceBarrierOnFling()) return;
+            _setScrollState(scrolling: false);
+            _settledPage = _currentPage.value;
+            _clearGateListeners();
+          });
+          return false;
+        }
+      }
       _setScrollState(scrolling: false);
       _settledPage = _currentPage.value;
       _clearGateListeners();
@@ -345,6 +373,7 @@ final class _IntroPageState extends State<IntroPage> {
           itemCount: _pageCount,
           onPageChanged: (index) {
             _pageGen++;
+            _activeHookToken = null;
             _currentPage.value = index;
             if (_scrolling) _syncGateListeners();
           },
@@ -494,7 +523,8 @@ final class _IntroPageState extends State<IntroPage> {
     final viewport = pos.viewportDimension;
     if (viewport <= 0) return;
     final page = _barrierStartPage;
-    final barrier = _advancing ? page : _firstForwardBarrier(page);
+    final locked = _advancing || _activeHookToken != null;
+    final barrier = locked ? page : _firstForwardBarrier(page);
     if (barrier == null) return;
     final limit = barrier * viewport;
     if (pos.pixels + delta <= limit) return;
@@ -506,7 +536,7 @@ final class _IntroPageState extends State<IntroPage> {
       final curPage = _barrierStartPage;
       final curAllowed = _args.canProceed?.call(curPage)?.value ?? true;
       final curHasHook = _args.onBeforeNext?.call(curPage) != null;
-      if (_advancing || !curAllowed) return;
+      if (_advancing || _activeHookToken != null || !curAllowed) return;
       if (curHasHook) {
         unawaited(_onTapNext(navContext));
         return;
@@ -521,37 +551,50 @@ final class _IntroPageState extends State<IntroPage> {
   }
 
   var _advancing = false;
+  var _nextHookToken = 0;
+  int? _activeHookToken;
 
   Future<void> _onTapNext(BuildContext context) async {
-    if (_advancing || _scrolling || _snappingBack) return;
+    if (_advancing || _activeHookToken != null || _scrolling || _snappingBack) return;
+    final startCount = _pageCount;
+    if (startCount == 0) {
+      if (context.mounted) _args.onDone(context);
+      return;
+    }
+    final page = _currentPage.value;
+    if (page != _settledPage) return;
+    final gen = _pageGen;
+    if (page < 0 || page >= startCount) return;
+    final startWidget = _args.pages[page];
+    final startHasNext = hasNext;
+    // The gate as it is now, and again once the hook answered.
+    bool open() => _args.canProceed?.call(page)?.value ?? true;
+    bool sameStep() =>
+        !_scrolling &&
+        !_snappingBack &&
+        _pageGen == gen &&
+        _currentPage.value == page &&
+        _settledPage == page &&
+        _pageCount == startCount &&
+        hasNext == startHasNext &&
+        page < _args.pages.length &&
+        Widget.canUpdate(startWidget, _args.pages[page]);
+    if (!open()) return;
+    final before = _args.onBeforeNext?.call(page);
+    if (before != null) {
+      final hookToken = ++_nextHookToken;
+      _activeHookToken = hookToken;
+      final bool ok;
+      try {
+        ok = await before();
+      } finally {
+        if (_activeHookToken == hookToken) _activeHookToken = null;
+      }
+      if (!ok || !mounted || _advancing || !sameStep()) return;
+    }
+    if (!context.mounted || _advancing || !sameStep() || !open()) return;
     _advancing = true;
     try {
-      final page = _currentPage.value;
-      if (page != _settledPage) return;
-      final gen = _pageGen;
-      final startCount = _pageCount;
-      if (page < 0 || page >= startCount) return;
-      final startWidget = _args.pages[page];
-      final startHasNext = hasNext;
-      // The gate as it is now, and again once the hook answered.
-      bool open() => _args.canProceed?.call(page)?.value ?? true;
-      bool sameStep() =>
-          !_scrolling &&
-          !_snappingBack &&
-          _pageGen == gen &&
-          _currentPage.value == page &&
-          _settledPage == page &&
-          _pageCount == startCount &&
-          hasNext == startHasNext &&
-          page < _args.pages.length &&
-          Widget.canUpdate(startWidget, _args.pages[page]);
-      if (!open()) return;
-      final before = _args.onBeforeNext?.call(page);
-      if (before != null) {
-        final ok = await before();
-        if (!ok || !mounted || !sameStep()) return;
-      }
-      if (!context.mounted || !sameStep() || !open()) return;
       if (hasNext) {
         await _toNext();
       } else {
@@ -569,6 +612,8 @@ final class _IntroPageState extends State<IntroPage> {
       if (hasNext) {
         await _toNext();
       } else {
+        _pageGen++;
+        _activeHookToken = null;
         _args.onDone(context);
       }
     } finally {
@@ -578,6 +623,8 @@ final class _IntroPageState extends State<IntroPage> {
 
   void _finishNow() {
     if (_advancing || !mounted) return;
+    _pageGen++;
+    _activeHookToken = null;
     _args.onDone(context);
   }
 
@@ -721,6 +768,10 @@ final class _BarrierPhysics extends PageScrollPhysics {
       final viewport = position.viewportDimension;
       final limit = page * viewport;
       final tol = toleranceFor(position);
+      if (position.pixels < position.minScrollExtent ||
+          (position.pixels <= position.minScrollExtent + tol.distance && velocity < 0)) {
+        return super.createBallisticSimulation(position, velocity);
+      }
       if (position.pixels > limit + tol.distance) {
         return ScrollSpringSimulation(spring, position.pixels, limit, 0.0, tolerance: tol);
       }
@@ -736,7 +787,7 @@ final class _BarrierPhysics extends PageScrollPhysics {
       } else if (velocity > tol.velocity) {
         targetPage += 0.5;
       }
-      final target = math.min(targetPage.roundToDouble() * viewport, limit);
+      final target = math.min(math.max(0.0, targetPage.roundToDouble()) * viewport, limit);
       if ((target - position.pixels).abs() <= tol.distance) return null;
       return ScrollSpringSimulation(spring, position.pixels, target, velocity, tolerance: tol);
     }

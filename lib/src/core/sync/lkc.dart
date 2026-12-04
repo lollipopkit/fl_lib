@@ -45,7 +45,10 @@ final class LkcRemoteStorage
     // while the account profile for the active session has not loaded yet.
     final account = client.user.value?.id;
     final session = sync.sessionIdentity();
-    if (account == null || session == null || (expectedAccount != null && account != expectedAccount)) {
+    if (account == null ||
+        session == null ||
+        client.userSessionIdentity != session ||
+        (expectedAccount != null && account != expectedAccount)) {
       throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
     }
     _syncCacheAccount(account);
@@ -62,7 +65,7 @@ final class LkcRemoteStorage
         }
         throw await client.personalAuthUnavailable();
       }
-      if (client.user.value?.id != account || sync.sessionIdentity() != session) {
+      if (client.user.value?.id != account || sync.sessionIdentity() != session || client.userSessionIdentity != session) {
         throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
       }
       return (account, await f(sync.pinned(identity: session)));

@@ -126,6 +126,45 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
     let v = saved(&keeper);
     assert_eq!(v.signed_log_ids.get("serverbox").map(String::as_str), Some("log-a"));
     assert_eq!(v.log_signed_from("serverbox"), Some(5));
+
+    // When the staged binding save succeeds and only the final (unstaged) save
+    // fails, memory must not accept the new binding and reloading from the
+    // persisted JSON must restore the prior boundary from `staged`.
+    struct FailSecondSave {
+        saved: Mutex<String>,
+        calls: AtomicUsize,
+    }
+    impl VersionKeeper for FailSecondSave {
+        fn save(&self, json: String) -> BoxFuture<'_, Result<(), String>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                return Box::pin(async { Err("final save failed".into()) });
+            }
+            *self.saved.lock().unwrap() = json;
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct AlwaysConfirm;
+    impl LogObserver for AlwaysConfirm {
+        fn commit(&self, _log: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+        fn confirm(&self, _log: &str) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+    let prior_json = saved(&keeper).to_json();
+    let keeper2 = Arc::new(FailSecondSave { saved: Mutex::new(prior_json.clone()), calls: AtomicUsize::new(0) });
+    let auth2 = PersonalAuth::new(key.clone(), PersonalVersions::from_json(&prior_json).unwrap(), keeper2.clone());
+    let snap_b = signed_snapshot(&auth2, &key, "log-b", 9, b"snap-b").await;
+    assert_eq!(
+        auth2.verify_snapshot_digest_for_detached("serverbox", &snap_b, &digest(b"snap-b"), &AlwaysConfirm).await.unwrap_err().kind,
+        Kind::Invalid
+    );
+    assert_eq!(auth2.signed_log_id("serverbox").await.as_deref(), Some("log-a"));
+    let restored = PersonalVersions::from_json(&keeper2.saved.lock().unwrap()).unwrap();
+    assert_eq!(restored.signed_log_ids.get("serverbox").map(String::as_str), Some("log-a"));
+    assert_eq!(restored.log_signed_from("serverbox"), Some(5));
 }
 
 #[tokio::test]
@@ -350,11 +389,13 @@ fn earlier_versions_are_read() {
     assert!(v.requires_signature("serverbox", Some("identity.age")));
     assert!(v.blob_requires_signature("serverbox"));
     assert!(v.blob_requires_signature("gptbox"));
+    assert_eq!(v.file_version("serverbox", "op-1.age"), 1);
+    assert!(v.requires_signature("gptbox", Some("op-2.age")));
     assert!(!v.requires_signature("gptbox", Some("bak")));
     assert_eq!(v.log_signed_from("serverbox"), Some(1));
     assert!(v.snapshot_requires_signature("gptbox", "log1", 1));
     let json = v.to_json();
-    assert!(!json.contains("op-") && !json.contains("taken"), "{json}");
+    assert!(!json.contains("taken"), "{json}");
     assert_eq!(PersonalVersions::from_json(&json).unwrap(), v);
 }
 
@@ -366,16 +407,23 @@ fn v1_migration_preserves_mutable_op_prefixed_watermarks_and_migrates_blobs() {
             "serverbox/op-notes.age": 1,
             "serverbox/op-deadbeef.age": 3,
             "serverbox/op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.age": 1,
-            "gptbox/op-0123456789abcdef-fedcba9876543210.age": 1
+            "gptbox/op-0123456789abcdef-fedcba9876543210.age": 1,
+            "notes/op-deadbeef.age": 3
         },
-        "signed_files": ["serverbox/op-deadbeef.age"]
+        "signed_files": ["serverbox/op-deadbeef.age", "notes/op-deadbeef.age"]
     }"#;
     let v = PersonalVersions::from_json(json).unwrap();
     assert_eq!(v.file_version("serverbox", "op-notes.age"), 1);
     assert_eq!(v.file_version("serverbox", "op-deadbeef.age"), 3);
-    assert_eq!(v.file_version("serverbox", "op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.age"), 0);
+    assert_eq!(v.file_version("notes", "op-deadbeef.age"), 3);
+    assert_eq!(v.file_version("serverbox", "op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.age"), 1);
+    assert!(v.requires_signature("serverbox", Some("op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.age")));
     assert!(v.blob_requires_signature("serverbox"));
     assert!(v.blob_requires_signature("gptbox"));
+    assert!(
+        !v.blob_requires_signature("notes"),
+        "mutable op-<hex>.age with version > 1 listed in both files and signed_files must not activate signed_blobs"
+    );
     // Round-tripping v2 preserves all mutable op-* entries.
     let reloaded = PersonalVersions::from_json(&v.to_json()).unwrap();
     assert_eq!(reloaded.file_version("serverbox", "op-notes.age"), 1);

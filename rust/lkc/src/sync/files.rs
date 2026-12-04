@@ -13,7 +13,7 @@ impl<S: Store> SyncClient<S> {
         match response.status() {
             StatusCode::OK => match self.etag(&response) {
                 Some(etag) => Ok(Some(etag)),
-                None => Err(self.without_version().await),
+                None => Err(self.without_version_for(response.extensions().get::<SentUnder>().map(|s| s.0)).await),
             },
             StatusCode::NOT_FOUND => Ok(None),
             _ => Err(refusal(response).await),
@@ -52,32 +52,46 @@ impl<S: Store> SyncClient<S> {
     }
 
     async fn download_bytes_inner(&self, name: &str, verify: DownloadVerify<'_>) -> (Result<Option<(Vec<u8>, String, Option<Signed>)>, Error>, bool) {
-        let auth = self.personal_auth_with_gen();
+        let (start_gen, auth) = self.personal_auth_snapshot();
         let has_auth = auth.is_some();
         let res = async {
+            let session = self.call_session()?;
             let mut body = Vec::new();
             let mut signed = None;
-            match self.fetch_with(&self.file_path(name)?, Target::Memory(&mut body), None, |r| signed = Signed::of(r)).await? {
+            let fetched = self
+                .under_session(
+                    Some(session),
+                    self.fetch_with(&self.file_path(name)?, Target::Memory(&mut body), None, |r| signed = Signed::of(r)),
+                )
+                .await?;
+            match fetched {
                 Fetched::Saved(etag) => {
-                    if let Some((auth_gen, auth)) = auth {
-                        self.ensure_personal_gen(auth_gen)?;
+                    if let Some(auth) = auth {
+                        self.ensure_personal_gen(start_gen)?;
                         match verify {
                             DownloadVerify::File => auth.verify_file(&self.app, name, &body, signed.as_ref(), true).await?,
                             DownloadVerify::BlobStrict => auth.verify_blob(&self.app, name, &body, signed.as_ref()).await?,
                             DownloadVerify::BlobRetained(binding) => auth.verify_retained_blob(&self.app, name, &body, signed.as_ref(), binding).await?,
                         }
-                        self.ensure_personal_gen(auth_gen)?;
-                    } else if let DownloadVerify::BlobRetained(binding) = verify
-                        && !binding.holds(&body)
-                    {
-                        // Unverified, so whatever it carries is unsigned.
-                        return Err(Error::new(Kind::Untrusted, format!("{}/{name}: {RETAINED_MISMATCH}", self.app)));
+                        self.ensure_personal_gen(start_gen)?;
+                        self.same_session(session)?;
+                    } else {
+                        self.ensure_unsigned_unchanged(session, start_gen)?;
+                        if let DownloadVerify::BlobRetained(binding) = verify
+                            && !binding.holds(&body)
+                        {
+                            // Unverified, so whatever it carries is unsigned.
+                            return Err(Error::new(Kind::Untrusted, format!("{}/{name}: {RETAINED_MISMATCH}", self.app)));
+                        }
                     }
                     Ok(Some((body, etag, signed)))
                 }
                 Fetched::Missing => {
-                    if let Some((auth_gen, _)) = auth {
-                        self.ensure_personal_gen(auth_gen)?;
+                    if auth.is_some() {
+                        self.ensure_personal_gen(start_gen)?;
+                        self.same_session(session)?;
+                    } else {
+                        self.ensure_unsigned_unchanged(session, start_gen)?;
                     }
                     Ok(None)
                 }
@@ -90,7 +104,7 @@ impl<S: Store> SyncClient<S> {
 
     /// A kept version of [name] ([`SyncClient::versions`]) written to [to].
     pub async fn download_version(&self, name: &str, etag: &str, to: &Path) -> Result<Fetched, Error> {
-        if !etag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if etag.is_empty() || !etag.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::new(Kind::Invalid, "not a version"));
         }
         self.fetch_file(&format!("{}/versions/{etag}", self.file_path(name)?), name, to, None, Some(etag)).await
@@ -124,8 +138,22 @@ impl<S: Store> SyncClient<S> {
 
     async fn upload_bytes_inner(&self, name: &str, body: Vec<u8>, condition: Condition, write_once_blob: bool) -> (Result<String, Error>, bool) {
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
-        let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
-            return (self.upload_signed(name, body, condition, None).await, false);
+        let (auth_gen, auth) = self.personal_auth_snapshot();
+        let Some(auth) = auth else {
+            let res = async {
+                let session = self.call_session()?;
+                self.upload_signed_bytes(
+                    Origin { session, personal: PersonalOrigin::Unsigned(auth_gen) },
+                    name,
+                    bytes::Bytes::from(body),
+                    condition,
+                    None,
+                )
+                .await
+                .map(|(etag, _)| etag)
+            }
+            .await;
+            return (res, false);
         };
         let res = async {
             // Every attempt, recovery and publication included, goes under the
@@ -229,7 +257,10 @@ impl<S: Store> SyncClient<S> {
             loop {
                 self.ensure_personal_gen(auth_gen)?;
                 let sig = auth.sign_file(&self.app, name, version, &body).await;
-                match self.upload_signed_bytes(Origin { session, personal: Some(auth_gen) }, name, body.clone(), condition.clone(), Some(&sig)).await {
+                match self
+                    .upload_signed_bytes(Origin { session, personal: PersonalOrigin::Signed(auth_gen) }, name, body.clone(), condition.clone(), Some(&sig))
+                    .await
+                {
                     Ok((etag, recovery)) => {
                         let recorded = if write_once_blob {
                             auth.record_named_blob_written(&self.app, name).await
@@ -285,7 +316,9 @@ impl<S: Store> SyncClient<S> {
     /// [upload_bytes], signed by its writer ([sig]): a team's every write is.
     pub async fn upload_signed(&self, name: &str, body: Vec<u8>, condition: Condition, sig: Option<&WriteSig>) -> Result<String, Error> {
         let session = self.call_session()?;
-        self.upload_signed_bytes(Origin { session, personal: None }, name, bytes::Bytes::from(body), condition, sig).await.map(|(etag, _)| etag)
+        self.upload_signed_bytes(Origin { session, personal: PersonalOrigin::Any }, name, bytes::Bytes::from(body), condition, sig)
+            .await
+            .map(|(etag, _)| etag)
     }
 
     pub(super) async fn upload_signed_bytes(
@@ -297,17 +330,19 @@ impl<S: Store> SyncClient<S> {
         sig: Option<&WriteSig>,
     ) -> Result<(String, Option<FileRecoveryToken<'_>>), Error> {
         let Origin { session: start_session, personal } = origin;
-        let track_recovery = personal.is_some();
+        let track_recovery = matches!(personal, PersonalOrigin::Signed(_));
         let path = self.file_path(name)?;
         let size = bytes.len() as u64;
         if size > MAX_BYTES {
             return Err(Error::new(Kind::TooLarge, format!("{size} bytes")));
         }
-        let (start_gen, start_personal_attached) = if let Some(expected_gen) = personal {
-            (expected_gen, true)
-        } else {
-            let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-            (slot.generation, slot.auth.is_some())
+        let (start_gen, start_personal_attached) = match personal {
+            PersonalOrigin::Signed(expected_gen) => (expected_gen, true),
+            PersonalOrigin::Unsigned(expected_gen) => (expected_gen, false),
+            PersonalOrigin::Any => {
+                let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+                (slot.generation, self.team.is_none() && slot.auth.is_some())
+            }
         };
         #[cfg(test)]
         if let Some(notify) = self.before_file_lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -412,8 +447,16 @@ impl<S: Store> SyncClient<S> {
 
     pub(super) async fn complete_with_log_for(&self, bound: Option<(u64, u64, bool)>, path: &str, id: &str) -> Result<(String, Option<String>), Error> {
         let mut wait = Duration::from_millis(500);
-        for _ in 0..COMPLETE_TRIES {
-            let response = self.send_for(bound, Method::POST, &format!("{path}/uploads/{id}/complete"), |r| r).await?;
+        for attempt in 0..COMPLETE_TRIES {
+            let response = match self.send_for(bound, Method::POST, &format!("{path}/uploads/{id}/complete"), |r| r).await {
+                Ok(r) => r,
+                Err(e) if e.kind == Kind::Unreachable && attempt + 1 < COMPLETE_TRIES => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(8));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             // A bare `409` is the store not showing the upload yet; one with a
             // reason (a snapshot gone stale) is a refusal.
             if response.status() == StatusCode::CONFLICT {
@@ -421,7 +464,15 @@ impl<S: Store> SyncClient<S> {
                     return Err(Error::new(Kind::StaleEpoch(current), "HTTP 409 team_epoch_stale"));
                 }
                 let highest_version = response.headers().get("x-sync-version").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<i64>().ok());
-                let body = read_limited(response, MAX_JSON).await?;
+                let body = match read_limited(response, MAX_JSON).await {
+                    Ok(b) => b,
+                    Err(e) if e.kind == Kind::Unreachable && attempt + 1 < COMPLETE_TRIES => {
+                        tokio::time::sleep(wait).await;
+                        wait = (wait * 2).min(Duration::from_secs(8));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if let Some(reason) = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["reason"].as_str().map(str::to_string)) {
                     if reason == "sync_version"
                         && let Some(highest) = highest_version
@@ -434,7 +485,15 @@ impl<S: Store> SyncClient<S> {
                 wait = (wait * 2).min(Duration::from_secs(8));
                 continue;
             }
-            return self.written_with_log(bound.map(|(s, _, _)| s), response).await;
+            match self.written_with_log(bound.map(|(s, _, _)| s), response).await {
+                Ok(done) => return Ok(done),
+                Err(e) if e.kind == Kind::Unreachable && attempt + 1 < COMPLETE_TRIES => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(8));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(Error::new(Kind::Unreachable, "the store never showed the upload"))
     }
@@ -445,7 +504,8 @@ impl<S: Store> SyncClient<S> {
     /// starts and none begun signed is sent under another auth.
     fn admit_personal(&self, start_gen: u64, start_attached: bool, what: &str) -> Result<(u64, bool), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.generation != start_gen || slot.auth.is_some() != start_attached {
+        let now_attached = self.team.is_none() && slot.auth.is_some();
+        if slot.generation != start_gen || now_attached != start_attached {
             return Err(Error::new(Kind::SignedOut, format!("personal signing auth changed before {what}")));
         }
         Ok((slot.generation, start_attached))
@@ -526,11 +586,11 @@ impl<S: Store> SyncClient<S> {
             _ => Ok(()),
         };
         let start_session = self.call_session()?;
-        let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
+        let (start_gen, auth) = self.personal_auth_snapshot();
+        let Some(auth) = auth else {
             // Unsigned as it began: put in place only while the same session
             // holds and no signing came since, so it never replaces what a
             // later session or verified read put there.
-            let start_gen = self.personal_generation();
             let (lock, to) = self.dest_lock(to);
             let _guard = lock.lock().await;
             let mut part = None;
@@ -542,9 +602,12 @@ impl<S: Store> SyncClient<S> {
             if let Fetched::Saved(_) = &fetched {
                 let staged = part.ok_or_else(|| Error::new(Kind::Invalid, "missing staged file"))?;
                 self.publish_unsigned(start_session, start_gen, staged, &to)?;
+            } else {
+                self.ensure_unsigned_unchanged(start_session, start_gen)?;
             }
             return Ok(fetched);
         };
+        let auth_gen = start_gen;
         let (lock, to) = self.dest_lock(to);
         let to = to.as_path();
         let _guard = lock.lock().await;

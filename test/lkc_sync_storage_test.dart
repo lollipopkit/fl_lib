@@ -420,10 +420,19 @@ void main() {
     expect(committed.twoFactor(), isTrue);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), isNull);
 
+    // Simulate cold restart: reset and reinitialize SyncKeyring without
+    // clearing durable storage so recovery cannot rely on in-memory stages.
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
     final recovering = newClient();
     expect(await recovering.ensurePersonalAuth('test'), isTrue);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), staged);
     expect(await SyncKeyring.pendingSecretKey(), isNull);
+    final pendingRawAfterRecovery = await const SecureProp('syncKeyPending').read(limited: false);
+    final pendingAfterRecovery = pendingRawAfterRecovery == null
+        ? const <String, dynamic>{}
+        : jsonDecode(pendingRawAfterRecovery) as Map<String, dynamic>;
+    expect(pendingAfterRecovery.containsKey('ext-intent:lkc-account-key'), isFalse);
     expect(SyncKeyring.secretKeyMissing.value, isFalse);
 
     // 4. On a fresh device without staged candidate, a sealed account key returns
@@ -438,7 +447,7 @@ void main() {
     // Nothing of the account goes unsigned from it, though it saw nothing signed.
     final before = Map.of(files);
     final unsigned = LkcRemoteStorage(otherDevice, 'test');
-    final local = File('${Directory.systemTemp.createTempSync('lkc-unsigned').path}/bak')..writeAsStringSync('x');
+    final local = File('${dir.path}/unsigned-bak')..writeAsStringSync('x');
     await expectLater(unsigned.upload(relativePath: 'bak', localPath: local.path), throwsA(isA<SyncSecretKeyMissing>()));
     await expectLater(unsigned.delete('bak'), throwsA(isA<SyncSecretKeyMissing>()));
     expect(files, before);
@@ -648,6 +657,7 @@ void main() {
     expect(await client.ensurePersonalAuth('test'), isFalse);
     expect(stagedIds, hasLength(2));
     await expectLater(_storeOverHeld(otherKey), throwsA(anything));
+    expect(client.debugPendingExternalStageIds, [stagedIds[0]]);
 
     // 3. Attempt #3 on the SAME `client` invalidates `stillValid()` right after
     //    `stageExternalSecretKeyCommit` returns (deterministically hitting line 596):
@@ -656,6 +666,7 @@ void main() {
     expect(await client.ensurePersonalAuth('test'), isFalse);
     expect(stagedIds, hasLength(3));
     await expectLater(_storeOverHeld(otherKey), throwsA(anything));
+    expect(client.debugPendingExternalStageIds, [stagedIds[0]]);
 
     // 4. Restoring `client.user` and completing `ensurePersonalAuth` settles stage #1
     //    and promotes `staged`, after which replacing with `otherKey` succeeds.

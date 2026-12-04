@@ -968,4 +968,97 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('tapping Done with an empty page list invokes onDone', (tester) async {
+    var doneCalls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [],
+            onDone: (_) => doneCalls++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(doneCalls, 1);
+  });
+
+  testWidgets('leaving a page with a pending onBeforeNext hook unlocks Next on the new page', (tester) async {
+    final pendingPage1 = Completer<bool>();
+    var doneCalls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [
+              Center(key: ValueKey('p0'), child: Text('page-0')),
+              Center(key: ValueKey('p1'), child: Text('page-1')),
+            ],
+            onBeforeNext: (page) => page == 1 ? () => pendingPage1.future : null,
+            onDone: (_) => doneCalls++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // Advance to page 1 and start its pending hook.
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(find.text('page-1'), findsOneWidget);
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump();
+
+    // Return to page 0 via Previous while page 1's hook is still pending.
+    await tester.tap(find.byType(TextButton));
+    await tester.pumpAndSettle();
+    expect(find.text('page-0'), findsOneWidget);
+
+    // Next on page 0 must work immediately without waiting for page 1's abandoned hook.
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(find.text('page-1'), findsOneWidget);
+    expect(doneCalls, 0);
+
+    // Late completion of the abandoned hook must not trigger onDone.
+    pendingPage1.complete(true);
+    await tester.pumpAndSettle();
+    expect(doneCalls, 0);
+  });
+
+  testWidgets('bouncing leading-edge fling at page 0 recovers to page 0 when a later gate is closed', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate1 = false.vn;
+    addTearDown(gate1.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.iOS),
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 1 ? gate1 : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Fling backward past the leading edge (overscroll < 0) on bouncing physics.
+    await tester.fling(find.byType(PageView), const Offset(100, 0), 1000);
+    await tester.pumpAndSettle();
+
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, closeTo(0.0, 0.5));
+    expect(find.text('page-0'), findsOneWidget);
+  });
 }

@@ -382,6 +382,15 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         }
     }
 
+    /// Record-scoped blob name for keyed stores when two distinct records share
+    /// a stamp (e.g. legacy/adopted `Hlc::ZERO`).
+    fn blob_name_scoped(&self, op: &Op) -> String {
+        match self.naming {
+            Naming::Keyed => format!("{BLOB_PREFIX}{}.age", self.seal.name_of(scoped_blob_seed(op).as_bytes())),
+            Naming::ByDevice => self.blob_name(op.h),
+        }
+    }
+
     /// The blobs [sweep_blobs] may remove.
     async fn sweep_prefix(&self) -> Result<String> {
         Ok(match self.naming {
@@ -398,18 +407,28 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         self.sweep_blobs_as_of(named, now_ms()).await;
     }
 
+    /// Lists blobs not in [named] whose timestamp is older than
+    /// `as_of_ms - BLOB_GRACE_MS`.
+    pub async fn sweep_candidates(&self, named: &HashSet<String>, as_of_ms: i64) -> Result<Vec<String>> {
+        let before = as_of_ms.saturating_sub(BLOB_GRACE_MS);
+        let mut out = Vec::new();
+        for blob in self.blobs.blobs(self.sweep_prefix().await?).await? {
+            if named.contains(&blob.name) || blob.at.is_none_or(|at| at > before) {
+                continue;
+            }
+            out.push(blob.name);
+        }
+        Ok(out)
+    }
+
     /// Removes blobs not in [named] whose timestamp is older than
     /// `as_of_ms - BLOB_GRACE_MS`. Anchoring `as_of_ms` to when a snapshot's
     /// [named] set was captured prevents a delayed sweep from deleting blobs
     /// uploaded by other devices after that snapshot.
     pub async fn sweep_blobs_as_of(&self, named: HashSet<String>, as_of_ms: i64) {
         let swept = async {
-            let before = as_of_ms.saturating_sub(BLOB_GRACE_MS);
-            for blob in self.blobs.blobs(self.sweep_prefix().await?).await? {
-                if named.contains(&blob.name) || blob.at.is_none_or(|at| at > before) {
-                    continue;
-                }
-                self.blobs.delete_blob(blob.name).await?;
+            for name in self.sweep_candidates(&named, as_of_ms).await? {
+                self.blobs.delete_blob(name).await?;
             }
             Ok::<_, Error>(())
         };
@@ -440,11 +459,15 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 continue;
             };
             let h_text = op.h.to_string();
+            let scoped_seed = scoped_blob_seed(&op);
             let bound_to_op = match self.naming {
                 Naming::Keyed => name
                     .strip_prefix(BLOB_PREFIX)
                     .and_then(|s| s.strip_suffix(".age"))
-                    .is_some_and(|stem| self.seal.matches_name_of(stem, h_text.as_bytes())),
+                    .is_some_and(|stem| {
+                        self.seal.matches_name_of(stem, h_text.as_bytes())
+                            || self.seal.matches_name_of(stem, scoped_seed.as_bytes())
+                    }),
                 Naming::ByDevice => name == self.blob_name(op.h),
             };
             let previously_signed = known_signed.contains(&name) || newly_signed.contains(&name);
@@ -749,7 +772,8 @@ const CONTENT_UNREADABLE: u8 = 3;
 
 enum BindOutcome {
     Bound,
-    ContentMismatch,
+    SignedContentMismatch,
+    UnsignedContentMismatch,
 }
 
 enum SendOutcome {
@@ -770,6 +794,10 @@ struct Sender {
     there: Option<HashMap<String, bool>>,
     known_signed: HashMap<String, bool>,
     newly_signed: HashSet<String>,
+    /// Verified plaintext values of blobs already known/uploaded in this send
+    /// pass, preventing two distinct records with the same stamp from silently
+    /// aliasing one blob name.
+    verified_values: HashMap<String, Option<Value>>,
     known_legacy: HashMap<String, String>,
     newly_legacy: HashMap<String, String>,
     legacy_blobs: HashMap<String, String>,
@@ -781,6 +809,7 @@ impl Sender {
             there: None,
             known_signed: HashMap::new(),
             newly_signed: HashSet::new(),
+            verified_values: HashMap::new(),
             known_legacy,
             newly_legacy: HashMap::new(),
             legacy_blobs: HashMap::new(),
@@ -803,6 +832,44 @@ impl Sender {
         Ok(known)
     }
 
+    async fn check_existing_unsigned_keyed<H: Host, B: BlobStore, S: Seal>(
+        &mut self,
+        core: &Core<H, B, S>,
+        name: &str,
+        expected_value: &Option<Value>,
+    ) -> Result<BindOutcome> {
+        if let Some(known_val) = self.verified_values.get(name) {
+            return Ok(if known_val == expected_value {
+                BindOutcome::Bound
+            } else {
+                BindOutcome::UnsignedContentMismatch
+            });
+        }
+        loop {
+            match core.blobs.get_blob(name.to_string()).await? {
+                Some(sealed) => match core.seal.open(&sealed).and_then(|plain| blob_value(&plain)) {
+                    Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => {
+                        self.verified_values.insert(name.to_string(), expected_value.clone());
+                        return Ok(BindOutcome::Bound);
+                    }
+                    Ok(_) => return Ok(BindOutcome::UnsignedContentMismatch),
+                    Err(_) if core.refresh_key().await? => continue,
+                    Err(_) => return Ok(BindOutcome::UnsignedContentMismatch),
+                },
+                None => {
+                    let json = serde_json::to_vec(expected_value).map_err(|e| Error::Host(e.to_string()))?;
+                    let sealed = core.seal.seal(&gzip(&json)?)?;
+                    core.blobs.put_blob(name.to_string(), sealed).await?;
+                    if let Some(there) = self.there.as_mut() {
+                        there.insert(name.to_string(), false);
+                    }
+                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                    return Ok(BindOutcome::Bound);
+                }
+            }
+        }
+    }
+
     async fn bind_existing_unsigned_blob<H: Host, B: BlobStore, S: Seal>(
         &mut self,
         core: &Core<H, B, S>,
@@ -811,90 +878,135 @@ impl Sender {
         expected_value: &Option<Value>,
         from_conflict: bool,
     ) -> Result<BindOutcome> {
-        if self.is_known_signed(core, name).await? {
-            match core.blobs.get_blob_verified(name.to_string(), None).await? {
-                Some((_, true)) => return Ok(BindOutcome::Bound),
-                Some((_, false)) => return Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+        let mut conflict = from_conflict;
+        loop {
+            if self.is_known_signed(core, name).await? {
+                loop {
+                    match core.blobs.get_blob_verified(name.to_string(), None).await? {
+                        Some((sealed, true)) => {
+                            match core.seal.open(&sealed).and_then(|plain| blob_value(&plain)) {
+                                Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => {
+                                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                                    return Ok(BindOutcome::Bound);
+                                }
+                                Ok(_) => return Ok(BindOutcome::SignedContentMismatch),
+                                Err(_) if core.refresh_key().await? => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Some((_, false)) => return Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                        None => {
+                            if conflict {
+                                return Err(Error::Untrusted(format!("{name}: server answered 412 for missing blob")));
+                            }
+                            let sealed = core.seal.seal(&gzip(json)?)?;
+                            let signed = core.blobs.put_blob_signed(name.to_string(), sealed).await?;
+                            if signed {
+                                if let Some(there) = self.there.as_mut() {
+                                    there.insert(name.to_string(), true);
+                                }
+                                self.newly_signed.insert(name.to_string());
+                                self.verified_values.insert(name.to_string(), expected_value.clone());
+                                return Ok(BindOutcome::Bound);
+                            }
+                            if core.blobs.signs_blobs() {
+                                // Concurrent writer landed first (412): re-fetch and verify.
+                                conflict = true;
+                                break;
+                            }
+                            if let Some(there) = self.there.as_mut() {
+                                there.insert(name.to_string(), false);
+                            }
+                            self.verified_values.insert(name.to_string(), expected_value.clone());
+                            return Ok(BindOutcome::Bound);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Unsigned bytes there are taken only when they hold this device's own
+            // content for the op.
+            let fetched = loop {
+                let seen = AtomicU8::new(CONTENT_UNCHECKED);
+                let holds = |sealed: &[u8]| {
+                    let found = match core.seal.open(sealed).and_then(|plain| blob_value(&plain)) {
+                        Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => CONTENT_HELD,
+                        Ok(_) => CONTENT_DIFFERS,
+                        Err(_) => CONTENT_UNREADABLE,
+                    };
+                    seen.store(found, Ordering::Relaxed);
+                    found == CONTENT_HELD
+                };
+                match core.blobs.get_blob_verified(name.to_string(), Some(RetainedBinding::Content(&holds))).await {
+                    Err(Error::Untrusted(e)) => match seen.load(Ordering::Relaxed) {
+                        CONTENT_DIFFERS => return Ok(BindOutcome::UnsignedContentMismatch),
+                        CONTENT_UNREADABLE if core.refresh_key().await? => continue,
+                        CONTENT_UNREADABLE => return Err(Error::Unreadable(e)),
+                        _ => return Err(Error::Untrusted(e)),
+                    },
+                    other => break other?,
+                }
+            };
+            match fetched {
+                Some((sealed, true)) => {
+                    // Verify the signed blob holds this record's value rather than
+                    // a different record that happened to share the same stamp.
+                    let matches = loop {
+                        match core.seal.open(&sealed).and_then(|plain| blob_value(&plain)) {
+                            Ok(v) => break (!v.is_null()).then_some(&v) == expected_value.as_ref(),
+                            Err(_) if core.refresh_key().await? => continue,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    self.newly_signed.insert(name.to_string());
+                    if let Some(there) = self.there.as_mut() {
+                        there.insert(name.to_string(), true);
+                    }
+                    if !matches {
+                        return Ok(BindOutcome::SignedContentMismatch);
+                    }
+                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                    return Ok(BindOutcome::Bound);
+                }
+                Some((remote_sealed, false)) => {
+                    if let Some(there) = self.there.as_mut() {
+                        there.insert(name.to_string(), false);
+                    }
+                    let hex = blake3::hash(&remote_sealed).to_hex().to_string();
+                    if let Some(cached) = self.known_legacy.get(name).or_else(|| self.newly_legacy.get(name))
+                        && cached != &hex
+                    {
+                        return Err(Error::Untrusted(format!("{name}: {}", crate::RETAINED_MISMATCH)));
+                    }
+                    self.newly_legacy.insert(name.to_string(), hex.clone());
+                    self.legacy_blobs.insert(name.to_string(), hex);
+                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                    return Ok(BindOutcome::Bound);
+                }
                 None => {
-                    if from_conflict {
+                    if conflict {
                         return Err(Error::Untrusted(format!("{name}: server answered 412 for missing blob")));
                     }
                     let sealed = core.seal.seal(&gzip(json)?)?;
                     let signed = core.blobs.put_blob_signed(name.to_string(), sealed).await?;
-                    if !signed && core.blobs.signs_blobs() {
-                        return Err(Error::Untrusted(format!("{name}: expected signed upload after missing blob")));
+                    if signed {
+                        if let Some(there) = self.there.as_mut() {
+                            there.insert(name.to_string(), true);
+                        }
+                        self.newly_signed.insert(name.to_string());
+                        self.verified_values.insert(name.to_string(), expected_value.clone());
+                        return Ok(BindOutcome::Bound);
+                    }
+                    if core.blobs.signs_blobs() {
+                        conflict = true;
+                        continue;
                     }
                     if let Some(there) = self.there.as_mut() {
-                        there.insert(name.to_string(), signed);
+                        there.insert(name.to_string(), false);
                     }
-                    if signed {
-                        self.newly_signed.insert(name.to_string());
-                    }
+                    self.verified_values.insert(name.to_string(), expected_value.clone());
                     return Ok(BindOutcome::Bound);
                 }
-            }
-        }
-        // Unsigned bytes there are taken only when they hold this device's own
-        // content for the op.
-        let fetched = loop {
-            let seen = AtomicU8::new(CONTENT_UNCHECKED);
-            let holds = |sealed: &[u8]| {
-                let found = match core.seal.open(sealed).and_then(|plain| blob_value(&plain)) {
-                    Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => CONTENT_HELD,
-                    Ok(_) => CONTENT_DIFFERS,
-                    Err(_) => CONTENT_UNREADABLE,
-                };
-                seen.store(found, Ordering::Relaxed);
-                found == CONTENT_HELD
-            };
-            match core.blobs.get_blob_verified(name.to_string(), Some(RetainedBinding::Content(&holds))).await {
-                Err(Error::Untrusted(e)) => match seen.load(Ordering::Relaxed) {
-                    CONTENT_DIFFERS => return Ok(BindOutcome::ContentMismatch),
-                    CONTENT_UNREADABLE if core.refresh_key().await? => continue,
-                    CONTENT_UNREADABLE => return Err(Error::Unreadable(e)),
-                    _ => return Err(Error::Untrusted(e)),
-                },
-                other => break other?,
-            }
-        };
-        match fetched {
-            Some((_, true)) => {
-                self.newly_signed.insert(name.to_string());
-                if let Some(there) = self.there.as_mut() {
-                    there.insert(name.to_string(), true);
-                }
-                Ok(BindOutcome::Bound)
-            }
-            Some((remote_sealed, false)) => {
-                if let Some(there) = self.there.as_mut() {
-                    there.insert(name.to_string(), false);
-                }
-                let hex = blake3::hash(&remote_sealed).to_hex().to_string();
-                if let Some(cached) = self.known_legacy.get(name).or_else(|| self.newly_legacy.get(name))
-                    && cached != &hex
-                {
-                    return Err(Error::Untrusted(format!("{name}: {}", crate::RETAINED_MISMATCH)));
-                }
-                self.newly_legacy.insert(name.to_string(), hex.clone());
-                self.legacy_blobs.insert(name.to_string(), hex);
-                Ok(BindOutcome::Bound)
-            }
-            None => {
-                if from_conflict {
-                    return Err(Error::Untrusted(format!("{name}: server answered 412 for missing blob")));
-                }
-                let sealed = core.seal.seal(&gzip(json)?)?;
-                let signed = core.blobs.put_blob_signed(name.to_string(), sealed).await?;
-                if !signed && core.blobs.signs_blobs() {
-                    return Err(Error::Untrusted(format!("{name}: expected signed upload after missing blob")));
-                }
-                if let Some(there) = self.there.as_mut() {
-                    there.insert(name.to_string(), signed);
-                }
-                if signed {
-                    self.newly_signed.insert(name.to_string());
-                }
-                Ok(BindOutcome::Bound)
             }
         }
     }
@@ -918,7 +1030,11 @@ impl Sender {
         }
         core.host.stamp().await?;
         let stamp_of = || async {
-            Ok::<_, Error>(core.host.all().await?.into_iter().find(|r| r.c == op.c && r.id == op.id).map(|r| r.h))
+            let mut stamps = core.host.stamps(vec![(op.c.clone(), op.id.clone())]).await?;
+            if stamps.len() != 1 {
+                return Err(Error::Host(format!("stamps {} of 1 record", stamps.len())));
+            }
+            Ok::<_, Error>(stamps.pop().expect("len 1"))
         };
         // The value goes under the stamp it was read at: one edited meanwhile
         // is read again.
@@ -951,12 +1067,14 @@ impl Sender {
 
     async fn send<H: Host, B: BlobStore, S: Seal>(&mut self, core: &Core<H, B, S>, mut op: Op, from_passed: bool) -> Result<SendOutcome> {
         const MAX_LOCAL_REFRESHES: usize = 3;
-        for attempt in 0..=MAX_LOCAL_REFRESHES {
+        let mut use_scoped_name = false;
+        let mut attempt = 0;
+        loop {
             let json = serde_json::to_vec(&op.d).map_err(|e| Error::Host(e.to_string()))?;
             if json.len() <= INLINE_MAX {
                 return Ok(SendOutcome::Sent(op));
             }
-            let name = core.blob_name(op.h);
+            let name = if use_scoped_name { core.blob_name_scoped(&op) } else { core.blob_name(op.h) };
             if self.there.is_none() {
                 self.there = Some(
                     core.blobs
@@ -975,23 +1093,31 @@ impl Sender {
                     self.there.as_mut().expect("listed").insert(name.clone(), signed);
                     if signed {
                         self.newly_signed.insert(name.clone());
+                        self.verified_values.insert(name.clone(), op.d.clone());
                         BindOutcome::Bound
                     } else if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
                         self.bind_existing_unsigned_blob(core, &name, &json, &op.d, true).await?
                     } else {
+                        self.verified_values.insert(name.clone(), op.d.clone());
                         BindOutcome::Bound
                     }
                 }
                 Some(true) => {
                     if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
-                        if self.is_known_signed(core, &name).await? {
-                            BindOutcome::Bound
+                        if let Some(known_val) = self.verified_values.get(&name) {
+                            if known_val == &op.d {
+                                BindOutcome::Bound
+                            } else {
+                                BindOutcome::SignedContentMismatch
+                            }
                         } else {
-                            // Listing metadata is untrusted: fetch and verify the
-                            // blob body before persisting its name as signed, and
-                            // fall back to legacy binding checks if unsigned.
+                            // Verify remote content before reusing a known/listed
+                            // signed name so distinct records sharing a stamp
+                            // never alias one another.
                             self.bind_existing_unsigned_blob(core, &name, &json, &op.d, false).await?
                         }
+                    } else if matches!(core.naming, Naming::Keyed) {
+                        self.check_existing_unsigned_keyed(core, &name, &op.d).await?
                     } else {
                         BindOutcome::Bound
                     }
@@ -999,6 +1125,8 @@ impl Sender {
                 Some(false) => {
                     if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
                         self.bind_existing_unsigned_blob(core, &name, &json, &op.d, false).await?
+                    } else if matches!(core.naming, Naming::Keyed) {
+                        self.check_existing_unsigned_keyed(core, &name, &op.d).await?
                     } else {
                         BindOutcome::Bound
                     }
@@ -1006,25 +1134,43 @@ impl Sender {
             };
             match bind_outcome {
                 BindOutcome::Bound => return Ok(SendOutcome::Sent(Op { d: Some(json!({ BLOB_KEY: name })), ..op })),
-                BindOutcome::ContentMismatch => {
+                BindOutcome::SignedContentMismatch | BindOutcome::UnsignedContentMismatch => {
                     if attempt < MAX_LOCAL_REFRESHES
                         && let Some(refreshed) = Self::refresh_local_op(core, &op, from_passed).await?
                     {
                         match refreshed {
                             RefreshedOp::Changed(next_op) => {
                                 op = next_op;
+                                use_scoped_name = false;
+                                attempt += 1;
                                 continue;
                             }
                             RefreshedOp::Unread => return Ok(SendOutcome::Unread),
                             RefreshedOp::Skip => return Ok(SendOutcome::Skip),
                         }
                     }
-                    return Err(Error::Untrusted(format!("{name}: unsigned blob content mismatch")));
+                    // Fall back to a record-scoped name when colliding with an
+                    // authentic signed blob (any stamp) or another legacy record
+                    // sharing `Hlc::ZERO` (or on an unsigned keyed store); reject
+                    // unsigned content substitution on a unique non-zero stamp.
+                    if matches!(core.naming, Naming::Keyed)
+                        && !use_scoped_name
+                        && (matches!(bind_outcome, BindOutcome::SignedContentMismatch)
+                            || op.h == Hlc::ZERO
+                            || !core.blobs.signs_blobs())
+                    {
+                        use_scoped_name = true;
+                        continue;
+                    }
+                    return Err(Error::Untrusted(format!("{name}: blob content mismatch")));
                 }
             }
         }
-        unreachable!("loop returns on final attempt")
     }
+}
+
+fn scoped_blob_seed(op: &Op) -> String {
+    format!("{}\0{}\0{}", op.h, op.c, op.id)
 }
 
 /// [ops] as a batch or snapshot holds them, with [extra] beside them.

@@ -750,3 +750,238 @@ async fn lkc_first_account_selection_probe_release_and_pending_legacy_password()
         "remote already marked 2fa must require secret key"
     );
 }
+
+#[tokio::test]
+async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn b64(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+            out.push(T[((n >> 18) & 63) as usize] as char);
+            out.push(T[((n >> 12) & 63) as usize] as char);
+            out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    let key_file = Arc::new(MemKeyFile::default());
+    let dev_a = Device::new("pw");
+    let sync_key_a = dev_a.key(&key_file).await.unwrap();
+    let sk_a = dev_a.secrets.secret_key.lock().unwrap().clone();
+
+    let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
+    let pub_key = account_key.signing_public();
+    let recipient = account_key.recipient();
+
+    type BlobEntry = (Vec<u8>, Option<(i64, String, String, String)>);
+    type BatchEntry = (i64, String, Vec<u8>, Option<(String, String, String)>);
+    let blobs: Arc<Mutex<BTreeMap<String, BlobEntry>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let log_batches: Arc<Mutex<Vec<BatchEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let hide_listing = Arc::new(AtomicBool::new(false));
+    let log_id = "1a0a";
+
+    let blobs_srv = blobs.clone();
+    let batches_srv = log_batches.clone();
+    let hide_srv = hide_listing.clone();
+    let pub_srv = pub_key.clone();
+    let rec_srv = recipient.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else { continue };
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let first_line = head_str.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let path = target.split('?').next().unwrap_or(target);
+            let hdr = |name: &str| {
+                head_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let Some(body) = buf.get(header_end..header_end + content_len).map(<[u8]>::to_vec) else { continue };
+            let resp = match (method, path) {
+                ("GET", "/v2/keys") => {
+                    let body = json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                }
+                ("GET", "/v2/sync/serverbox") => {
+                    let items: Vec<Value> = if hide_srv.load(Ordering::SeqCst) {
+                        Vec::new()
+                    } else {
+                        blobs_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(n, (_, sig))| json!({ "name": n, "etag": "e1", "size": 1, "updated_at": "2025-01-01T00:00:00Z", "signed": sig.is_some() }))
+                            .collect()
+                    };
+                    let body = json!({ "code": 0, "data": items }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                }
+                ("PUT", p) if p.starts_with("/v2/sync/serverbox/") && p != "/v2/sync/serverbox/snapshot" => {
+                    let name = p.trim_start_matches("/v2/sync/serverbox/").to_string();
+                    let mut map = blobs_srv.lock().unwrap();
+                    if hdr("if-none-match").is_some() && map.contains_key(&name) {
+                        let body = json!({ "code": 4, "reason": "sync_conflict" }).to_string();
+                        format!("HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                    } else {
+                        let sig = hdr("x-signature").map(|s| {
+                            let ver = hdr("x-sync-version").and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+                            (ver, hdr("x-signer").unwrap_or_else(|| "u1".into()), hdr("x-signing-key").unwrap_or_else(|| pub_srv.clone()), s)
+                        });
+                        map.insert(name, (body, sig));
+                        b"HTTP/1.1 204 No Content\r\nETag: \"e1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                }
+                ("GET", p) if p.starts_with("/v2/sync/serverbox/") && p != "/v2/sync/serverbox/log" && p != "/v2/sync/serverbox/snapshot" => {
+                    let name = p.trim_start_matches("/v2/sync/serverbox/");
+                    match blobs_srv.lock().unwrap().get(name).cloned() {
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        Some((bytes, sig)) => {
+                            let mut head = format!("HTTP/1.1 200 OK\r\nETag: \"e1\"\r\nContent-Length: {}\r\nConnection: close\r\n", bytes.len());
+                            if let Some((ver, signer, pk, s)) = sig {
+                                head.push_str(&format!("X-Sync-Version: {ver}\r\nX-Signer: {signer}\r\nX-Signing-Key: {pk}\r\nX-Signature: {s}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            let mut out = head.into_bytes();
+                            out.extend_from_slice(&bytes);
+                            out
+                        }
+                    }
+                }
+                ("POST", "/v2/sync/serverbox/log") => {
+                    let idem = hdr("idempotency-key").unwrap_or_default();
+                    let sig = hdr("x-signature").map(|s| {
+                        (hdr("x-signer").unwrap_or_else(|| "u1".into()), hdr("x-signing-key").unwrap_or_else(|| pub_srv.clone()), s)
+                    });
+                    let mut b = batches_srv.lock().unwrap();
+                    let seq = b.len() as i64 + 1;
+                    b.push((seq, idem, body, sig));
+                    let resp = json!({ "code": 0, "data": { "log": log_id, "seq": seq, "live": { "batches": seq, "bytes": 100 }, "compact": false } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).into_bytes()
+                }
+                ("GET", "/v2/sync/serverbox/log") => {
+                    let after = target
+                        .split('?')
+                        .nth(1)
+                        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("after=")))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let b = batches_srv.lock().unwrap();
+                    let head = b.len() as i64;
+                    let items: Vec<Value> = b
+                        .iter()
+                        .filter(|(seq, _, _, _)| *seq > after)
+                        .map(|(seq, idem, bytes, sig)| {
+                            let mut m = json!({
+                                "seq": seq,
+                                "size": bytes.len(),
+                                "digest": blake3::hash(bytes).to_hex().to_string(),
+                                "body": b64(bytes),
+                                "idempotency_key": idem,
+                            });
+                            if let Some((signer, pk, s)) = sig {
+                                m["signer"] = json!(signer);
+                                m["signing_key"] = json!(pk);
+                                m["signature"] = json!(s);
+                            }
+                            m
+                        })
+                        .collect();
+                    let resp = json!({ "code": 0, "data": { "log": log_id, "batches": items, "head": head, "snapshot_seq": 0, "more": false } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            };
+            let _ = stream.write_all(&resp).await;
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let make_client = || {
+        let key = account_key.clone();
+        let base = base.clone();
+        async move {
+            let http = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
+            let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("ref".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
+            let session = Arc::new(fl_lkc::Session::restore(http, MemSessionStore, Some(stored)).await);
+            let sync = Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox"));
+            sync.set_personal(Some(Arc::new(fl_lkc::personal::PersonalAuth::new(
+                key,
+                fl_lkc::personal::PersonalVersions::default(),
+                ToggleKeeper::new(false),
+            ))));
+            sync
+        }
+    };
+
+    // Two distinct >INLINE_MAX records both stamped at Hlc::ZERO.
+    let val_a = json!({ "payload": "A".repeat(70 << 10) });
+    let val_b = json!({ "payload": "B".repeat(70 << 10) });
+    {
+        let mut s = dev_a.host.lock();
+        s.records.insert(("servers".into(), "rec-a".into()), (Hlc::ZERO, Some(val_a.clone())));
+        s.records.insert(("servers".into(), "rec-b".into()), (Hlc::ZERO, Some(val_b.clone())));
+    }
+
+    let log_a = LogSync::new(dev_a.host.clone(), Arc::new(LkcLog::new(make_client().await, "u1".into()).unwrap()), sync_key_a);
+    log_a.sync().await.unwrap();
+    assert_eq!(blobs.lock().unwrap().len(), 2, "distinct records sharing Hlc::ZERO must upload two distinct signed blobs");
+
+    let dev_b = Device::new("pw");
+    *dev_b.secrets.secret_key.lock().unwrap() = sk_a.clone();
+    let sync_key_b = dev_b.key(&key_file).await.unwrap();
+    let log_b = LogSync::new(dev_b.host.clone(), Arc::new(LkcLog::new(make_client().await, "u1".into()).unwrap()), sync_key_b);
+    log_b.sync().await.unwrap();
+    assert_eq!(dev_b.host.value("servers", "rec-a"), Some(val_a.clone()));
+    assert_eq!(dev_b.host.value("servers", "rec-b"), Some(val_b.clone()));
+
+    // Simulate a concurrent device whose listing is stale (misses existing
+    // `Hlc::ZERO` blob) so its `put_blob_signed` hits HTTP 412 conflict: it
+    // must verify content, detect mismatch, and upload a distinct scoped blob.
+    hide_listing.store(true, Ordering::SeqCst);
+    let dev_c = Device::new("pw");
+    *dev_c.secrets.secret_key.lock().unwrap() = sk_a;
+    let sync_key_c = dev_c.key(&key_file).await.unwrap();
+    let val_c = json!({ "payload": "C".repeat(70 << 10) });
+    dev_c.host.lock().records.insert(("servers".into(), "rec-c".into()), (Hlc::ZERO, Some(val_c.clone())));
+    let log_c = LogSync::new(dev_c.host.clone(), Arc::new(LkcLog::new(make_client().await, "u1".into()).unwrap()), sync_key_c);
+    log_c.sync().await.unwrap();
+    assert_eq!(blobs.lock().unwrap().len(), 3, "412 conflict on shared Hlc::ZERO must upload a distinct scoped signed blob");
+    hide_listing.store(false, Ordering::SeqCst);
+
+    log_b.sync().await.unwrap();
+    assert_eq!(dev_b.host.value("servers", "rec-a"), Some(val_a));
+    assert_eq!(dev_b.host.value("servers", "rec-b"), Some(val_b));
+    assert_eq!(dev_b.host.value("servers", "rec-c"), Some(val_c));
+
+    server.abort();
+}

@@ -372,7 +372,21 @@ impl LkcTeams {
         let sk = parse_secret_key(secret_key)?;
         // Read, made and published under one session: one signed in meanwhile
         // (another account) is never written the key made for this one.
-        let opened = self.on(self.files.load_or_create_with(&passphrase, sk.as_ref(), allow_legacy)).await?;
+        let opened = match self.on(self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy)).await? {
+            Some(existing) => existing,
+            None => {
+                // Never upload a fresh unrelated account key when `/v2/keys`
+                // already holds a signing head; leave the file absent so
+                // explicit recovery is required.
+                if self.api().has_signing_head().await? {
+                    return Err(TeamError::Untrusted(
+                        "account key file missing while remote signing key head exists; refusing silent reset".into(),
+                    )
+                    .into());
+                }
+                self.on(self.files.load_or_create_with(&passphrase, sk.as_ref(), allow_legacy)).await?
+            }
+        };
         if sk.is_some() && !opened.two_factor {
             return Err(TeamError::Unreachable("account key two-factor sealing not confirmed".into()).into());
         }
@@ -384,7 +398,7 @@ impl LkcTeams {
     /// lost trust. Then open them and [LkcTeamKeys::rewrap_teams].
     pub async fn rotate_account_key(&self, passphrase: String, secret_key: Option<String>, allow_legacy: bool) -> Result<LkcAccountKey, LkcTeamError> {
         let sk = parse_secret_key(secret_key)?;
-        let Opened { key: old, etag, .. } = self.on(self.files.fetch_with(&passphrase, sk.as_ref(), allow_legacy)).await?.ok_or(TeamError::NotFound)?;
+        let Opened { key: old, etag, .. } = self.on(self.files.fetch_readonly(&passphrase, sk.as_ref(), allow_legacy)).await?.ok_or(TeamError::NotFound)?;
         let next = self.on(self.files.rotate_with(&old, &etag, &passphrase, sk.as_ref())).await?;
         self.api().publish(&next).await?;
         Ok(LkcAccountKey(next))

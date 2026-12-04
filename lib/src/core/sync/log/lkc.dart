@@ -74,7 +74,10 @@ final class LkcLogSync {
   /// When a run last went through.
   final lastSyncAt = ValueNotifier<DateTime?>(null);
 
-  bool get _wanted => client.signedIn && client.user.value != null && enabled.value;
+  bool get _wanted {
+    final uid = client.user.value?.id;
+    return client.signedIn && uid != null && client.isBoundUser(uid) && enabled.value;
+  }
 
   final _host = SyncHost();
 
@@ -312,7 +315,7 @@ final class LkcLogSync {
   }
 
   void _ensureAccount(String uid, {String? actual, bool releaseOnMismatch = false}) {
-    if ((actual != null && actual != uid) || client.user.value?.id != uid) {
+    if ((actual != null && actual != uid) || !client.isBoundUser(uid)) {
       if (releaseOnMismatch) SyncKeyring.release(uid);
       throw const LkcException(
         code: LkcCode.perm,
@@ -328,7 +331,9 @@ final class LkcLogSync {
     final sync = await client.sync(app);
     _ensureAccount(uid);
     final session = sync.sessionIdentity();
-    if (session == null) throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    if (session == null || client.userSessionIdentity != session) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
     return (sync.pinned(identity: session), session);
   }
 
@@ -470,14 +475,18 @@ final class LkcLogSync {
   /// for a fresh upload from this device.
   Future<void> resetRemote() {
     final user = client.user.value;
-    if (!client.signedIn || user == null) {
+    final requestSession = client.sessionIdentity;
+    if (!client.signedIn || user == null || requestSession == null || client.userSessionIdentity != requestSession) {
       return Future.error(const LkcException(code: LkcCode.perm, reason: 'signed_out'));
     }
     _soon?.cancel();
     _opened = null;
     running.value = false;
     return _queue.enqueueReset((_) async {
-      final (sync, _) = await _pinned(user.id);
+      final (sync, session) = await _pinned(user.id);
+      if (session != requestSession || client.userSessionIdentity != requestSession) {
+        throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+      }
       try {
         final files = await sync.list();
         // Delete non-key files first and identity.age last so a mid-reset network

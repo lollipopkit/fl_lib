@@ -231,14 +231,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             Some(pending)
                 if pending.log.is_some() && self.core.get(LOG).await? == pending.log && self.core.get_int(CURSOR).await? <= pending.seq =>
             {
-                {
+                let log_id = pending.log.as_deref().expect("checked is_some");
+                if self.sweep_deferred_if_unchanged(log_id, &pending).await {
                     let mut held = self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner());
                     if held.as_ref().is_some_and(|h| h.log == pending.log && h.seq == pending.seq) {
                         *held = None;
                     }
+                    false
+                } else {
+                    true
                 }
-                self.core.sweep_blobs_as_of(pending.named, pending.created_at).await;
-                false
             }
             // Batches followed `pending.seq` or the log was recreated: the
             // sweep waits for a fresh snapshot covering them, and stays
@@ -279,6 +281,41 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Ok(())
     }
 
+    /// Whether the remote log [log] still has no batches committed after [seq].
+    async fn log_unchanged_after(&self, log: &str, seq: i64) -> bool {
+        matches!(
+            self.transport.read(seq, Some(log.to_string())).await,
+            Ok(Page::Batches { log: Some(ref cur), ref batches, more: false, .. })
+                if cur == log && batches.is_empty()
+        )
+    }
+
+    /// Runs a deferred blob sweep only while the remote log has no batches
+    /// committed after `pending.seq`, rechecking before each deletion so a
+    /// concurrently committed batch referencing an older blob upload is never
+    /// stripped of its blob. Returns `true` when the sweep completed.
+    async fn sweep_deferred_if_unchanged(&self, log: &str, pending: &PendingSnapshot) -> bool {
+        if !self.log_unchanged_after(log, pending.seq).await {
+            return false;
+        }
+        let candidates = match self.core.sweep_candidates(&pending.named, pending.created_at).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.core.host.warn(format!("Sync blob sweep: {e}"));
+                return true;
+            }
+        };
+        for name in candidates {
+            if !self.log_unchanged_after(log, pending.seq).await {
+                return false;
+            }
+            if let Err(e) = self.core.blobs.delete_blob(name).await {
+                self.core.host.warn(format!("Sync blob sweep: {e}"));
+            }
+        }
+        true
+    }
+
     /// Replaces the key ([rekey] makes the new one current and findable),
     /// then writes a snapshot under it at once, so a device that has only the
     /// new key has the state whole. Batches before it stay readable with the
@@ -287,19 +324,34 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
         self.flush_accepted_append(&run).await?;
-        self.pull_in(&run).await?;
+        let superseded_pull = match self.pull_in(&run).await {
+            Ok(()) => false,
+            Err(Error::Untrusted(_) | Error::Unreadable(_)) => true,
+            Err(e) => return Err(e),
+        };
         rekey.await?;
-        self.append_and_snapshot(&run).await
+        if superseded_pull {
+            self.append_and_snapshot_superseding(&run).await
+        } else {
+            self.append_and_snapshot(&run).await
+        }
     }
 
     /// Syncs local records and writes a fresh snapshot at the new head under
-    /// the current key, superseding any older unreadable log history after a
-    /// remote reset.
+    /// the current key, superseding any older unreadable or unbound legacy log
+    /// history without accepting untrusted historical batches.
     pub async fn compact(&self) -> Result<()> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
         self.flush_accepted_append(&run).await?;
-        self.pull_in(&run).await?;
+        let superseded_pull = match self.pull_in(&run).await {
+            Ok(()) => false,
+            Err(Error::Untrusted(_) | Error::Unreadable(_)) => true,
+            Err(e) => return Err(e),
+        };
+        if superseded_pull {
+            return self.append_and_snapshot_superseding(&run).await;
+        }
         self.push(&run).await?;
         self.append_and_snapshot(&run).await
     }
@@ -317,6 +369,79 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             self.pull_in(run).await?;
             match self.write_snapshot(run).await? {
                 SnapWritten::Written => return Ok(()),
+                SnapWritten::AlreadyCovered => continue,
+                SnapWritten::Skipped => return Err(Error::Host("no snapshot written".into())),
+            }
+        }
+        Err(Error::Host("snapshot stayed stale after retries".into()))
+    }
+
+    /// Discovers the remote `(log, head)` without decoding historical batches,
+    /// paginating across all available pages (and handling compaction) when the
+    /// remote log is full.
+    async fn discover_remote_head(&self) -> Result<(String, i64)> {
+        const MAX_DISCOVER_PAGES: usize = 256;
+        let mut cursor = self.core.get_int(CURSOR).await?;
+        let mut log = if cursor == 0 { None } else { self.core.get(LOG).await? };
+        let mut head = cursor;
+        for _ in 0..MAX_DISCOVER_PAGES {
+            match self.transport.read(cursor, log.clone()).await? {
+                Page::Batches { log: Some(l), batches, more } => {
+                    if log.as_deref() != Some(l.as_str()) {
+                        // Switched to a different log; reset head to this log's batches.
+                        head = 0;
+                    }
+                    log = Some(l);
+                    let page_max = batches.iter().map(|(seq, _, _)| *seq).max();
+                    if let Some(m) = page_max {
+                        head = head.max(m);
+                        cursor = head;
+                    }
+                    if !more || page_max.is_none() {
+                        break;
+                    }
+                }
+                Page::Batches { log: None, .. } => return Err(Error::LogFull),
+                Page::Compacted { .. } => {
+                    if let Some(snap) = self.transport.snapshot().await? {
+                        log = Some(snap.log);
+                        cursor = snap.seq;
+                        head = snap.seq;
+                    } else {
+                        log = None;
+                        cursor = 0;
+                        head = 0;
+                    }
+                }
+            }
+        }
+        match log {
+            Some(l) if head > 0 => Ok((l, head)),
+            _ => Err(Error::LogFull),
+        }
+    }
+
+    /// Writes a fresh snapshot covering this device's trusted local state at
+    /// the remote head without decoding or accepting older untrusted/unreadable
+    /// batches (e.g. a pre-signing batch referencing an unbound legacy blob).
+    async fn append_and_snapshot_superseding(&self, run: &Run<'_>) -> Result<()> {
+        for _ in 0..3 {
+            let body = self.core.seal.seal(&engine::encode(&[], Map::new())?)?;
+            let (target_log, target_seq) = match self.transport.append(engine::new_key(), body).await {
+                Ok(appended) => (appended.log, appended.seq),
+                Err(Error::AppendPersistFailed { detail, .. }) => return Err(Error::Host(detail)),
+                Err(Error::LogFull) => self.discover_remote_head().await?,
+                Err(e) => return Err(e),
+            };
+            // Only advance local `(LOG, CURSOR)` AFTER the superseding snapshot
+            // actually lands, so a snapshot failure never skips unread history.
+            match self.write_snapshot_at(run, target_log.clone(), target_seq).await? {
+                SnapWritten::Written => {
+                    self.core
+                        .put(vec![(LOG, Some(target_log)), (CURSOR, Some(target_seq.to_string()))])
+                        .await?;
+                    return Ok(());
+                }
                 SnapWritten::AlreadyCovered => continue,
                 SnapWritten::Skipped => return Err(Error::Host("no snapshot written".into())),
             }
@@ -624,6 +749,14 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let Some(log) = core.get(LOG).await?.filter(|_| cursor > 0) else {
             return Ok(SnapWritten::Skipped);
         };
+        self.write_snapshot_at(run, log, cursor).await
+    }
+
+    async fn write_snapshot_at(&self, run: &Run<'_>, log: String, cursor: i64) -> Result<SnapWritten> {
+        let core = &self.core;
+        if cursor <= 0 {
+            return Ok(SnapWritten::Skipped);
+        }
         let created_at = now_ms();
         let Some((ops, bindings)) = core.snapshot_ops_bound(run).await? else {
             core.host.warn("Sync snapshot left: a record could not be read".into());

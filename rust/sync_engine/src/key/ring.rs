@@ -274,6 +274,11 @@ impl KeyRing {
         table.keys.get(id).map_or(0, |k| k.lookups.load(Ordering::SeqCst))
     }
 
+    #[cfg(test)]
+    pub(crate) fn recheck_gen(&self) -> u64 {
+        self.0.recheck_gen()
+    }
+
     /// The key files the backup password here does not open. Nothing syncs to
     /// their remotes meanwhile.
     pub fn mismatch(&self) -> watch::Receiver<BTreeSet<String>> {

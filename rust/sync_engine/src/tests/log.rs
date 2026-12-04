@@ -699,3 +699,105 @@ async fn compact_supersedes_unreadable_log_after_reset() {
     assert_eq!(joiner.host.value("k", "old"), None);
     assert!(joiner.host.lock().warnings.is_empty());
 }
+
+#[tokio::test]
+async fn compact_supersedes_full_multi_page_unreadable_log() {
+    struct SigningWrapper {
+        inner: Arc<MemLog>,
+        fail_next_snapshot: AtomicBool,
+    }
+    impl BlobStore for SigningWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn put_blob_signed(&self, name: String, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_blob(name, body).await?;
+            Ok(true)
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                Some(b) if b.holds(&body) => Ok(Some((body, false))),
+                _ => Err(Error::Untrusted(format!("{name}: unbound unsigned blob"))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SigningWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            if self.fail_next_snapshot.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient snapshot failure".into()));
+            }
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    {
+        let mut s = log.lock();
+        s.compact_after = 100;
+        s.full_after = Some(4);
+    }
+    // Pre-signing device writes an oversized record (creating an unbound
+    // unsigned blob batch) plus 3 more batches: 4 total across 2 pages
+    // (`MemLog::page == 3`), filling the log (`full_after = 4`).
+    let old_device = Device::new("pw");
+    let old_log = old_device.log(&log, &file).await;
+    old_device.host.edit("k", "big", Some(json!({ "blob": "x".repeat(70 << 10) })));
+    old_log.sync().await.unwrap();
+    for i in 1..=3 {
+        old_device.host.edit("k", &format!("old{i}"), Some(json!(format!("v{i}"))));
+        old_log.sync().await.unwrap();
+    }
+    assert_eq!(log.lock().batches.len(), 4);
+
+    // Signing device encounters `Error::Untrusted` on the unbound pre-signing
+    // blob, enters `append_and_snapshot_superseding`, hits `Error::LogFull`,
+    // and paginates across both pages to discover head == 4.
+    // First, verify a failing `put_snapshot` does NOT prematurely advance CURSOR.
+    let signed_transport = Arc::new(SigningWrapper { inner: log.clone(), fail_next_snapshot: AtomicBool::new(true) });
+    let fresh = Device::new("pw");
+    fresh.host.edit("k", "keep", Some(json!("v5")));
+    let fresh_key = fresh.key(&file).await.unwrap();
+    let fresh_log = LogSync::new(fresh.host.clone(), signed_transport.clone(), fresh_key);
+    assert!(fresh_log.compact().await.is_err());
+    assert!(
+        !fresh.host.lock().state.contains_key("log.cursor"),
+        "local cursor must not advance when superseding snapshot fails"
+    );
+
+    // Retry succeeds and lands the superseding snapshot covering the final page (seq 4).
+    fresh_log.compact().await.unwrap();
+    let (snap_seq, _) = log.lock().snapshot.clone().expect("superseding snapshot written");
+    assert_eq!(snap_seq, 4, "snapshot must cover the final page's head");
+    assert_eq!(fresh.host.lock().state.get("log.cursor").map(String::as_str), Some("4"));
+
+    // Joining device reads the superseding snapshot cleanly.
+    log.drop_covered();
+    let joiner = Device::new("pw");
+    joiner.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(joiner.host.value("k", "keep"), Some(json!("v5")));
+    assert_eq!(joiner.host.value("k", "big"), None);
+}

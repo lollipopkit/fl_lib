@@ -11,7 +11,7 @@ tokio::task_local! {
 
 /// The session a response's request was sent under.
 #[derive(Clone, Copy)]
-struct SentUnder(u64);
+pub(super) struct SentUnder(pub(super) u64);
 
 impl<S: Store> SyncClient<S> {
     fn effective_pin(&self) -> Result<Option<u64>, Error> {
@@ -176,8 +176,13 @@ impl<S: Store> SyncClient<S> {
     /// A bodiless `200` without the `ETag` every file answer carries: homebase
     /// refusing the session, or something in front of it (a captive portal, a
     /// proxy). Only homebase's own word, read from a body, signs out.
-    pub(super) async fn without_version(&self) -> Error {
-        match self.list().await {
+    pub(super) async fn without_version_for(&self, session: Option<u64>) -> Error {
+        if let Some(session) = session
+            && let Err(e) = self.same_session(session)
+        {
+            return e;
+        }
+        match self.under_session(session, self.list()).await {
             Err(e) => e,
             Ok(_) => Error::new(Kind::Unreachable, "an answer without its version"),
         }

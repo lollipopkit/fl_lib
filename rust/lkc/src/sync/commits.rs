@@ -188,14 +188,19 @@ impl<S: Store> SyncClient<S> {
         seq: i64,
         expected_digest: &[u8; 32],
     ) -> Result<DetachedReconcile, Error> {
+        let session = self.call_session()?;
         let mut digest = [0u8; 32];
         let mut found = None;
         let fetched = self
-            .fetch_with(&format!("{}/snapshot", self.app_path()?), Target::HashOnly(&mut digest), None, |response| {
-                found = answered_snapshot(response);
-            })
+            .under_session(
+                Some(session),
+                self.fetch_with(&format!("{}/snapshot", self.app_path()?), Target::HashOnly(&mut digest), None, |response| {
+                    found = answered_snapshot(response);
+                }),
+            )
             .await?;
         self.ensure_personal_gen(auth_gen)?;
+        self.same_session(session)?;
         match fetched {
             Fetched::Missing => Ok(DetachedReconcile::Gone),
             Fetched::Saved(_) => {
@@ -212,6 +217,7 @@ impl<S: Store> SyncClient<S> {
                     }
                     auth.verify_snapshot_digest(&self.app, &snap, &digest).await?;
                     self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)?;
                     return Ok(DetachedReconcile::Gone);
                 }
                 // Any log observed under `auth_gen` or recorded on this
@@ -221,6 +227,7 @@ impl<S: Store> SyncClient<S> {
                     .verify_snapshot_digest_for_detached(&self.app, &snap, &digest, &self.observer(auth_gen))
                     .await?;
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
                 if !recorded {
                     return Ok(DetachedReconcile::Conflicted);
                 }

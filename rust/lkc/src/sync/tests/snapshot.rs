@@ -318,9 +318,15 @@ async fn snapshot_reconcile_save_failure_keeps_entry_retryable_across_log_mismat
     assert_eq!(err.committed, Some(Committed::Snapshot { etag: "snap-a2".into(), seq: 5, log: None }));
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
 
-    // 2. 410 identifies a2 -> retains entry as Unknown and flushes step 1 (`PersonalAuth` still reports a1).
-    let compacted = sync.read_log(1, Some("a1"), None).await.unwrap();
+    // 2. 410 is an unauthenticated compaction hint: it reports `verified = false`
+    //    and leaves `observed_log` untouched until a verified follow-up observes `a2`.
+    let (compacted, verified) = sync.read_log_checked(1, Some("a1"), None).await.unwrap();
     assert_eq!(compacted, LogRead::Compacted { log: Some("a2".into()), snapshot_seq: 5 });
+    assert!(!verified);
+    let auth_gen = sync.personal_generation();
+    let ticket = sync.observation_ticket(auth_gen);
+    assert!(sync.retain_log_commits(auth_gen, Some("a2"), ticket).unwrap());
+    auth.flush_pending_versions("serverbox", &sync.observer(auth_gen)).await.unwrap();
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("a1"));
 
     // 3. First retry reconciles `/snapshot`, confirms match, but step 2 fails saving a2.
@@ -431,11 +437,13 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
     assert_eq!(auth2.signed_log_id("serverbox").await.as_deref(), Some("a2"));
     assert!(sync.pending_commits.lock().unwrap().batches.contains_key(&batch_key));
 
-    // 5. When `observed_log` is `Some("a2")` (from 410) while `PersonalAuth.signed_log_ids` is still
+    // 5. When `observed_log` is `Some("a2")` while `PersonalAuth.signed_log_ids` is still
     //    `None`, flushing with conflicting `log = Some("a1")` MUST NOT bind `PersonalAuth` to `"a1"`.
     let auth3 = Arc::new(PersonalAuth::new(key.clone(), PersonalVersions::default(), TestKeeper::new()));
     sync.set_personal(Some(auth3.clone()));
-    let _ = sync.read_log(0, None, None).await.unwrap(); // 410 Sync-Log: a2 -> sets observed_log = Some("a2")
+    let auth3_gen = sync.personal_generation();
+    let ticket3 = sync.observation_ticket(auth3_gen);
+    assert!(sync.retain_log_commits(auth3_gen, Some("a2"), ticket3).unwrap());
     assert!(!sync.flush_committed_snapshot("u1", Some("a1"), 5).await.unwrap());
     assert_eq!(auth3.signed_log_id("serverbox").await, None, "conflicting flush must not pollute signed_log_ids");
     assert!(sync.flush_committed_snapshot("u1", Some("a2"), 6).await.unwrap());
@@ -468,7 +476,7 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
     //    `reconcile_detached_snapshot` (for `"a1"`) MUST NOT leave `PersonalAuth` bound to `"a1"`!
     *served.lock().unwrap() = Some(("a1".into(), 5, true));
     struct RaceOnSaveKeeper {
-        sync: Arc<SyncClient<Kept>>,
+        sync: std::sync::Weak<SyncClient<Kept>>,
         raced: AtomicBool,
         saved: StdMutex<String>,
     }
@@ -476,19 +484,20 @@ async fn detached_snapshot_recovery_requires_signature_and_preserves_recorded_lo
         fn save(&self, json: String) -> crate::personal::BoxFuture<'_, Result<(), String>> {
             *self.saved.lock().unwrap() = json;
             let should_race = !self.raced.swap(true, Ordering::SeqCst);
-            let sync = self.sync.clone();
+            let sync = self.sync.upgrade();
             Box::pin(async move {
-                if should_race {
-                    // Simulate concurrent `read_log` 410 observing `"a2"` while `keeper.save` awaits!
+                if should_race && let Some(sync) = sync {
+                    // Simulate a concurrent verified observation of `"a2"` while `keeper.save` awaits.
                     let auth_gen = sync.personal_generation();
-                    { let ticket = sync.observation_ticket(auth_gen); sync.retain_log_commits(auth_gen, Some("a2"), ticket).unwrap() };
+                    let ticket = sync.observation_ticket(auth_gen);
+                    sync.retain_log_commits(auth_gen, Some("a2"), ticket).unwrap();
                 }
                 Ok(())
             })
         }
     }
     let race_keeper = Arc::new(RaceOnSaveKeeper {
-        sync: sync.clone(),
+        sync: Arc::downgrade(&sync),
         raced: AtomicBool::new(false),
         saved: StdMutex::new(String::new()),
     });
@@ -512,7 +521,7 @@ async fn snapshot_flush_yields_to_a_log_observed_while_its_binding_is_saved() {
     let (_fake, sync) = homebase(|_| Response::status(404)).await;
     /// Observes `b2` live during save number [race_at].
     struct RaceKeeper {
-        sync: Arc<SyncClient<Kept>>,
+        sync: std::sync::Weak<SyncClient<Kept>>,
         race_at: usize,
         saves: AtomicUsize,
         saved: StdMutex<Vec<String>>,
@@ -520,15 +529,19 @@ async fn snapshot_flush_yields_to_a_log_observed_while_its_binding_is_saved() {
     impl crate::personal::VersionKeeper for RaceKeeper {
         fn save(&self, json: String) -> crate::personal::BoxFuture<'_, Result<(), String>> {
             self.saved.lock().unwrap().push(json);
-            if self.saves.fetch_add(1, Ordering::SeqCst) == self.race_at {
-                { let ticket = self.sync.observation_ticket(self.sync.personal_generation()); self.sync.retain_log_commits(self.sync.personal_generation(), Some("b2"), ticket).unwrap() };
+            if self.saves.fetch_add(1, Ordering::SeqCst) == self.race_at
+                && let Some(sync) = self.sync.upgrade()
+            {
+                let auth_gen = sync.personal_generation();
+                let ticket = sync.observation_ticket(auth_gen);
+                sync.retain_log_commits(auth_gen, Some("b2"), ticket).unwrap();
             }
             Box::pin(async { Ok(()) })
         }
     }
     // Save 0 persists the signed-snapshot marker, save 1 the binding to `a1`.
     for race_at in [0, 1, usize::MAX] {
-        let keeper = Arc::new(RaceKeeper { sync: sync.clone(), race_at, saves: Default::default(), saved: Default::default() });
+        let keeper = Arc::new(RaceKeeper { sync: Arc::downgrade(&sync), race_at, saves: Default::default(), saved: Default::default() });
         let auth = Arc::new(PersonalAuth::new(AccountKey::generate("u1"), Default::default(), keeper.clone()));
         sync.set_personal(Some(auth.clone()));
         let compatible = sync.flush_committed_snapshot("u1", Some("a1"), 5).await.unwrap();
@@ -586,12 +599,16 @@ async fn a_malformed_410_keeps_pending_commits() {
         assert_eq!(guard.observed_log, None, "{bad:?}");
     }
 
-    // A valid 410 naming a replaced log still invalidates its entries.
+    // A valid 410 is an unauthenticated compaction hint: it reports
+    // `verified = false` and must not discard pending recovery receipts or
+    // advance `observed_log` until a verified snapshot/page confirms `b2`.
     *snapshot_seq.lock().unwrap() = Some("7");
-    assert_eq!(sync.read_log(1, Some("a1"), None).await.unwrap(), LogRead::Compacted { log: Some("b2".into()), snapshot_seq: 7 });
+    let (read, verified) = sync.read_log_checked(1, Some("a1"), None).await.unwrap();
+    assert_eq!(read, LogRead::Compacted { log: Some("b2".into()), snapshot_seq: 7 });
+    assert!(!verified);
     let guard = sync.pending_commits.lock().unwrap();
-    assert!(!guard.batches.contains_key(&batch_key));
-    assert_eq!(guard.observed_log.as_deref(), Some("b2"));
+    assert!(guard.batches.contains_key(&batch_key));
+    assert_eq!(guard.observed_log, None);
 }
 
 #[tokio::test]
@@ -832,9 +849,9 @@ async fn a_delayed_append_answer_leaves_the_log_observed_since() {
 #[tokio::test]
 async fn a_delayed_snapshot_answer_leaves_the_log_observed_since() {
     let (_fake, sync, auth) = observed_mid_write().await;
-    sync.put_snapshot_bytes("6f1c", 3, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("1a0a", 3, b"snap".to_vec()).await.unwrap();
     assert_eq!(sync.pending_commits.lock().unwrap().observed_log.as_deref(), Some("1a0b"));
-    assert_ne!(auth.signed_log_id("serverbox").await.as_deref(), Some("1a0a"), "log-b's binding is not replaced");
+    assert_eq!(auth.signed_log_id("serverbox").await, None, "log-b's observation leaves log-a unbound");
 }
 
 #[tokio::test]

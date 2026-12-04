@@ -162,6 +162,54 @@ final class LkcClient {
       _kCatalog,
       (d) => LkcCatalog.fromJson(_Tagged.of(d)!.data),
     );
+    user.addListener(_onUserChanged);
+  }
+
+  LkcSync? _sessionProbe;
+  BigInt? _userSession;
+  var _signInToken = 0;
+  int? _pendingSignInToken;
+  var _settingUser = false;
+
+  void _onUserChanged() {
+    if (_settingUser) return;
+    _pendingSignInToken = null;
+    _userSession = user.value == null ? null : sessionIdentity;
+  }
+
+  void _setUserForSession(LkcUser? u, BigInt? session, {int? clearSignInToken}) {
+    _settingUser = true;
+    try {
+      if (clearSignInToken != null && _pendingSignInToken == clearSignInToken) {
+        _pendingSignInToken = null;
+      }
+      _userSession = u == null ? null : session;
+      user.value = u;
+    } finally {
+      _settingUser = false;
+    }
+  }
+
+  BigInt? _sessionIdentityOf(LkcSession session) {
+    _sessionProbe ??= LkcSync(session: session, app: '_session');
+    return _sessionProbe!.sessionIdentity();
+  }
+
+  /// The active Rust session identity, or null when signed out or before restore.
+  BigInt? get sessionIdentity {
+    final session = _session;
+    if (session == null) return null;
+    return _sessionIdentityOf(session);
+  }
+
+  /// The session identity the current [user] profile was loaded for, or null
+  /// when signed out or while a sign-in is still loading the new profile.
+  BigInt? get userSessionIdentity => _pendingSignInToken != null ? null : _userSession;
+
+  /// Whether [uid] is bound to the currently active session.
+  bool isBoundUser(String uid) {
+    final cur = sessionIdentity;
+    return cur != null && user.value?.id == uid && userSessionIdentity == cur;
   }
 
   /// Per locale: the rows are worded in it.
@@ -224,7 +272,12 @@ final class LkcClient {
     // Kept by no build that reads it: a homebase token of the hand-off
     // sign-in (TODO: rm once no such build is around), or a half-written one.
     if (saved != null && !session.signedIn()) await _saveSession(null);
-    return _session = session;
+    _session = session;
+    _sessionProbe = LkcSync(session: session, app: '_session');
+    if (_pendingSignInToken == null && _userSession == null && user.value != null && session.signedIn()) {
+      _userSession = _sessionProbe!.sessionIdentity();
+    }
+    return session;
   }
 
   /// Written for [LkcSession], which sends a refresh only once its mark is.
@@ -246,7 +299,7 @@ final class LkcClient {
   Future<LkcSync> sync(String app) => _syncs[app] ??= _ensureSession()
       .then((session) {
         final s = LkcSync(session: session, app: app);
-        if (_personalAuth case (final uid, final auth) when uid == user.value?.id) {
+        if (_personalAuth case (final uid, final auth) when isBoundUser(uid)) {
           s.setPersonalAuth(auth: auth);
         }
         _resolvedSyncs[app] = s;
@@ -357,13 +410,19 @@ final class LkcClient {
   Future<bool> ensurePersonalAuth(String app) async {
     final uid = user.value?.id;
     if (uid == null) return false;
+    await _ensureSession();
+    final sid = userSessionIdentity;
+    if (sid == null || !isBoundUser(uid)) return false;
     SyncKeyring.syncLkcAccount(uid);
     if (_personalAuth case (final id, final auth)) {
       if (id == uid) {
         final gen = _personalAuthGen;
         await _flushPendingAccountKeyPassphrase(uid);
         final s = await sync(app);
-        if (gen == _personalAuthGen && user.value?.id == uid && identical(_personalAuth?.$2, auth)) {
+        if (gen == _personalAuthGen &&
+            isBoundUser(uid) &&
+            sessionIdentity == sid &&
+            identical(_personalAuth?.$2, auth)) {
           s.setPersonalAuth(auth: auth);
           return true;
         }
@@ -378,7 +437,7 @@ final class LkcClient {
       job = pending.$2;
     } else {
       late final Future<bool> created;
-      created = _openPersonalAuth(uid, app).whenComplete(() {
+      created = _openPersonalAuth(uid, app, sid).whenComplete(() {
         if (identical(_personalAuthPending?.$2, created)) {
           _personalAuthPending = null;
         }
@@ -387,14 +446,17 @@ final class LkcClient {
       job = created;
     }
     final ready = await job;
-    if (!ready || user.value?.id != uid) return false;
+    if (!ready || !isBoundUser(uid) || sessionIdentity != sid) return false;
     final current = _personalAuth;
     if (current == null || current.$1 != uid) return false;
     final auth = current.$2;
     final gen = _personalAuthGen;
     final s = await sync(app);
     // Re-check after awaiting `sync(app)` in case sign-out/switch occurred.
-    if (gen != _personalAuthGen || user.value?.id != uid || !identical(_personalAuth?.$2, auth)) {
+    if (gen != _personalAuthGen ||
+        !isBoundUser(uid) ||
+        sessionIdentity != sid ||
+        !identical(_personalAuth?.$2, auth)) {
       return false;
     }
     s.setPersonalAuth(auth: auth);
@@ -404,9 +466,9 @@ final class LkcClient {
     return true;
   }
 
-  Future<bool> _openPersonalAuth(String uid, String app) async {
+  Future<bool> _openPersonalAuth(String uid, String app, BigInt sid) async {
     final gen = _personalAuthGen;
-    bool stillValid() => gen == _personalAuthGen && user.value?.id == uid;
+    bool stillValid() => gen == _personalAuthGen && isBoundUser(uid) && sessionIdentity == sid;
 
     // Flush any deferred passphrase change on `lkc/identity.age` when online.
     await _flushPendingAccountKeyPassphrase(uid);
@@ -467,6 +529,9 @@ final class LkcClient {
   }
 
   final List<({String uid, String candidate, String stageId})> _pendingExternalCommits = [];
+
+  @visibleForTesting
+  List<String> get debugPendingExternalStageIds => [for (final e in _pendingExternalCommits) e.stageId];
 
   Future<void> _settleExternalCommit(String uid, String candidate, {String? currentStageId}) async {
     final canonical = SyncKeyring.normalizeSecretKey(candidate) ?? candidate;
@@ -843,8 +908,12 @@ final class LkcClient {
     return tracked;
   }
 
+  static const _pendingPassphraseVersion = 1;
+  static const _pendingPassphraseKeys = {'v', 'sources', 'from', 'target'};
+
   /// Reads persisted pending passphrase recovery state (`sources` + `target`),
-  /// accepting both the JSON format and the legacy plain-string source format.
+  /// accepting both the structured JSON format and the legacy plain-string
+  /// source format (including passphrases that happen to be arbitrary JSON).
   static Future<({List<String> sources, String? target})?> _readPendingPassphrase(
     SecureProp prop,
   ) async {
@@ -853,24 +922,31 @@ final class LkcClient {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
-        final sources = <String>[];
-        final rawSources = decoded['sources'];
-        if (rawSources is List) {
-          for (final item in rawSources) {
-            if (item is String && item.isNotEmpty && !sources.contains(item)) {
-              sources.add(item);
+        final hasMarker = decoded['v'] == _pendingPassphraseVersion;
+        final isKnownLegacyShape =
+            decoded.isNotEmpty &&
+            decoded.keys.every(_pendingPassphraseKeys.contains) &&
+            (decoded['sources'] is List || decoded['from'] is String || decoded['target'] is String);
+        if (hasMarker || isKnownLegacyShape) {
+          final sources = <String>[];
+          final rawSources = decoded['sources'];
+          if (rawSources is List) {
+            for (final item in rawSources) {
+              if (item is String && item.isNotEmpty && !sources.contains(item)) {
+                sources.add(item);
+              }
             }
           }
+          final from = decoded['from'];
+          if (from is String && from.isNotEmpty && !sources.contains(from)) {
+            sources.insert(0, from);
+          }
+          final rawTarget = decoded['target'];
+          final target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
+          // A structured record, whatever it holds: never its JSON text taken for a passphrase.
+          if (sources.isEmpty && target == null) return null;
+          return (sources: sources, target: target);
         }
-        final from = decoded['from'];
-        if (from is String && from.isNotEmpty && !sources.contains(from)) {
-          sources.insert(0, from);
-        }
-        final rawTarget = decoded['target'];
-        final target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
-        // A record, whatever it holds: never its text taken for a passphrase.
-        if (sources.isEmpty && target == null) return null;
-        return (sources: sources, target: target);
       }
     } on FormatException {
       // TODO: remove with the legacy plain-string record (only the source
@@ -885,6 +961,7 @@ final class LkcClient {
     String? target,
   }) => prop.write(
     jsonEncode({
+      'v': _pendingPassphraseVersion,
       'sources': sources,
       if (target != null && target.isNotEmpty) 'target': target,
     }),
@@ -963,7 +1040,7 @@ final class LkcClient {
     try {
       await _ensureSession();
     } catch (_) {}
-    bool sameAccount() => signedIn && user.value?.id == uid;
+    bool sameAccount() => signedIn && isBoundUser(uid);
     if (!sameAccount()) return;
     final pendingProp = _pendingAccountKeyPwdProp(uid);
     final record = await _readPendingPassphrase(pendingProp);
@@ -1068,11 +1145,14 @@ final class LkcClient {
   Future<LkcTeams> teams() async {
     final id = user.value?.id;
     if (id == null) throw StateError('LK Cloud: not signed in');
+    if (_session != null && !isBoundUser(id)) {
+      throw StateError('LK Cloud: not signed in');
+    }
     if (_teams case (final cachedId, final job)) {
       if (cachedId == id) {
         // Made under a session since ended (signed in again): made anew.
         final made = await job;
-        if (made.current()) return made;
+        if (made.current() && isBoundUser(id)) return made;
         if (identical(_teams?.$2, job)) _teams = null;
         return teams();
       }
@@ -1081,7 +1161,7 @@ final class LkcClient {
     late final Future<LkcTeams> created;
     created = _ensureSession()
         .then((session) {
-          if (user.value?.id != id) throw StateError('LK Cloud: not signed in');
+          if (!isBoundUser(id)) throw StateError('LK Cloud: not signed in');
           return LkcTeams(session: session, userId: id);
         })
         .catchError((Object e, StackTrace s) {
@@ -1103,11 +1183,19 @@ final class LkcClient {
     }
     final session = await _ensureSession();
     if (!session.signedIn()) return _signedOut();
-    // The account as last read, until homebase says it again.
-    user.value ??= _cached(
-      _kUser,
-      (d) => LkcUser.fromJson(d as Map<String, dynamic>),
-    );
+    final initSession = _sessionIdentityOf(session);
+    // The account as last read, until homebase says it again — never bind an
+    // old cached user over a concurrent sign-in or an already-bound session.
+    if (_pendingSignInToken == null && _userSession == null) {
+      final cachedUser = user.value ??
+          _cached(
+            _kUser,
+            (d) => LkcUser.fromJson(d as Map<String, dynamic>),
+          );
+      if (cachedUser != null) {
+        _setUserForSession(cachedUser, initSession);
+      }
+    }
     entitlements.value ??= _cached(
       _kEntitlements,
       (d) => _list(d, LkcEntitlement.fromJson),
@@ -1115,7 +1203,11 @@ final class LkcClient {
     try {
       await refresh();
     } on LkcException catch (e) {
-      if (e.isPerm) await forget('homebase refused the account: ${e.message}');
+      // Only forget if this session is still the one `init` started with; a
+      // concurrent `signIn` may have replaced it meanwhile.
+      if (e.isPerm && initSession != null && _sessionIdentityOf(session) == initSession) {
+        await forget('homebase refused the account: ${e.message}');
+      }
       rethrow;
     }
   }
@@ -1136,11 +1228,18 @@ final class LkcClient {
         DateTime.now().difference(at) < const Duration(minutes: 1);
   }
 
-  Future<LkcUser> _refreshUser() async {
+  Future<LkcUser> _refreshUser({int? signInToken}) async {
+    final session = await _ensureSession();
+    final reqSession = _sessionIdentityOf(session);
     final data = await _call('GET', '/auth/user');
     final u = LkcUser.fromJson(data as Map<String, dynamic>);
+    if (reqSession == null ||
+        _sessionIdentityOf(session) != reqSession ||
+        (signInToken != null ? _pendingSignInToken != signInToken : _pendingSignInToken != null)) {
+      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    }
     SyncKeyring.syncLkcAccount(u.id);
-    user.value = u;
+    _setUserForSession(u, reqSession, clearSignInToken: signInToken);
     cache.write(_kUser, data);
     return u;
   }
@@ -1151,23 +1250,53 @@ final class LkcClient {
     final tokens = await _idp.signIn();
     if (tokens == null) return null;
     final session = await _ensureSession();
+    // Unbind any previous profile before the new session is installed so sync
+    // calls cannot pair the old account ID with the new session during refresh.
+    final signInToken = ++_signInToken;
+    final prevUser = user.value;
+    final prevUserSession = _userSession;
+    _pendingSignInToken = signInToken;
+    _userSession = null;
     try {
       await session.signIn(
         access: tokens.access,
         refresh: tokens.refresh,
         expiresAtMs: tokens.expiresAt.millisecondsSinceEpoch,
       );
-    } on LkcError catch (e) {
-      throw LkcException(message: e.detail);
+    } catch (e) {
+      if (_pendingSignInToken == signInToken) {
+        _pendingSignInToken = null;
+        if (prevUser != null &&
+            user.value?.id == prevUser.id &&
+            prevUserSession != null &&
+            _sessionIdentityOf(session) == prevUserSession) {
+          _userSession = prevUserSession;
+        }
+      }
+      if (e is LkcError) throw LkcException(message: e.detail);
+      rethrow;
     }
+    final installedSession = _sessionIdentityOf(session);
+    // Drop the previous account's team/signing handles immediately once the
+    // new session is installed, before `/auth/user` resolves the new profile.
+    _teams = null;
+    _detachPersonalAuth();
     try {
-      final u = await _refreshUser();
-      user.value = u;
+      final u = await _refreshUser(signInToken: signInToken);
       await refreshEntitlements();
       return u;
     } catch (_) {
-      // Nobody to show for it: let the tokens go rather than keep them.
-      if (user.value == null) await session.signOut(why: 'the account could not be read after signing in');
+      if (_pendingSignInToken == signInToken) {
+        _pendingSignInToken = null;
+      }
+      // Drop the tokens only if this sign-in's installed session is still the
+      // active unbound session (never tear down a newer concurrent sign-in).
+      if (installedSession != null &&
+          _sessionIdentityOf(session) == installedSession &&
+          _userSession != installedSession) {
+        _clear();
+        await session.signOut(why: 'the account could not be read after signing in');
+      }
       rethrow;
     }
   }
@@ -1218,7 +1347,7 @@ final class LkcClient {
     SyncKeyring.syncLkcAccount(null);
     _refreshedAt = null;
     usage.value = null;
-    user.value = null;
+    _setUserForSession(null, null);
     entitlements.value = null;
     cache
       ..remove(_kUser)
@@ -1245,7 +1374,7 @@ final class LkcClient {
 
   Future<void> updateUser({String? name, String? avatar}) async {
     await _call('POST', '/auth/user', body: {'name': ?name, 'avatar': ?avatar});
-    user.value = await _refreshUser();
+    await _refreshUser();
   }
 
   /// Whether the user has a subscription only its app store can cancel. Ask

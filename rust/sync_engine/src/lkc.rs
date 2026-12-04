@@ -2,7 +2,6 @@
 //! file, `identity.age`, written only if unchanged ([KeyFile]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use fl_lkc::Store;
 use fl_lkc::sync::{Committed, Condition, Error as LkcError, Kind, LogRead, SyncClient};
@@ -69,26 +68,14 @@ impl<S: Store> BlobStore for LkcLog<S> {
     }
 
     async fn put_blob_signed(&self, name: String, body: Vec<u8>) -> Result<bool> {
-        let (res, signed) = self.on(self.client.upload_blob_bytes_checked(&name, body.clone())).await;
+        let (res, signed) = self.on(self.client.upload_blob_bytes_checked(&name, body)).await;
         match res {
             Ok(_) => Ok(signed),
-            Err(e) if e.kind == Kind::Changed => {
-                // Probes only whether the blob there is signed: an unsigned one
-                // is bound by the caller against its decoded content, one seen
-                // signed before is refused by the verification.
-                let differs = AtomicBool::new(false);
-                let same = |b: &[u8]| {
-                    let same = b == body.as_slice();
-                    differs.store(!same, Ordering::Relaxed);
-                    same
-                };
-                match self.get_blob_verified(name.clone(), Some(RetainedBinding::Content(&same))).await {
-                    Ok(None) => Err(Error::Untrusted(format!("{name}: server answered 412 for missing blob"))),
-                    Ok(Some((_, signed_there))) => Ok(signed_there),
-                    Err(Error::Untrusted(_)) if differs.load(Ordering::Relaxed) => Ok(false),
-                    Err(e) => Err(e),
-                }
-            }
+            // A 412 means another blob already exists at `name`; return `false`
+            // so the caller fetches and verifies both signature and decrypted
+            // content before reusing `name` (never silently aliasing another
+            // record that happened to share the same stamp).
+            Err(e) if e.kind == Kind::Changed => Ok(false),
             Err(e) => Err(remote(e)),
         }
     }

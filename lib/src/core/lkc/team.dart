@@ -52,23 +52,41 @@ final class LkcTeamAccount {
   /// [LkcTeamError] of [LkcTeamErrorKind.wrongPassphrase] when it does not
   /// open it. Also after [LkcTeamErrorKind.accountKeyReplaced]. Teams whose
   /// rewrap failed are in [LkcTeamKeys.rewrapTeams]' answer, run again later.
+  static final _trustLocks = <String, Future<void>>{};
+  static final _trustGens = <String, int>{};
+
+  static Future<T> _serialTrust<T>(String uid, Future<T> Function() f) {
+    final prev = _trustLocks[uid] ?? Future<void>.value();
+    final run = prev.then((_) => f(), onError: (_) => f());
+    late final Future<void> tracked;
+    tracked = run.then((_) {}, onError: (_) {}).whenComplete(() {
+      if (identical(_trustLocks[uid], tracked)) {
+        _trustLocks.remove(uid);
+      }
+    });
+    _trustLocks[uid] = tracked;
+    return run;
+  }
+
   Future<(LkcTeamKeys, List<LkcTeamFailure>)> unlock(String passphrase) async {
     final teams = await _serial(() async {
       final uid = _account;
-      final secretKey = await _secretKey();
-      final upgraded = await LkcClient.isAccountKey2fa(uid);
+      // Register creation before the first await so a concurrent passphrase
+      // flush keeps its pending record until this flow settles.
+      final (t, key) = await LkcAccountKeyStore.creating(uid, () async {
+        final secretKey = await _secretKey();
+        final upgraded = await LkcClient.isAccountKey2fa(uid);
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        final t = await client.teams();
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        final opened = await t.accountKey(passphrase: passphrase, secretKey: secretKey, allowLegacy: !upgraded);
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);
+        final key = opened.key();
+        await _put(uid, key);
+        return (t, key);
+      });
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      final t = await client.teams();
-      if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      // Made now if no device has: a passphrase record stays meanwhile.
-      final opened = await LkcAccountKeyStore.creating(
-        uid,
-        () => t.accountKey(passphrase: passphrase, secretKey: secretKey, allowLegacy: !upgraded),
-      );
-      if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);
-      final key = opened.key();
-      await _put(uid, key);
       await client.updatePersonalAuthKey(key);
       return _opened(key, teams: t);
     });
@@ -81,19 +99,23 @@ final class LkcTeamAccount {
   Future<(LkcTeamKeys, List<LkcTeamFailure>)> rotate(String passphrase) async {
     final teams = await _serial(() async {
       final uid = _account;
-      final secretKey = await _secretKey();
-      final upgraded = await LkcClient.isAccountKey2fa(uid);
+      final (t, key) = await LkcAccountKeyStore.creating(uid, () async {
+        final secretKey = await _secretKey();
+        final upgraded = await LkcClient.isAccountKey2fa(uid);
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        final t = await client.teams();
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        final key = await t.rotateAccountKey(
+          passphrase: passphrase,
+          secretKey: secretKey,
+          allowLegacy: !upgraded,
+        );
+        if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
+        if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
+        await _put(uid, key);
+        return (t, key);
+      });
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      final t = await client.teams();
-      if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      final key = await t.rotateAccountKey(
-        passphrase: passphrase,
-        secretKey: secretKey,
-        allowLegacy: !upgraded,
-      );
-      if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
-      if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
-      await _put(uid, key);
       await client.updatePersonalAuthKey(key);
       return _opened(key, teams: t);
     });
@@ -121,30 +143,47 @@ final class LkcTeamAccount {
     final uid = key.userId();
     if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
     if (_open case (final account, final cachedTeams, final open)
-        when account == uid && cachedTeams.current()) {
+        when account == uid && cachedTeams.current() && client.isBoundUser(uid)) {
       final updated = open.withKey(key: key);
       _open = (account, cachedTeams, updated);
       return updated;
     }
     final activeTeams = teams != null && teams.current() ? teams : await client.teams();
-    if (client.user.value?.id != uid || !activeTeams.current()) {
+    if (!client.isBoundUser(uid) || !activeTeams.current()) {
       throw StateError('LK Cloud: account changed');
     }
     // Kept under the account the key is of, whoever is signed in later.
+    // Serialize trust reads and writes per account and fence stale sessions/handles
+    // with a monotonic generation so an older snapshot can never roll back newer trust.
     final trustProp = SecureProp('lkcTeamTrust.$uid', storage: SecureStore.synced);
+    final (trustGen, initialTrust) = await _serialTrust(uid, () async {
+      if (!client.isBoundUser(uid) || !activeTeams.current()) {
+        throw StateError('LK Cloud: account changed');
+      }
+      final existing = await trustProp.read() ?? '';
+      if (!client.isBoundUser(uid) || !activeTeams.current()) {
+        throw StateError('LK Cloud: account changed');
+      }
+      final gen = (_trustGens[uid] ?? 0) + 1;
+      _trustGens[uid] = gen;
+      return (gen, existing);
+    });
     final opened = await activeTeams.open(
       key: key,
-      trust: await trustProp.read() ?? '',
-      save: (json) async {
+      trust: initialTrust,
+      save: (json) => _serialTrust(uid, () async {
+        if (_trustGens[uid] != trustGen || !client.isBoundUser(uid) || !activeTeams.current()) {
+          return false;
+        }
         try {
           await trustProp.write(json);
           return true;
         } catch (_) {
           return false;
         }
-      },
+      }),
     );
-    if (client.user.value?.id != uid || !activeTeams.current()) {
+    if (_trustGens[uid] != trustGen || !client.isBoundUser(uid) || !activeTeams.current()) {
       throw StateError('LK Cloud: account changed');
     }
     _open = (uid, activeTeams, opened);

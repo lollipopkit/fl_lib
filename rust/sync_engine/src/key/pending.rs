@@ -308,10 +308,10 @@ impl RingInner {
             let same_store = i.store.as_deref().is_none_or(|s| s == read.store);
             !(same_store && st.over_by(id, i, read.began, read.settles.window))
         });
-        st.keep_since(id, &intents);
         if WriteIntent::put_all(&mut all, id, &intents) || removed_pwd {
             self.secrets.set_pending(all).await?;
         }
+        st.keep_since(id, &intents);
         if let Some(tested) = tested
             && let Some(list) = st.notified.get_mut(id)
         {
@@ -365,9 +365,10 @@ impl RingInner {
             return Ok(());
         };
         intents.remove(at);
-        st.keep_since(id, &intents);
         WriteIntent::put_all(&mut all, id, &intents);
-        self.secrets.set_pending(all).await
+        self.secrets.set_pending(all).await?;
+        st.keep_since(id, &intents);
+        Ok(())
     }
 
     /// Settles `pending[id]` for the remote [settled] verified at its epoch
@@ -387,15 +388,22 @@ impl RingInner {
     ) -> Result<()> {
         let Settled { epoch: settled_epoch, pwd: settled_pwd, store: settled_store, read, settles } = settled;
         let floor = self.secrets.epochs().await?.get(id).copied();
+        let stale_epoch = floor.is_some_and(|f| settled_epoch < f);
         let mut all = self.secrets.pending().await?;
         let current = self.secrets.password().await?;
         let notified = st.notified.get(id).is_some_and(|v| v.iter().any(|p| p == settled_pwd));
-        let next = match current.as_deref().filter(|p| !p.is_empty()) {
-            Some(cur) if cur != settled_pwd => Some(settled_pwd.to_string()),
-            _ if notified || (preserve_same_pending && all.get(id).map(String::as_str) == Some(settled_pwd)) => {
-                Some(settled_pwd.to_string())
+        let next = if stale_epoch {
+            // A higher epoch has already settled: never overwrite its pending
+            // credential with an older epoch's password.
+            all.get(id).cloned()
+        } else {
+            match current.as_deref().filter(|p| !p.is_empty()) {
+                Some(cur) if cur != settled_pwd => Some(settled_pwd.to_string()),
+                _ if notified || (preserve_same_pending && all.get(id).map(String::as_str) == Some(settled_pwd)) => {
+                    Some(settled_pwd.to_string())
+                }
+                _ => None,
             }
-            _ => None,
         };
         let mut intents = WriteIntent::all_of(&all, id);
         intents.retain(|i| {
@@ -407,9 +415,8 @@ impl RingInner {
             !(same_store && i.is(settled_epoch, settled_pwd))
                 && !(same_store && settles.ordered && i.epoch == settled_epoch)
                 && floor.is_none_or(|f| i.epoch >= f)
-                && read.is_none_or(|began| !(same_store && st.over_by(id, i, began, settles.window)))
+                && (stale_epoch || read.is_none_or(|began| !(same_store && st.over_by(id, i, began, settles.window))))
         });
-        st.keep_since(id, &intents);
         let removed_intent = WriteIntent::put_all(&mut all, id, &intents);
         let pwd_changed = all.get(id) != next.as_ref();
         if removed_intent || pwd_changed {
@@ -419,17 +426,20 @@ impl RingInner {
             };
             self.secrets.set_pending(all).await?;
         }
-        match next {
-            Some(_) => {
-                if let Some(list) = st.notified.get_mut(id) {
-                    list.retain(|p| p == settled_pwd);
-                    if list.is_empty() {
-                        st.notified.remove(id);
+        st.keep_since(id, &intents);
+        if !stale_epoch {
+            match next {
+                Some(_) => {
+                    if let Some(list) = st.notified.get_mut(id) {
+                        list.retain(|p| p == settled_pwd);
+                        if list.is_empty() {
+                            st.notified.remove(id);
+                        }
                     }
                 }
-            }
-            None => {
-                st.notified.remove(id);
+                None => {
+                    st.notified.remove(id);
+                }
             }
         }
         Ok(())
@@ -437,11 +447,11 @@ impl RingInner {
 
     /// Records that [id]'s remote key file committed at [epoch] sealed under
     /// `(committed_pwd, sk)`, persisting the 2FA epoch and reconciling
-    /// `pending[id]` + clearing the pre-CAS write intent only once both are
-    /// durable, without losing a concurrent `password_changed`.
+    /// `pending[id]` + clearing the pre-CAS write intent atomically under
+    /// `pending_lock`, without losing a concurrent `password_changed`.
     pub(super) async fn record_committed_write(&self, id: &str, expected_forget_gen: u64, epoch: i64, committed_pwd: &str, store: &str, settles: Settles) -> Result<()> {
-        self.set_epoch_2fa(id, expected_forget_gen, epoch).await?;
         let mut st = self.pending_lock.lock().await;
+        self.set_epoch_2fa(id, expected_forget_gen, epoch).await?;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
         let settled = Settled { epoch, pwd: committed_pwd, store, read: None, settles };
         self.reconcile_pending_locked(&mut st, id, settled, true).await
@@ -463,6 +473,11 @@ impl RingInner {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
         if !current() {
+            return Ok(false);
+        }
+        if let Some(floor) = self.secrets.epochs().await?.get(id).copied()
+            && seen.epoch < floor
+        {
             return Ok(false);
         }
         let settled = Settled {

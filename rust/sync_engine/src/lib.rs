@@ -35,7 +35,7 @@ mod tests;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Error {
     /// The host could not do what was asked; its words.
     Host(String),
@@ -84,6 +84,39 @@ pub enum Error {
     /// watermark persistence failed ([detail]); the key engine reconciles the
     /// committed write and retries watermark flush without resending the PUT.
     KeyFilePersistFailed { version: String, sync_version: Option<i64>, detail: String },
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Host(e) => f.debug_tuple("Host").field(e).finish(),
+            Error::Remote(e) => f.debug_tuple("Remote").field(e).finish(),
+            Error::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
+            Error::LogFull => f.write_str("LogFull"),
+            Error::TooNew(v) => f.debug_tuple("TooNew").field(v).finish(),
+            Error::Unreadable(e) => f.debug_tuple("Unreadable").field(e).finish(),
+            Error::PasswordMismatch(id) => f.debug_tuple("PasswordMismatch").field(id).finish(),
+            Error::KeyNotHere(id) => f.debug_tuple("KeyNotHere").field(id).finish(),
+            Error::PasswordMissing => f.write_str("PasswordMissing"),
+            Error::SecretKeyMissing => f.write_str("SecretKeyMissing"),
+            Error::SecretKeyChanged(_) => f.write_str("SecretKeyChanged(<redacted>)"),
+            Error::Untrusted(e) => f.debug_tuple("Untrusted").field(e).finish(),
+            Error::SignedOut => f.write_str("SignedOut"),
+            Error::Pending(e) => f.debug_tuple("Pending").field(e).finish(),
+            Error::AppendPersistFailed { appended, detail } => {
+                f.debug_struct("AppendPersistFailed").field("appended", appended).field("detail", detail).finish()
+            }
+            Error::SnapshotPersistFailed { log, seq, detail } => {
+                f.debug_struct("SnapshotPersistFailed").field("log", log).field("seq", seq).field("detail", detail).finish()
+            }
+            Error::KeyFilePersistFailed { version, sync_version, detail } => f
+                .debug_struct("KeyFilePersistFailed")
+                .field("version", version)
+                .field("sync_version", sync_version)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
 }
 
 impl std::fmt::Display for Error {

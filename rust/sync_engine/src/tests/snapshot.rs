@@ -494,8 +494,8 @@ async fn engine_blob_hardening_unbound_legacy_lying_listing_and_local_refresh() 
         }
         async fn put_blob_signed(&self, name: String, body: Vec<u8>) -> Result<bool> {
             let mut map = self.blobs.lock().unwrap();
-            if let Some((_, actual, _)) = map.get(&name) {
-                return Ok(*actual);
+            if map.contains_key(&name) {
+                return Ok(false);
             }
             map.insert(name, (body, true, true));
             Ok(true)

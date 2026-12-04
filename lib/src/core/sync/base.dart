@@ -182,7 +182,7 @@ abstract class SyncIface<T extends Mergeable, I> {
       Loggers.app.warning('No remote storage available');
       return;
     }
-    final expectedIdentity = _currentSyncIdentity ?? rs.identity;
+    final expectedIdentity = identical(rs, _currentSyncStorage) ? (_currentSyncIdentity ?? rs.identity) : rs.identity;
     if (rs.identity != expectedIdentity) return;
 
     await saveToFile();

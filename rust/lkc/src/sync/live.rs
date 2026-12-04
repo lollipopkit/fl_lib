@@ -4,6 +4,10 @@ use super::*;
 
 /// Maximum bytes retained for a single SSE event frame (complete or incomplete).
 const MAX_SSE_FRAME: usize = 64 << 10;
+/// Minimum uptime before an SSE connection resets reconnect backoff.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+/// Optional UTF-8 BOM at the beginning of an SSE stream.
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 impl<S: Store> SyncClient<S> {
     /// What other devices write, as long as it is read: connected again after
@@ -24,7 +28,9 @@ impl<S: Store> SyncClient<S> {
             sync: Arc<SyncClient<S>>,
             session: Option<u64>,
             body: Option<Body>,
+            pending_chunk: Option<bytes::Bytes>,
             parser: SseParser,
+            connected_at: Option<tokio::time::Instant>,
             wait: Duration,
             /// Waited before the next connection, once [Event::Lost] is out.
             retry: Option<Duration>,
@@ -35,7 +41,9 @@ impl<S: Store> SyncClient<S> {
             sync: self,
             session,
             body: None,
+            pending_chunk: None,
             parser: SseParser::new(MAX_SSE_FRAME),
+            connected_at: None,
             wait: Duration::from_secs(1),
             retry: None,
         };
@@ -65,12 +73,24 @@ impl<S: Store> SyncClient<S> {
                     Ok(None) => {}
                     Err(()) => {
                         st.body = None;
+                        st.pending_chunk = None;
                         st.parser.clear();
+                        if st.connected_at.take().is_some_and(|t| t.elapsed() >= STABLE_CONNECTION) {
+                            st.wait = Duration::from_secs(1);
+                        }
                         let wait = st.wait;
                         st.wait = (st.wait * 2).min(MAX_BACKOFF);
                         st.retry = Some(wait);
                         return Some((Event::Lost("event frame exceeded size limit".to_string()), st));
                     }
+                }
+                if let Some(mut rem) = st.pending_chunk.take() {
+                    let consumed = st.parser.push_bounded(&rem);
+                    if consumed < rem.len() {
+                        rem = rem.slice(consumed..);
+                        st.pending_chunk = Some(rem);
+                    }
+                    continue;
                 }
                 let Some(body) = st.body.as_mut() else {
                     let connect = tokio::select! {
@@ -81,12 +101,14 @@ impl<S: Store> SyncClient<S> {
                     match connect {
                         Ok(body) => {
                             st.body = Some(body);
+                            st.pending_chunk = None;
                             st.parser.clear();
-                            st.wait = Duration::from_secs(1);
+                            st.connected_at = Some(tokio::time::Instant::now());
                             return Some((Event::Connected, st));
                         }
                         Err(e) if e.kind == Kind::SignedOut => return None,
                         Err(e) => {
+                            st.connected_at = None;
                             let wait = st.wait;
                             st.wait = (st.wait * 2).min(MAX_BACKOFF);
                             st.retry = Some(wait);
@@ -101,14 +123,23 @@ impl<S: Store> SyncClient<S> {
                 };
                 let lost = match next {
                     Some(Ok(chunk)) => {
-                        st.parser.push(&chunk);
+                        if !chunk.is_empty() {
+                            let consumed = st.parser.push_bounded(&chunk);
+                            if consumed < chunk.len() {
+                                st.pending_chunk = Some(chunk.slice(consumed..));
+                            }
+                        }
                         continue;
                     }
                     Some(Err(e)) => format!("the event stream failed: {e}"),
                     None => "the event stream ended".to_string(),
                 };
                 st.body = None;
+                st.pending_chunk = None;
                 st.parser.clear();
+                if st.connected_at.take().is_some_and(|t| t.elapsed() >= STABLE_CONNECTION) {
+                    st.wait = Duration::from_secs(1);
+                }
                 let wait = st.wait;
                 st.wait = (st.wait * 2).min(MAX_BACKOFF);
                 st.retry = Some(wait);
@@ -167,12 +198,16 @@ struct SseParser {
     /// consume one optional leading `\n` on the next chunk so a split CRLF does
     /// not leak into the following event or its frame-size budget.
     skip_leading_lf: bool,
+    /// Whether the optional leading UTF-8 BOM for this stream has been resolved.
+    bom_checked: bool,
+    bom_buf: [u8; 3],
+    bom_len: u8,
     max_frame: usize,
 }
 
 impl SseParser {
     fn new(max_frame: usize) -> Self {
-        Self { buffer: Vec::new(), scan_from: 0, skip_leading_lf: false, max_frame }
+        Self { buffer: Vec::new(), scan_from: 0, skip_leading_lf: false, bom_checked: false, bom_buf: [0; 3], bom_len: 0, max_frame }
     }
 
     fn clear(&mut self) {
@@ -183,16 +218,69 @@ impl SseParser {
         }
         self.scan_from = 0;
         self.skip_leading_lf = false;
+        self.bom_checked = false;
+        self.bom_len = 0;
     }
 
-    fn push(&mut self, mut bytes: &[u8]) {
-        if self.skip_leading_lf && !bytes.is_empty() {
-            self.skip_leading_lf = false;
-            if bytes[0] == b'\n' {
-                bytes = &bytes[1..];
+    /// Consumes a bounded prefix of [bytes] without buffering more than one
+    /// frame's budget (+ delimiter headroom) at a time, stripping one optional
+    /// leading UTF-8 BOM per stream. Returns the number of bytes consumed from
+    /// [bytes].
+    fn push_bounded(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let mut offset = 0;
+        if !self.bom_checked {
+            while offset < bytes.len() && (self.bom_len as usize) < UTF8_BOM.len() {
+                let b = bytes[offset];
+                if b == UTF8_BOM[self.bom_len as usize] {
+                    self.bom_buf[self.bom_len as usize] = b;
+                    self.bom_len += 1;
+                    offset += 1;
+                    if self.bom_len as usize == UTF8_BOM.len() {
+                        // Complete UTF-8 BOM consumed and dropped.
+                        self.bom_checked = true;
+                        self.bom_len = 0;
+                        break;
+                    }
+                } else {
+                    self.bom_checked = true;
+                    let prefix_len = self.bom_len as usize;
+                    self.bom_len = 0;
+                    self.buffer.extend_from_slice(&self.bom_buf[..prefix_len]);
+                    break;
+                }
+            }
+            if !self.bom_checked {
+                // Entire chunk matched a BOM prefix so far; wait for more bytes.
+                return offset;
             }
         }
-        self.buffer.extend_from_slice(bytes);
+        if offset < bytes.len() && self.skip_leading_lf {
+            self.skip_leading_lf = false;
+            if bytes[offset] == b'\n' {
+                offset += 1;
+            }
+        }
+        // Keep buffered bytes bounded to one frame plus max delimiter headroom
+        // (4 bytes for `\r\n\r\n` + 1 byte to trigger overflow detection).
+        let cap = self.max_frame.saturating_add(5);
+        let room = cap.saturating_sub(self.buffer.len());
+        let take = room.min(bytes.len() - offset);
+        self.buffer.extend_from_slice(&bytes[offset..offset + take]);
+        offset + take
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let n = self.push_bounded(bytes);
+            if n == 0 {
+                break;
+            }
+            bytes = &bytes[n..];
+        }
     }
 
     /// The next complete event in the buffer (its `data:` lines as JSON), taken
@@ -339,16 +427,44 @@ mod tests {
         assert_eq!(cr.take_event(), Ok(Some(serde_json::json!({"b": 3}))));
         assert!(cr.buffer.is_empty());
 
-        // Multiple small complete events in one buffer larger than cap remain valid
+        // Multiple small complete events in one chunk larger than cap remain valid
+        // when fed via `push_bounded`.
+        let mut multi_bytes = Vec::new();
+        for i in 0..10 {
+            multi_bytes.extend_from_slice(format!("data: {{\"n\":{i}}}\n\n").as_bytes());
+        }
+        assert!(multi_bytes.len() > 64);
         let mut multi = SseParser::new(64);
-        for i in 0..10 {
-            multi.push(format!("data: {{\"n\":{i}}}\n\n").as_bytes());
+        let mut rem = multi_bytes.as_slice();
+        let mut seen = Vec::new();
+        while !rem.is_empty() {
+            let n = multi.push_bounded(rem);
+            assert!(n > 0);
+            rem = &rem[n..];
+            while let Some(ev) = multi.take_event().unwrap() {
+                seen.push(ev);
+            }
         }
-        assert!(multi.buffer.len() > 64);
-        for i in 0..10 {
-            assert_eq!(multi.take_event(), Ok(Some(serde_json::json!({"n": i}))));
+        assert_eq!(seen.len(), 10);
+        for (i, ev) in seen.iter().enumerate() {
+            assert_eq!(ev, &serde_json::json!({"n": i}));
         }
-        assert_eq!(multi.take_event(), Ok(None));
+
+        // UTF-8 BOM split across chunks is stripped once at stream start.
+        let mut bom = SseParser::new(1024);
+        assert_eq!(bom.push_bounded(&[0xEF, 0xBB]), 2);
+        assert_eq!(bom.take_event(), Ok(None));
+        let bom_rest = b"\xBFdata: {\"bom\":true}\n\n";
+        assert_eq!(bom.push_bounded(bom_rest), bom_rest.len());
+        assert_eq!(bom.take_event(), Ok(Some(serde_json::json!({"bom": true}))));
+
+        // Oversized single chunk stops copying at bounded buffer size instead of
+        // allocating the whole chunk.
+        let mut bounded = SseParser::new(64);
+        let giant = vec![b'x'; 4096];
+        let consumed = bounded.push_bounded(&giant);
+        assert!(consumed <= 69);
+        assert_eq!(bounded.take_event(), Err(()));
 
         // Exact cap event followed by split \n | \n succeeds (same limit for complete & incomplete)
         let cap = 64;

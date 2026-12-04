@@ -8,6 +8,7 @@
 /// round trip and a skipped one costs the user an edit.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
@@ -39,12 +40,20 @@ final class _FakeRemote extends RemoteStorage<String> {
   /// Set by a test that models the same file behind a second configuration.
   var _uploads = 0;
 
+  /// Optional gate to pause [versionTag] so tests can verify listener joins
+  /// wait for the active drain to finish.
+  Completer<void>? blockVersionTag;
+
   @override
   Future<String?> versionTag(String relativePath) async {
     versionTagCalls++;
     _asking++;
     if (_asking > mostAsking) mostAsking = _asking;
-    await Future<void>.delayed(Duration.zero);
+    if (blockVersionTag case final gate?) {
+      await gate.future;
+    } else {
+      await Future<void>.delayed(Duration.zero);
+    }
     _asking--;
     final base = tag;
     return base == null ? null : '$base/$_uploads';
@@ -186,16 +195,27 @@ void main() {
 
   test('a sync asked for by what the starting one tells its listeners joins it', () async {
     remote.tag = 'etag-1';
+    final gate = Completer<void>();
+    remote.blockVersionTag = gate;
     final joined = <Future<void>>[];
+    var joinedDone = false;
     void listener() {
-      if (joined.isEmpty) joined.add(syncer.sync(throttleMilli: 0, rs: remote));
+      if (joined.isEmpty) {
+        final f = syncer.sync(throttleMilli: 0, rs: remote).then((_) => joinedDone = true);
+        joined.add(f);
+      }
     }
     syncer.lastFailure.value = 'before';
     syncer.lastFailure.addListener(listener);
     addTearDown(() => syncer.lastFailure.removeListener(listener));
-    await syncer.sync(throttleMilli: 0, rs: remote);
-    await Future.wait(joined);
+    final first = syncer.sync(throttleMilli: 0, rs: remote);
+    await pumpEventQueue();
     expect(joined, hasLength(1));
+    expect(joinedDone, isFalse, reason: 'listener sync waits for active drain');
+    gate.complete();
+    await first;
+    await Future.wait(joined);
+    expect(joinedDone, isTrue);
     expect(remote.mostAsking, 1, reason: 'one drain at a time');
   });
 

@@ -760,7 +760,7 @@ async fn a_failed_restore_keeps_the_handle_a_concurrent_lookup_took() {
     let made = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = started.notified() => {}
-            done = &mut restore.0 => panic!("the restore ended before its read: {done:?}"),
+            done = &mut restore.0 => panic!("the restore ended before its read: {:?}", done.map(|r| r.map(|_| "<key>"))),
         }
         // A creating lookup takes the same handle while the restore reads.
         let ring = d.ring.clone();
@@ -812,16 +812,33 @@ async fn a_failed_restore_leaves_no_handle_even_while_a_recheck_runs() {
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let gated = Arc::new(GatedFile { inner: file.clone(), started: started.clone(), release: release.clone() });
     let ring = d.ring.clone();
-    let restore = tokio::spawn(async move { ring.of(gated, false).await });
-    started.notified().await;
+    let mut restore = Aborting(tokio::spawn(async move { ring.of(gated, false).await }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut restore.0 => panic!("the restore ended before its read: {:?}", done.map(|r| r.map(|_| "<key>"))),
+        }
+    })
+    .await
+    .expect("restore enters read");
+    let before_gen = d.ring.recheck_gen();
     let ring = d.ring.clone();
-    let recheck = tokio::spawn(async move { ring.recheck().await });
-    tokio::task::yield_now().await;
+    let mut recheck = Aborting(tokio::spawn(async move { ring.recheck().await }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while d.ring.recheck_gen() == before_gen {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recheck advances generation and selects handles");
     release.notify_one();
-    assert!(matches!(restore.await.unwrap(), Err(Error::KeyNotHere(_))));
-    recheck.await.unwrap();
+    assert!(matches!((&mut restore.0).await.unwrap(), Err(Error::KeyNotHere(_))));
+    (&mut recheck.0).await.unwrap();
     assert!(file.file.lock().unwrap().is_none(), "nothing is put where only a restore looked");
     assert!(d.ring.mismatch().borrow().is_empty());
+    // Ensure the failed restore left no handle registered.
+    d.ring.password_changed(Some("old".into())).await.unwrap();
+    assert!(!d.secrets.pending.lock().unwrap().contains_key("account"), "no handle stays registered");
 }
 
 #[tokio::test]
@@ -854,16 +871,29 @@ async fn the_last_of_two_failed_restores_leaves_no_handle() {
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let gated = || Arc::new(GatedFile { inner: file.clone(), started: started.clone(), release: release.clone() });
     let (ring, first) = (d.ring.clone(), gated());
-    let first = tokio::spawn(async move { ring.of(first, false).await });
-    started.notified().await;
-    let (ring, second) = (d.ring.clone(), gated());
-    let second = tokio::spawn(async move { ring.of(second, false).await });
-    tokio::task::yield_now().await;
-    release.notify_one();
-    assert!(matches!(first.await.unwrap(), Err(Error::KeyNotHere(_))));
-    started.notified().await;
-    release.notify_one();
-    assert!(matches!(second.await.unwrap(), Err(Error::KeyNotHere(_))));
+    let mut first = Aborting(tokio::spawn(async move { ring.of(first, false).await }));
+    let mut second: Option<Aborting<_>> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut first.0 => panic!("first restore ended before read: {:?}", done.map(|r| r.map(|_| "<key>"))),
+        }
+        let (ring, second_file) = (d.ring.clone(), gated());
+        let second = second.insert(Aborting(tokio::spawn(async move { ring.of(second_file, false).await })));
+        while d.ring.lookups_of("account") < 2 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        assert!(matches!((&mut first.0).await.unwrap(), Err(Error::KeyNotHere(_))));
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut second.0 => panic!("second restore ended before read: {:?}", done.map(|r| r.map(|_| "<key>"))),
+        }
+        release.notify_one();
+        assert!(matches!((&mut second.0).await.unwrap(), Err(Error::KeyNotHere(_))));
+    })
+    .await
+    .expect("both failed restores complete");
     // Only a registered handle's remote takes a password change.
     d.ring.password_changed(Some("old".into())).await.unwrap();
     assert!(!d.secrets.pending.lock().unwrap().contains_key("account"), "no handle stays registered");
@@ -962,7 +992,7 @@ async fn a_restore_cancelled_mid_check_leaves_no_handle() {
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = started.notified() => {}
-            done = &mut restore.0 => panic!("the restore ended before its read: {done:?}"),
+            done = &mut restore.0 => panic!("the restore ended before its read: {:?}", done.map(|r| r.map(|_| "<key>"))),
         }
     })
     .await

@@ -61,16 +61,21 @@ impl PersonalVersions {
     /// separate write-once log blobs from ordinary mutable files.
     // TODO(migration): remove once v1 personal versions JSON is no longer present.
     fn take_legacy_file(&mut self, key: String, version: i64) {
-        if !self.files.contains_key(&key)
-            && let Some((app, name)) = key.split_once('/')
+        // Merge the per-file watermark first so a second pass from
+        // `signed_files` (with `version == 0`) sees the already-recorded higher
+        // version from `files` instead of misclassifying a mutable `op-<hex>.age`
+        // file as a write-once log blob.
+        let effective_version = {
+            let entry = self.files.entry(key.clone()).or_insert(0);
+            *entry = (*entry).max(version);
+            *entry
+        };
+        if let Some((app, name)) = key.split_once('/')
             && name.starts_with(LEGACY_BLOB_PREFIX)
-            && matches!(classify_legacy_op_file(name, version), LegacyOpKind::Blob)
+            && matches!(classify_legacy_op_file(name, effective_version), LegacyOpKind::Blob)
         {
             self.signed_blobs.insert(app.to_string());
-            return;
         }
-        let entry = self.files.entry(key).or_insert(0);
-        *entry = (*entry).max(version);
     }
 
     pub fn to_json(&self) -> String {

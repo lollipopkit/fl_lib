@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/secure.dart';
 import 'package:fl_lib/src/rust/api/team.dart';
@@ -56,12 +58,23 @@ abstract final class LkcAccountKeyStore {
     return run;
   }
 
+  static const _hiddenUnknown = '1';
+
+  static String _fingerprint(String text) => 'sha256:${sha256.convert(utf8.encode(text))}';
+
   /// The key of [uid] kept here; null when there is none or it cannot be
   /// read, which a key read from the file then replaces.
-  static Future<LkcAccountKey?> held(String uid) async {
-    if (await _hidden(uid).read(limited: false) != null) return null;
+  static Future<LkcAccountKey?> held(String uid) => _serial(uid, () => _heldUnlocked(uid));
+
+  static Future<LkcAccountKey?> _heldUnlocked(String uid) async {
+    final hidden = await _hidden(uid).read(limited: false);
+    if (hidden == _hiddenUnknown) return null;
     final text = await _prop(uid).read(limited: false);
     if (text == null || text.isEmpty) return null;
+    if (hidden != null) {
+      if (hidden == _fingerprint(text)) return null;
+      await _hidden(uid).write(null, limited: false);
+    }
     try {
       final key = LkcAccountKey.fromText(text: text);
       return key.userId() == uid ? key : null;
@@ -80,7 +93,7 @@ abstract final class LkcAccountKeyStore {
     required bool Function() stillValid,
     FutureOr<void> Function()? afterRead,
   }) => _serial(uid, () async {
-    final earlier = await held(uid);
+    final earlier = await _heldUnlocked(uid);
     await afterRead?.call();
     if (!stillValid()) return null;
     if (earlier != null && !key.follows(earlier: earlier)) return earlier;
@@ -107,6 +120,25 @@ abstract final class LkcAccountKeyStore {
   /// read), so one another device writes later is read.
   static Future<void> clearHere(String uid) => _serial(uid, () async {
     final stayed = await _prop(uid).removeHere();
-    await _hidden(uid).write(stayed ? '1' : null, limited: false);
+    if (!stayed) {
+      await _hidden(uid).write(null, limited: false);
+      return;
+    }
+    String marker = _hiddenUnknown;
+    try {
+      // Read the synced store directly so a read failure throws and falls back
+      // to `_hiddenUnknown` instead of swallowing errors into the just-deleted
+      // local legacy store and clearing the hidden marker.
+      final prop = _prop(uid);
+      final remaining = await prop.storage.read(key: prop.key);
+      if (remaining == null || remaining.isEmpty) {
+        await _hidden(uid).write(null, limited: false);
+        return;
+      }
+      marker = _fingerprint(remaining);
+    } catch (_) {
+      marker = _hiddenUnknown;
+    }
+    await _hidden(uid).write(marker, limited: false);
   });
 }

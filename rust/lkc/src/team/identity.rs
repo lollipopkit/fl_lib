@@ -247,6 +247,14 @@ impl<S: Store> AccountKeyFile<S> {
     }
 
     /// Downloads and opens the account key without performing any legacy
+    /// re-seal write.
+    pub async fn fetch_readonly(&self, passphrase: &str, secret_key: Option<&SecretKey>, allow_legacy: bool) -> Result<Option<Opened>, TeamError> {
+        let Some((key, etag, legacy)) = self.read_opened(passphrase, secret_key, allow_legacy).await? else { return Ok(None) };
+        let two_factor = secret_key.is_some() && !legacy;
+        Ok(Some(Opened { key, etag, two_factor }))
+    }
+
+    /// Downloads and opens the account key without performing any legacy
     /// re-seal write; returns `(key, etag, legacy)`.
     async fn read_opened(&self, passphrase: &str, secret_key: Option<&SecretKey>, allow_legacy: bool) -> Result<Option<(AccountKey, String, bool)>, TeamError> {
         let Some((sealed, etag, _)) = self.sync.download_bytes(FILE).await? else { return Ok(None) };
@@ -343,6 +351,13 @@ impl<S: Store> AccountKeyFile<S> {
 }
 
 impl<S: Store> TeamClient<S> {
+    /// Whether `/v2/keys` already records a signing head or chain for this
+    /// account.
+    pub async fn has_signing_head(&self) -> Result<bool, TeamError> {
+        let head = self.user_key().await?;
+        Ok(head.next_seq > 1 || head.prev_signing_key.is_some() || head.signing_key.is_some())
+    }
+
     /// [key]'s public halves on `/v2/keys` as the account's next key
     /// record, unless already its head. Signed by the key, and by the key
     /// before when this one replaced it ([AccountKey::rotated]); otherwise
