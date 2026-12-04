@@ -32,14 +32,13 @@ impl<S: Store> SyncClient<S> {
                 .await
             {
                 Ok(()) => {}
-                Err(e) if e.kind == Kind::SignedOut => {
+                Err(e) => {
                     self.same_session(session)?;
                     if self.ensure_personal_gen(auth_gen).is_err() {
                         continue;
                     }
                     return Err(e);
                 }
-                Err(e) => return Err(e),
             }
             let lock = self.file_lock(name);
             let _file_guard = lock.lock().await;
@@ -347,14 +346,13 @@ impl<S: Store> SyncClient<S> {
             };
             let compatible = match recorded {
                 Ok(compatible) => compatible,
-                Err(e) if e.kind == Kind::SignedOut => {
+                Err(e) => {
                     self.same_session(session)?;
                     if self.ensure_personal_gen(auth_gen).is_err() {
                         continue;
                     }
                     return Err(e);
                 }
-                Err(e) => return Err(e),
             };
             if self.settle_committed_snapshots_for(auth_gen, session, settle.clone())? {
                 return Ok(compatible);

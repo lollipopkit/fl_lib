@@ -357,36 +357,42 @@ impl<S: Store> SyncClient<S> {
                     Some(log_id) => SnapshotLogBinding::Confirmed(log_id),
                     None => SnapshotLogBinding::Assumed(log.to_string()),
                 };
+                enum RetainOutcome {
+                    Retained,
+                    Superseded,
+                    Changed,
+                }
                 let retained = {
                     let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                    self.session.with_identity(session, || {
-                        let superseded = matches!(&binding, SnapshotLogBinding::Assumed(k)
-                            if (guard.observed_ticket > ticket && guard.observed_log.as_deref() != Some(k.as_str()))
-                                || guard.observed_log.as_deref().is_some_and(|o| o != k.as_str()));
-                        if superseded {
-                            return false;
-                        }
-                        // One recorded meanwhile by another write of the same
-                        // snapshot stays: a retry holding it still finds it.
-                        if slot.generation == auth_gen
-                            && guard.generation == auth_gen
-                            && guard.session == Some(session)
-                            && !guard.snapshots.contains_key(&commit_key)
-                        {
-                            let id = guard.next_id();
-                            guard.snapshots.insert(commit_key, (id, binding, etag.clone()));
-                        }
-                        true
-                    })
+                    self.session
+                        .with_identity(session, || {
+                            if slot.generation != auth_gen || guard.generation != auth_gen || guard.session != Some(session) {
+                                return RetainOutcome::Changed;
+                            }
+                            let superseded = matches!(&binding, SnapshotLogBinding::Assumed(k)
+                                if (guard.observed_ticket > ticket && guard.observed_log.as_deref() != Some(k.as_str()))
+                                    || guard.observed_log.as_deref().is_some_and(|o| o != k.as_str()));
+                            if superseded {
+                                return RetainOutcome::Superseded;
+                            }
+                            // One recorded meanwhile by another write of the same
+                            // snapshot stays: a retry holding it still finds it.
+                            if !guard.snapshots.contains_key(&commit_key) {
+                                let id = guard.next_id();
+                                guard.snapshots.insert(commit_key, (id, binding, etag.clone()));
+                            }
+                            RetainOutcome::Retained
+                        })
+                        .unwrap_or(RetainOutcome::Changed)
                 };
                 match retained {
-                    None => {
-                        return Err(Error::new(Kind::SignedOut, "session changed during snapshot write")
+                    RetainOutcome::Changed => {
+                        return Err(Error::new(Kind::SignedOut, "session or auth changed during snapshot write")
                             .with_committed(Committed::Snapshot { etag, seq, log: committed_log }));
                     }
-                    Some(false) => return Err(e),
-                    Some(true) => return Err(e.with_committed(Committed::Snapshot { etag, seq, log: committed_log })),
+                    RetainOutcome::Superseded => return Err(e),
+                    RetainOutcome::Retained => return Err(e.with_committed(Committed::Snapshot { etag, seq, log: committed_log })),
                 }
             }
             if e.kind == Kind::SignedOut {

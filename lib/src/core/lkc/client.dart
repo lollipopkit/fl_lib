@@ -399,7 +399,7 @@ final class LkcClient {
     if (_personalAuth case (final id, final auth) when id == uid) {
       return auth.requiresSignature(app: app, name: name);
     }
-    final raw = await _personalVersionsProp(uid).read(limited: false);
+    final raw = await _serializeVersions(uid, () => _personalVersionsProp(uid).read(limited: false));
     if (raw == null || raw.trim().isEmpty) return false;
     await FlRust.ensureInitialized();
     return LkcPersonalAuth.versionsRequireSignature(versions: raw, app: app, name: name);
@@ -533,7 +533,20 @@ final class LkcClient {
       save: (json) => _serializeVersions(uid, () async {
         if (!stillValid()) return false;
         try {
+          final previous = await versionsProp.read(limited: false);
+          if (!stillValid()) return false;
           await versionsProp.write(json, limited: false);
+          if (!stillValid()) {
+            // Session or auth ended while the write was awaited: revert under
+            // `_serializeVersions(uid)` before any newer session for `uid` can
+            // read or write `versionsProp`.
+            try {
+              await versionsProp.write(previous, limited: false);
+            } catch (revertErr) {
+              Loggers.app.warning('Failed to revert personal sync versions after session change', revertErr);
+            }
+            return false;
+          }
           return true;
         } catch (e) {
           Loggers.app.warning('Personal sync versions not saved', e);

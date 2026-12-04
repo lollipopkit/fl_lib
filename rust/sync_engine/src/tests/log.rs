@@ -740,6 +740,9 @@ async fn compact_supersedes_full_multi_page_unreadable_log() {
         async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
             self.inner.append(key, body).await
         }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
         async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
             self.inner.read(after, log).await
         }
@@ -847,6 +850,9 @@ async fn compact_recovery_preserves_inline_edits_in_same_batch_as_rejected_unbou
         async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
             self.inner.append(key, body).await
         }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
         async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
             self.inner.read(after, log).await
         }
@@ -896,4 +902,274 @@ async fn compact_recovery_preserves_inline_edits_in_same_batch_as_rejected_unbou
         "valid inline edit in the same batch must be preserved"
     );
     assert_eq!(joiner.host.value("k", "local"), Some(json!("mine")));
+}
+
+#[tokio::test]
+async fn compact_reuses_accepted_superseding_target_without_reappending_after_snapshot_failure() {
+    struct FailSnapshotOnce {
+        inner: Arc<MemLog>,
+        fail_snapshot: AtomicBool,
+    }
+    impl BlobStore for FailSnapshotOnce {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for FailSnapshotOnce {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            if self.fail_snapshot.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient snapshot failure".into()));
+            }
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+        async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+            self.inner.delete_blob_if_log_unchanged(name, log, seq).await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let legacy = Device::new("pw");
+    legacy.host.edit("k", "big", Some(json!({ "blob": "x".repeat(70 << 10) })));
+    legacy.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(log.lock().batches.len(), 1);
+
+    let transport = Arc::new(FailSnapshotOnce { inner: log.clone(), fail_snapshot: AtomicBool::new(true) });
+    let signer = Device::new("pw");
+    signer.host.edit("k", "keep", Some(json!("ok")));
+    let signer_log = LogSync::new(signer.host.clone(), transport, signer.key(&file).await.unwrap());
+
+    // First compact() succeeds at append (seq 2), then fails at put_snapshot.
+    assert!(matches!(signer_log.compact().await, Err(Error::Remote(_))));
+    assert_eq!(log.lock().batches.len(), 2);
+    let appends_after_first = log.append_calls.load(Ordering::SeqCst);
+
+    // Retry compact() MUST reuse the accepted target (log-1, 2) without calling append again.
+    signer_log.compact().await.unwrap();
+    assert_eq!(log.append_calls.load(Ordering::SeqCst), appends_after_first, "retry must not append again");
+    assert_eq!(log.lock().batches.len(), 2);
+    assert_eq!(log.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(2));
+
+    // Also verify: (a) if another unreadable batch lands at seq 3 after seq-2 PUT fails,
+    // retry extends target to seq 3 without appending; (b) if snapshot PUT commits but
+    // local persistence fails, retry flushes and finishes checkpoint without re-appending.
+    struct FailPersistSnapshotOnce {
+        inner: Arc<MemLog>,
+        fail_before_put: AtomicBool,
+        fail_after_commit: AtomicBool,
+        snapshot_puts: AtomicU64,
+    }
+    impl BlobStore for FailPersistSnapshotOnce {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for FailPersistSnapshotOnce {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.snapshot_puts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_before_put.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient snapshot failure".into()));
+            }
+            let written = self.inner.put_snapshot(log.clone(), seq, body).await?;
+            if written && self.fail_after_commit.swap(false, Ordering::SeqCst) {
+                return Err(Error::SnapshotPersistFailed {
+                    log: Some(log),
+                    seq,
+                    detail: "watermark save failed".into(),
+                });
+            }
+            Ok(written)
+        }
+        async fn flush_committed_snapshot(&self, log: Option<String>, _seq: i64, _body: Vec<u8>) -> Result<(bool, Option<String>)> {
+            Ok((true, log.or_else(|| Some("log-1".into()))))
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+        async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+            self.inner.delete_blob_if_log_unchanged(name, log, seq).await
+        }
+    }
+
+    let (log2, file2) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let legacy2 = Device::new("pw");
+    legacy2.host.edit("k", "big1", Some(json!({ "blob": "a".repeat(70 << 10) })));
+    legacy2.log(&log2, &file2).await.sync().await.unwrap();
+
+    let transport2 = Arc::new(FailPersistSnapshotOnce {
+        inner: log2.clone(),
+        fail_before_put: AtomicBool::new(true),
+        fail_after_commit: AtomicBool::new(true),
+        snapshot_puts: AtomicU64::new(0),
+    });
+    let signer2 = Device::new("pw");
+    let signer2_log = LogSync::new(signer2.host.clone(), transport2.clone(), signer2.key(&file2).await.unwrap());
+
+    // Attempt 1: appends empty batch at seq 2, then fails before PUT.
+    assert!(matches!(signer2_log.compact().await, Err(Error::Remote(_))));
+    assert_eq!(log2.lock().batches.len(), 2);
+    let appends_after_attempt1 = log2.append_calls.load(Ordering::SeqCst);
+
+    // Another unreadable batch lands at seq 3 while target is log-1@2!
+    let legacy3 = Device::new("pw");
+    legacy3.host.edit("k", "big2", Some(json!({ "blob": "b".repeat(70 << 10) })));
+    legacy3.log(&log2, &file2).await.sync().await.unwrap();
+    assert_eq!(log2.lock().batches.len(), 3);
+    let appends_after_seq3 = log2.append_calls.load(Ordering::SeqCst);
+    assert_eq!(appends_after_seq3, appends_after_attempt1 + 1);
+
+    // Attempt 2: extends target to log-1@3 without appending, commits snapshot at seq 3,
+    // then fails local watermark persistence (`SnapshotPersistFailed` -> `Error::Host`).
+    assert!(matches!(signer2_log.compact().await, Err(Error::Host(_))));
+    assert_eq!(log2.append_calls.load(Ordering::SeqCst), appends_after_seq3, "extending head must not append");
+    assert_eq!(log2.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(3));
+    assert_eq!(transport2.snapshot_puts.load(Ordering::SeqCst), 2);
+
+    // Attempt 3: flushes committed snapshot at log-1@3 and finishes checkpoint directly
+    // WITHOUT another append or snapshot PUT!
+    signer2_log.compact().await.unwrap();
+    assert_eq!(log2.append_calls.load(Ordering::SeqCst), appends_after_seq3, "flushed superseding snapshot must not append");
+    assert_eq!(transport2.snapshot_puts.load(Ordering::SeqCst), 2, "flushed superseding snapshot must not resend PUT");
+    assert_eq!(signer2.host.lock().state.get("log.cursor").map(String::as_str), Some("3"));
+}
+
+#[tokio::test]
+async fn atomic_blob_delete_rejects_stale_batch_and_rebuilds_with_reuploaded_blob() {
+    struct FailFirstAppend {
+        inner: Arc<MemLog>,
+        fail_once: AtomicBool,
+    }
+    impl BlobStore for FailFirstAppend {
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for FailFirstAppend {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.append_with_blobs(key, body, Vec::new()).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("network timeout before commit".into()));
+            }
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+        async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+            self.inner.delete_blob_if_log_unchanged(name, log, seq).await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let dev_a = Device::new("pw");
+    dev_a.host.edit("k", "seed", Some(json!("v0")));
+    dev_a.log(&log, &file).await.sync().await.unwrap();
+
+    // Device B uploads a large blob and fails before its batch commits, leaving
+    // the batch in `unanswered`.
+    let dev_b = Device::new("pw");
+    let big_val = json!({ "payload": "b".repeat(70 << 10) });
+    dev_b.host.edit("k", "big", Some(big_val.clone()));
+    let b_transport = Arc::new(FailFirstAppend { inner: log.clone(), fail_once: AtomicBool::new(true) });
+    let b_log = LogSync::new(dev_b.host.clone(), b_transport, dev_b.key(&file).await.unwrap());
+    assert!(matches!(b_log.sync().await, Err(Error::Remote(_))));
+    let blob_name = log.lock().blobs.keys().next().cloned().expect("blob uploaded");
+
+    // Atomic cleanup deletes the unreferenced blob while log head is still seq 1.
+    assert_eq!(
+        log.delete_blob_if_log_unchanged(blob_name.clone(), "log-1".into(), 1).await.unwrap(),
+        AtomicBlobDelete::Deleted
+    );
+    assert!(!log.lock().blobs.contains_key(&blob_name));
+
+    // Device B retries sync: MemLog rejects the stale unanswered batch with
+    // `Error::BlobMissing`, LogSync drops it, rebuilds & re-uploads the blob,
+    // and commits cleanly so Device C reads the intact record.
+    b_log.sync().await.unwrap();
+    assert!(log.lock().blobs.contains_key(&blob_name), "blob must be re-uploaded before batch commits");
+
+    let dev_c = Device::new("pw");
+    dev_c.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(dev_c.host.value("k", "big"), Some(big_val));
 }

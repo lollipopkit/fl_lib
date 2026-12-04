@@ -81,6 +81,26 @@ abstract final class LkcAccountKeyStore {
     }
   }
 
+  static Future<({LkcAccountKey? stored, LkcAccountKey? visible})> _readStateUnlocked(String uid) async {
+    final hidden = await _hidden(uid).read(limited: false);
+    final text = await _prop(uid).read(limited: false);
+    if (text == null || text.isEmpty) return (stored: null, visible: null);
+    final LkcAccountKey key;
+    try {
+      key = LkcAccountKey.fromText(text: text);
+    } catch (e) {
+      Loggers.app.warning('Ignoring unreadable cached account key', e);
+      return (stored: null, visible: null);
+    }
+    if (key.userId() != uid) return (stored: null, visible: null);
+    final isHidden = hidden == _hiddenUnknown || (hidden != null && hidden == _fingerprint(text));
+    if (isHidden) return (stored: key, visible: null);
+    if (hidden != null) {
+      await _hidden(uid).write(null, limited: false);
+    }
+    return (stored: key, visible: key);
+  }
+
   static Future<LkcAccountKey?> _heldUnlocked(String uid) async {
     final hidden = await _hidden(uid).read(limited: false);
     if (hidden == _hiddenUnknown) return null;
@@ -101,19 +121,25 @@ abstract final class LkcAccountKeyStore {
     return key;
   }
 
-  /// [key] kept here, unless the one held is newer (one [key] does not
-  /// follow): what is held after. Null, nothing written, when [stillValid]
-  /// says no once the held one is read.
+  /// [key] kept here, unless the one stored is newer (one [key] does not
+  /// follow), even when hidden locally: what is visibly held after, or null
+  /// when hidden or when [stillValid] says no once read.
   static Future<LkcAccountKey?> keep(
     String uid,
     LkcAccountKey key, {
     required bool Function() stillValid,
     FutureOr<void> Function()? afterRead,
   }) => _serial(uid, () async {
-    final earlier = await _heldUnlocked(uid);
+    final state = await _readStateUnlocked(uid);
     await afterRead?.call();
     if (!stillValid()) return null;
-    if (earlier != null && !key.follows(earlier: earlier)) return earlier;
+    if (state.stored != null) {
+      if (state.visible != null) {
+        if (!key.follows(earlier: state.stored!)) return state.visible;
+      } else if (state.stored!.follows(earlier: key) && !key.follows(earlier: state.stored!)) {
+        return null;
+      }
+    }
     await _write(uid, key);
     return key;
   });

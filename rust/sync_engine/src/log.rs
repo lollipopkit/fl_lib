@@ -20,6 +20,16 @@ pub trait LogTransport: BlobStore {
     /// before any more.
     fn append(&self, key: String, body: Vec<u8>) -> impl Future<Output = Result<Appended>> + Send;
 
+    /// Appends [body] once per [key], declaring the blob names [blobs] that
+    /// [body] references. See [`Self::delete_blob_if_log_unchanged`] for the
+    /// blob-reference safety contract: transports returning
+    /// [`AtomicBlobDelete::Deleted`] must either prevent deletion of blobs that
+    /// uncommitted batches may name or atomically verify every blob in [blobs]
+    /// still exists here (returning [`Error::BlobMissing`] if any was deleted).
+    fn append_with_blobs(&self, key: String, body: Vec<u8>, _blobs: Vec<String>) -> impl Future<Output = Result<Appended>> + Send {
+        self.append(key, body)
+    }
+
     /// The batches after [after] of [log].
     fn read(&self, after: i64, log: Option<String>) -> impl Future<Output = Result<Page>> + Send;
 
@@ -61,10 +71,17 @@ pub trait LogTransport: BlobStore {
     fn snapshot(&self) -> impl Future<Output = Result<Option<SnapshotBody>>> + Send;
 
     /// Atomically verifies that the remote log is still [log] with no batches
-    /// committed after [seq] and deletes blob [name]. Transports that cannot
-    /// enforce the log-head precondition atomically return
+    /// committed after [seq] and deletes blob [name].
+    ///
+    /// A transport may return [`AtomicBlobDelete::Deleted`] **only** when it
+    /// also guarantees blob-reference safety against concurrent/pending
+    /// appends — specifically by atomically checking in [`Self::append_with_blobs`]
+    /// that every referenced blob still exists (rejecting with
+    /// [`Error::BlobMissing`] if any was deleted) or by preventing deletion of
+    /// any blob that an uncommitted batch may name. Transports that cannot
+    /// enforce both conditions atomically MUST return
     /// [`AtomicBlobDelete::Unsupported`] so cleanup skips deletion instead of
-    /// risking a TOCTOU race with a concurrent append.
+    /// permitting a committed batch to reference a missing blob.
     fn delete_blob_if_log_unchanged(&self, _name: String, _log: String, _seq: i64) -> impl Future<Output = Result<AtomicBlobDelete>> + Send {
         async { Ok(AtomicBlobDelete::Unsupported) }
     }
@@ -162,6 +179,10 @@ enum SnapWritten {
 struct Batch {
     key: String,
     body: Vec<u8>,
+    /// Blob names referenced by ops in [body], passed to
+    /// [`LogTransport::append_with_blobs`] so transports enforcing atomic blob
+    /// cleanup reject appends referencing deleted blobs.
+    blobs: Vec<String>,
     last: Option<Hlc>,
     join_last: Option<JoinCursor>,
     /// The log id prior join batches were committed to; `None` only when this
@@ -205,10 +226,15 @@ pub struct LogSync<H, T, S> {
     /// with its original key while unaccepted, or checkpointed directly without
     /// resending once accepted.
     unanswered: Mutex<Option<PendingAppend>>,
-    /// An empty superseding-compaction append that committed remotely while its
-    /// local signing watermark save failed: retried with the exact same key and
-    /// bytes so the transport flushes its receipt without posting another batch.
+    /// An empty superseding-compaction append that has not yet been confirmed
+    /// accepted (e.g. ambiguous `Error::Remote` or `AppendPersistFailed`):
+    /// retried with the exact same key and bytes so retries never post another
+    /// empty batch.
     pending_superseding_append: Mutex<Option<(String, Vec<u8>)>>,
+    /// Accepted `(log, seq)` target from a superseding-compaction append (or
+    /// full-log head discovery), reused across retries if recovery scanning or
+    /// snapshot PUT fails without appending again.
+    accepted_superseding_target: Mutex<Option<(String, i64)>>,
     /// A snapshot committed remotely whose local watermark save failed: retried
     /// with the exact same bytes so transport flushes local state without
     /// resending, then sweeps covered blobs.
@@ -233,6 +259,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             transport,
             unanswered: Mutex::new(None),
             pending_superseding_append: Mutex::new(None),
+            accepted_superseding_target: Mutex::new(None),
             pending_snapshot: Mutex::new(None),
             pending_sweep: Mutex::new(None),
             compact_due: AtomicBool::new(false),
@@ -281,6 +308,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         }
         if read.is_ok() {
             *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         read
     }
@@ -303,6 +331,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         // Sealed under what was carried before: its records are read again.
         *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.compact_due.store(false, Ordering::SeqCst);
@@ -353,11 +382,12 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             Err(e) => return Err(e),
         };
         // Any prior superseding empty batch was sealed under the old key;
-        // drop it before rekeying so a retry seals under the new key.
+        // drop it and any accepted target before rekeying.
         *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         rekey.await?;
         if superseded_pull {
-            Box::pin(self.append_and_snapshot_superseding(&run)).await
+            Box::pin(self.append_and_snapshot_superseding(&run, None, None)).await
         } else {
             Box::pin(self.append_and_snapshot(&run)).await
         }
@@ -368,20 +398,20 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     /// history while recovering independently valid batches that follow it.
     pub async fn compact(&self) -> Result<()> {
         let run = self.core.run().await?;
-        self.flush_pending_snapshot().await?;
+        let flushed_snapshot = self.flush_pending_snapshot().await?;
         self.flush_accepted_append(&run).await?;
-        let superseded_pull = match Box::pin(self.pull_in(&run)).await {
-            Ok(()) => false,
+        let superseded = match Box::pin(self.pull_in(&run)).await {
+            Ok(()) => None,
             Err(Error::Untrusted(_) | Error::Unreadable(_)) => {
-                Box::pin(self.recover_valid_batches(&run, None, None)).await?;
-                true
+                Some(Box::pin(self.recover_valid_batches(&run, None, None)).await?)
             }
             Err(e) => return Err(e),
         };
-        if superseded_pull {
-            return Box::pin(self.append_and_snapshot_superseding(&run)).await;
+        if let Some(scanned_head) = superseded {
+            return Box::pin(self.append_and_snapshot_superseding(&run, scanned_head, flushed_snapshot)).await;
         }
         *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Box::pin(self.push(&run)).await?;
         Box::pin(self.append_and_snapshot(&run)).await
     }
@@ -395,7 +425,11 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             // even when this device had no local records to push.
             let body = self.core.seal.seal(&engine::encode(&[], Map::new())?)?;
             let last = self.core.get_hlc(SENT).await?;
-            self.append(run, Batch { key: engine::new_key(), body, last, join_last: None, join_for_log: None, mark_joined: false }).await?;
+            self.append(
+                run,
+                Batch { key: engine::new_key(), body, blobs: Vec::new(), last, join_last: None, join_for_log: None, mark_joined: false },
+            )
+            .await?;
             self.pull_in(run).await?;
             match self.write_snapshot(run).await? {
                 SnapWritten::Written => return Ok(()),
@@ -598,49 +632,101 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     /// Writes a fresh snapshot covering this device's trusted local state (plus
     /// all independently verifiable valid batches recovered from the log) at
     /// the remote head, without accepting rejected untrusted/unreadable batches.
-    async fn append_and_snapshot_superseding(&self, run: &Run<'_>) -> Result<()> {
+    async fn append_and_snapshot_superseding(
+        &self,
+        run: &Run<'_>,
+        mut scanned_head: Option<(String, i64)>,
+        mut flushed_snapshot: Option<(String, i64)>,
+    ) -> Result<()> {
         for _ in 0..3 {
-            let (key, body) = {
-                let mut held = self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner());
-                match held.as_ref() {
-                    Some(existing) => existing.clone(),
-                    None => {
-                        let created = (engine::new_key(), self.core.seal.seal(&engine::encode(&[], Map::new())?)?);
-                        *held = Some(created.clone());
-                        created
+            let scanned = scanned_head.take();
+            let flushed = flushed_snapshot.take();
+            let existing_target = {
+                let mut held = self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner());
+                match (held.clone(), scanned.as_ref()) {
+                    (Some((ref t_log, t_seq)), Some((s_log, s_seq))) if s_log == t_log => {
+                        // Reuse the target when head has not moved; if recovery
+                        // confirmed a newer head on the same log, extend the
+                        // target through that head so newer batches are covered
+                        // without posting an extra empty batch.
+                        let extended = (t_log.clone(), t_seq.max(*s_seq));
+                        *held = Some(extended.clone());
+                        Some(extended)
                     }
+                    (Some((ref t_log, _)), Some((s_log, _))) if s_log != t_log => {
+                        *held = None;
+                        None
+                    }
+                    (target, _) => target,
                 }
             };
-            let (target_log, target_seq) = match self.transport.append(key, body).await {
-                Ok(appended) => {
-                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    (appended.log, appended.seq)
+            // If `flush_pending_snapshot` just confirmed our own committed
+            // superseding snapshot at or past the target (with no newer head
+            // observed beyond it), persist the local checkpoint directly
+            // without appending or re-putting the snapshot.
+            if let (Some((t_log, t_seq)), Some((f_log, f_seq))) = (&existing_target, &flushed)
+                && f_log == t_log
+                && *f_seq >= *t_seq
+            {
+                self.core
+                    .put(vec![(LOG, Some(f_log.clone())), (CURSOR, Some(f_seq.to_string()))])
+                    .await?;
+                *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok(());
+            }
+            let (target_log, target_seq) = match existing_target {
+                Some(target) => target,
+                None => {
+                    let (key, body) = {
+                        let mut held = self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner());
+                        match held.as_ref() {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let created = (engine::new_key(), self.core.seal.seal(&engine::encode(&[], Map::new())?)?);
+                                *held = Some(created.clone());
+                                created
+                            }
+                        }
+                    };
+                    let target = match self.transport.append(key, body).await {
+                        Ok(appended) => {
+                            *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            (appended.log, appended.seq)
+                        }
+                        Err(Error::AppendPersistFailed { detail, .. }) => {
+                            // Retain the committed append key/body so the next retry
+                            // flushes the transport's receipt cache without posting a
+                            // duplicate empty batch; keep local CURSOR unchanged until
+                            // the superseding snapshot lands.
+                            return Err(Error::Host(detail));
+                        }
+                        Err(Error::LogFull) => {
+                            *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            self.discover_remote_head().await?
+                        }
+                        Err(e @ (Error::Refused(_) | Error::SignedOut)) => {
+                            *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            return Err(e);
+                        }
+                        // Ambiguous failures (e.g. `Error::Remote`) keep the retained
+                        // `(key, body)` so the next retry reuses the same idempotency
+                        // key instead of creating a second empty batch.
+                        Err(e) => return Err(e),
+                    };
+                    *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
+                    target
                 }
-                Err(Error::AppendPersistFailed { detail, .. }) => {
-                    // Retain the committed append key/body so the next retry
-                    // flushes the transport's receipt cache without posting a
-                    // duplicate empty batch; keep local CURSOR unchanged until
-                    // the superseding snapshot lands.
-                    return Err(Error::Host(detail));
-                }
-                Err(Error::LogFull) => {
-                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    self.discover_remote_head().await?
-                }
-                Err(e @ (Error::Refused(_) | Error::SignedOut)) => {
-                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return Err(e);
-                }
-                // Ambiguous failures (e.g. `Error::Remote`) keep the retained
-                // `(key, body)` so the next retry reuses the same idempotency
-                // key instead of creating a second empty batch.
-                Err(e) => return Err(e),
             };
             // Recover any valid batches that landed before `target_seq` and
             // require confirmed coverage through `(target_log, target_seq)` so
             // the superseding snapshot never retires unread valid edits.
             let recovered = Box::pin(self.recover_valid_batches(run, None, Some(target_seq))).await?;
             if !matches!(recovered, Some((ref l, seq)) if l == &target_log && seq >= target_seq) {
+                // Only drop the retained target when the remote log itself is
+                // confirmed to be a different log (definitively superseded).
+                if matches!(recovered, Some((ref l, _)) if l != &target_log) {
+                    *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 return Err(Error::Untrusted(format!(
                     "log recovery could not confirm coverage through {target_log}@{target_seq}"
                 )));
@@ -649,12 +735,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             // actually lands, so a snapshot failure never skips unread history.
             match Box::pin(self.write_snapshot_at(run, target_log.clone(), target_seq)).await? {
                 SnapWritten::Written => {
+                    *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.core
                         .put(vec![(LOG, Some(target_log)), (CURSOR, Some(target_seq.to_string()))])
                         .await?;
                     return Ok(());
                 }
-                SnapWritten::AlreadyCovered => continue,
+                SnapWritten::AlreadyCovered => {
+                    *self.accepted_superseding_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    continue;
+                }
                 SnapWritten::Skipped => return Err(Error::Host("no snapshot written".into())),
             }
         }
@@ -765,72 +855,104 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             held.clone()
         };
         if let Some(pending) = unanswered {
-            compact |= self.append_pending(run, pending).await?.compact;
-        }
-        core.host.stamp().await?;
-        let log = core.get(LOG).await?;
-        // Joining a log (the first time, or one made anew): every record goes,
-        // whoever stamped it, so what this device holds reaches the others.
-        let joining = log.is_none() || core.get(JOINED).await? != log;
-        let join_sent = if joining && log.is_some() && core.get(JOIN_LOG).await? == log {
-            core.get(JOIN_SENT).await?.and_then(|raw| JoinCursor::decode(&raw))
-        } else {
-            None
-        };
-        let sent = core.get_hlc(SENT).await?;
-        let mut all = if joining { core.host.all().await? } else { core.host.pending(sent).await? };
-        if joining {
-            all.sort_by(|a, b| a.h.cmp(&b.h).then_with(|| a.c.cmp(&b.c)).then_with(|| a.id.cmp(&b.id)));
-            if let Some(after) = &join_sent {
-                all.retain(|r| (&r.h, &r.c, &r.id) > (&after.h, &after.c, &after.id));
+            match self.append_pending(run, pending).await {
+                Ok(appended) => compact |= appended.compact,
+                // A referenced blob was removed before this batch committed:
+                // `append_pending` already dropped `unanswered`, so fall
+                // through to rebuild and re-upload pending records below.
+                Err(Error::BlobMissing(name)) => {
+                    core.host.warn(format!("Sync rebuilding pending batch after missing blob {name}"));
+                }
+                Err(e) => return Err(e),
             }
         }
-        let carried: Vec<_> = all.iter().filter(|r| run.carries(&r.c)).cloned().collect();
-        let (ops, complete, bindings) = core.ops_of_prepared(&carried).await?;
-        // A record that could not be read stops the send just before it, so it
-        // and what follows are read again next time.
-        let stopped = ops.last().map(|p| p.snapshot_h);
-        let stamped: Vec<_> = if complete { all } else { all.into_iter().filter(|r| stopped.is_some_and(|h| r.h <= h)).collect() };
-        let mine = core.device().await?;
-        let mut last = sent;
-        let mut join_last = join_sent.clone();
-        let mut join_log = if joining && join_sent.is_some() { log.clone() } else { None };
-        let batches = core.batches_prepared(ops, &bindings)?;
-        let had_batches = !batches.is_empty();
-        let last_idx = batches.len().saturating_sub(1);
-        for (idx, (chunk, body)) in batches.into_iter().enumerate() {
-            for p in &chunk {
-                if p.snapshot_h.device == mine && Some(p.snapshot_h) > last {
-                    last = Some(p.snapshot_h);
+        for attempt in 0..2 {
+            core.host.stamp().await?;
+            let log = core.get(LOG).await?;
+            // Joining a log (the first time, or one made anew): every record goes,
+            // whoever stamped it, so what this device holds reaches the others.
+            let joining = log.is_none() || core.get(JOINED).await? != log;
+            let join_sent = if joining && log.is_some() && core.get(JOIN_LOG).await? == log {
+                core.get(JOIN_SENT).await?.and_then(|raw| JoinCursor::decode(&raw))
+            } else {
+                None
+            };
+            let sent = core.get_hlc(SENT).await?;
+            let mut all = if joining { core.host.all().await? } else { core.host.pending(sent).await? };
+            if joining {
+                all.sort_by(|a, b| a.h.cmp(&b.h).then_with(|| a.c.cmp(&b.c)).then_with(|| a.id.cmp(&b.id)));
+                if let Some(after) = &join_sent {
+                    all.retain(|r| (&r.h, &r.c, &r.id) > (&after.h, &after.c, &after.id));
                 }
-                if joining {
-                    let cur = JoinCursor { h: p.snapshot_h, c: p.op.c.clone(), id: p.op.id.clone() };
-                    if join_last.as_ref().is_none_or(|prev| cur > *prev) {
-                        join_last = Some(cur);
+            }
+            let carried: Vec<_> = all.iter().filter(|r| run.carries(&r.c)).cloned().collect();
+            let (ops, complete, bindings) = core.ops_of_prepared(&carried).await?;
+            // A record that could not be read stops the send just before it, so it
+            // and what follows are read again next time.
+            let stopped = ops.last().map(|p| p.snapshot_h);
+            let stamped: Vec<_> = if complete { all } else { all.into_iter().filter(|r| stopped.is_some_and(|h| r.h <= h)).collect() };
+            let mine = core.device().await?;
+            let mut last = sent;
+            let mut join_last = join_sent.clone();
+            let mut join_log = if joining && join_sent.is_some() { log.clone() } else { None };
+            let batches = core.batches_prepared(ops, &bindings)?;
+            let had_batches = !batches.is_empty();
+            let last_idx = batches.len().saturating_sub(1);
+            let mut rebuild_for_missing_blob = false;
+            for (idx, (chunk, body)) in batches.into_iter().enumerate() {
+                let mut blobs = Vec::new();
+                for p in &chunk {
+                    if let Some(name) = engine::blob_of(&p.op.d) {
+                        blobs.push(name.to_string());
+                    }
+                    if p.snapshot_h.device == mine && Some(p.snapshot_h) > last {
+                        last = Some(p.snapshot_h);
+                    }
+                    if joining {
+                        let cur = JoinCursor { h: p.snapshot_h, c: p.op.c.clone(), id: p.op.id.clone() };
+                        if join_last.as_ref().is_none_or(|prev| cur > *prev) {
+                            join_last = Some(cur);
+                        }
                     }
                 }
+                let mark_joined = joining && complete && idx == last_idx;
+                let batch_join = if joining && !mark_joined { join_last.clone() } else { None };
+                let join_for_log = if joining { join_log.clone() } else { None };
+                let appended = match self
+                    .append(
+                        run,
+                        Batch { key: engine::new_key(), body, blobs, last, join_last: batch_join, join_for_log, mark_joined },
+                    )
+                    .await
+                {
+                    Ok(appended) => appended,
+                    Err(Error::BlobMissing(name)) if attempt == 0 => {
+                        core.host.warn(format!("Sync rebuilding batch after concurrent blob deletion: {name}"));
+                        rebuild_for_missing_blob = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if joining && join_log.is_none() {
+                    join_log = Some(appended.log);
+                }
+                compact |= appended.compact;
             }
-            let mark_joined = joining && complete && idx == last_idx;
-            let batch_join = if joining && !mark_joined { join_last.clone() } else { None };
-            let join_for_log = if joining { join_log.clone() } else { None };
-            let appended = self
-                .append(run, Batch { key: engine::new_key(), body, last, join_last: batch_join, join_for_log, mark_joined })
-                .await?;
-            if joining && join_log.is_none() {
-                join_log = Some(appended.log);
+            if rebuild_for_missing_blob {
+                continue;
             }
-            compact |= appended.compact;
-        }
-        // Past what was left out too, so it is not looked at again.
-        let newest = stamped.iter().map(|r| r.h).filter(|h| h.device == mine).fold(last, |a, h| if Some(h) > a { Some(h) } else { a });
-        if newest != last {
-            core.put(vec![(SENT, Some(hlc_text(newest)))]).await?;
-        }
-        // For joins with batches, only a generation-matched final append marks
-        // JOINED; an empty join completes here bound strictly to the log used
-        // to select records.
-        if !had_batches && joining && complete && log.is_some() && core.get(LOG).await? == log {
-            core.put(vec![(JOINED, log), (JOIN_LOG, None), (JOIN_SENT, None)]).await?;
+            // Past what was left out too, so it is not looked at again.
+            let newest = stamped.iter().map(|r| r.h).filter(|h| h.device == mine).fold(last, |a, h| if Some(h) > a { Some(h) } else { a });
+            if newest != last {
+                core.put(vec![(SENT, Some(hlc_text(newest)))]).await?;
+            }
+            // For joins with batches, only a generation-matched final append marks
+            // JOINED; an empty join completes here bound strictly to the log used
+            // to select records.
+            if !had_batches && joining && complete && log.is_some() && core.get(LOG).await? == log {
+                core.put(vec![(JOINED, log), (JOIN_LOG, None), (JOIN_SENT, None)]).await?;
+            }
+            break;
         }
         let mut wrote_snapshot = false;
         if compact || self.compact_due.load(Ordering::SeqCst) {
@@ -862,7 +984,11 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                     }
                     *held = Some(pending.clone());
                 }
-                match self.transport.append(pending.batch.key.clone(), pending.batch.body.clone()).await {
+                match self
+                    .transport
+                    .append_with_blobs(pending.batch.key.clone(), pending.batch.body.clone(), pending.batch.blobs.clone())
+                    .await
+                {
                     Err(Error::LogFull) if !compacted => {
                         self.pull_in(run).await?;
                         if self.write_snapshot(run).await? == SnapWritten::Skipped {
@@ -870,6 +996,13 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                         }
                         compacted = true;
                         continue;
+                    }
+                    Err(Error::BlobMissing(name)) => {
+                        // Definitively rejected without committing: drop the
+                        // stale batch so the caller rebuilds and re-uploads
+                        // the missing blob(s) instead of retrying forever.
+                        *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return Err(Error::BlobMissing(name));
                     }
                     Err(Error::AppendPersistFailed { appended, detail }) => {
                         pending.accepted = Some(appended.clone());
@@ -921,9 +1054,9 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Ok(appended)
     }
 
-    async fn flush_pending_snapshot(&self) -> Result<()> {
+    async fn flush_pending_snapshot(&self) -> Result<Option<(String, i64)>> {
         let Some(mut pending) = self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let (written, resolved_log) = match self
             .transport
@@ -946,11 +1079,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         // The transport's binding is authoritative: `sync` gates the sweep on
         // the local cursor still being on the log this snapshot committed to.
         pending.log = resolved_log.or(pending.log);
+        let confirmed = if written {
+            pending.log.clone().map(|l| (l, pending.seq))
+        } else {
+            None
+        };
         *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if written {
             *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
         }
-        Ok(())
+        Ok(confirmed)
     }
 
     /// Writes a snapshot at the cursor.

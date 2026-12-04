@@ -557,9 +557,10 @@ impl PersonalAuth {
 
     /// Records a headerless snapshot acknowledgement (`Sync-Log` absent) for a
     /// snapshot signed for [target_log] at [seq]. Always records the
-    /// `signed_snapshots` marker, and updates `signed_log_from` only when
-    /// [target_log] is currently the bound log and [observer] confirms no newer
-    /// observation superseded it (never lowering a different bound log's floor).
+    /// `signed_snapshots` marker; updates `signed_log_from` (or merges into a
+    /// pending unsaved binding for [target_log], preserving the lower floor on
+    /// save failure) only when [target_log] is the bound or confirmed pending
+    /// log and [observer] confirms no newer observation superseded it.
     pub async fn record_snapshot_written_headerless(
         &self,
         app: &str,
@@ -569,7 +570,31 @@ impl PersonalAuth {
     ) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
         let allowed = observer.allows(target_log)?;
-        let matches_bound = held.data.signed_log_ids.get(app).map(String::as_str) == Some(target_log);
+        let bound_log = held.data.signed_log_ids.get(app).map(String::as_str);
+        let matches_bound = bound_log == Some(target_log);
+        let matches_pending = bound_log.is_none_or(|b| b == target_log)
+            && held.unsaved_bindings.get(app).is_some_and(|(pending, _)| pending == target_log)
+            && observer.confirm(target_log)?;
+        if allowed && matches_pending {
+            if let Some((_, pending_seq)) = held.unsaved_bindings.get_mut(app) {
+                *pending_seq = (*pending_seq).min(seq);
+            }
+            Self::record_committed_held(&self.keeper, &mut held, |v| {
+                v.signed_snapshots.insert(app.to_string());
+            })
+            .await?;
+            let Some((pending_log, merged_seq)) = held.unsaved_bindings.get(app).cloned() else {
+                return Ok(());
+            };
+            if pending_log == target_log && observer.confirm(target_log)? {
+                let mut bound = held.data.clone();
+                bound.saw_snapshot(app, Some(target_log), merged_seq);
+                Self::save_binding_ordered(&self.keeper, &mut held, app, target_log, bound, observer, Some(merged_seq))
+                    .await
+                    .map(drop)?;
+            }
+            return Ok(());
+        }
         Self::record_committed_held(&self.keeper, &mut held, |v| {
             if allowed && matches_bound {
                 v.saw_snapshot(app, None, seq);
@@ -783,22 +808,42 @@ impl PersonalAuth {
         };
         if bound != held.data || held.dirty {
             if let Err(e) = keeper.save(bound.to_json_staged(app, &held.data)).await {
+                let _ = observer.confirm(log)?;
                 keep_unsaved(held);
                 return Err(not_saved(e));
             }
             // What is saved now is the stage: [held] is to be saved again.
             held.dirty = true;
-            let confirmed = observer.confirm(log);
-            if !matches!(confirmed, Ok(true)) {
-                Self::flush(keeper, held).await?;
-                return confirmed.map(|_| false);
+            match observer.confirm(log) {
+                Ok(true) => {}
+                Ok(false) => {
+                    Self::flush(keeper, held).await?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    let _ = Self::flush(keeper, held).await;
+                    return Err(e);
+                }
             }
             if let Err(e) = keeper.save(bound.to_json()).await {
+                let _ = observer.confirm(log)?;
                 keep_unsaved(held);
                 return Err(not_saved(e));
             }
-            held.data = bound;
-            held.dirty = false;
+            match observer.confirm(log) {
+                Ok(true) => {
+                    held.data = bound;
+                    held.dirty = false;
+                }
+                Ok(false) => {
+                    Self::flush(keeper, held).await?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    let _ = Self::flush(keeper, held).await;
+                    return Err(e);
+                }
+            }
         } else if !observer.confirm(log)? {
             return Ok(false);
         }

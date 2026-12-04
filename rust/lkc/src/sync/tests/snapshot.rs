@@ -1052,3 +1052,44 @@ async fn a_superseded_headerless_snapshot_ack_does_not_cache_an_assumed_receipt(
     assert_eq!(etag, "s-fresh-a");
     assert_eq!(puts.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn a_headerless_snapshot_ack_merges_into_pending_binding_and_preserves_lower_floor() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("POST", "/v2/sync/serverbox/log") => Response::json(200, json!({ "code": 0, "data": { "log": "1a0a", "seq": 10, "live": { "batches": 1, "bytes": 4 }, "compact": false } })),
+        ("PUT", "/v2/sync/serverbox/snapshot") => written("s-headerless"),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
+
+    // 1. Batch at seq 10 on log 1a0a fails keeper save -> pending binding ("1a0a", 10).
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert!(sync.append("k1-pending-binding", b"b1".to_vec()).await.unwrap_err().committed.is_some());
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+
+    // 2. Headerless snapshot for log 1a0a at seq 5 also fails keeper save ->
+    //    must merge lower floor 5 into the pending binding for 1a0a.
+    let auth_gen = sync.personal_generation();
+    let ticket = sync.observation_ticket(auth_gen);
+    let session = sync.session().identity().unwrap();
+    assert!(
+        auth.record_snapshot_written_headerless("serverbox", "1a0a", 5, &sync.observer_at_for(auth_gen, ticket, session))
+            .await
+            .is_err()
+    );
+
+    // 3. Keeper recovers and flushes -> persists 1a0a with merged lower floor 5 and snapshot marker.
+    keeper.fail.store(false, Ordering::SeqCst);
+    auth.flush_pending_versions("serverbox", &sync.observer_for(auth_gen, session)).await.unwrap();
+    let saved: Value = serde_json::from_str(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved["signed_log_ids"]["serverbox"], "1a0a");
+    assert_eq!(saved["signed_log_from"]["serverbox"], 5, "lower floor from headerless snapshot must be preserved");
+    assert!(saved["signed_snapshots"].as_array().unwrap().iter().any(|a| a == "serverbox"));
+}

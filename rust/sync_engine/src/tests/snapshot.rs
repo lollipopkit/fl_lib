@@ -643,6 +643,10 @@ impl LogTransport for ResolvingLog {
         self.inner.append(key, body).await
     }
 
+    async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+        self.inner.append_with_blobs(key, body, blobs).await
+    }
+
     async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
         if self.fail_read.swap(false, Ordering::SeqCst) {
             return Err(Error::Host("read failed".into()));
@@ -776,6 +780,10 @@ impl BlobStore for BlobLockedLog {
 impl LogTransport for BlobLockedLog {
     async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
         self.inner.append(key, body).await
+    }
+
+    async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+        self.inner.append_with_blobs(key, body, blobs).await
     }
 
     async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
@@ -947,6 +955,10 @@ impl BlobStore for PersistFailOnceLog {
 impl LogTransport for PersistFailOnceLog {
     async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
         self.inner.append(key, body).await
+    }
+
+    async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+        self.inner.append_with_blobs(key, body, blobs).await
     }
     async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
         self.inner.read(after, log).await

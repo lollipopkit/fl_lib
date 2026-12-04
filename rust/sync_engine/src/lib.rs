@@ -71,6 +71,10 @@ pub enum Error {
     /// What an op names is not there yet (a blob a folder has not brought):
     /// the read stops before it, to be tried again.
     Pending(String),
+    /// A batch could not be appended because a blob it references ([0]) was
+    /// removed from the store before the batch committed; drop and rebuild the
+    /// batch with re-uploaded blobs.
+    BlobMissing(String),
     /// The remote append already committed ([appended]), but local watermark
     /// persistence failed ([detail]); the engine advances its local checkpoint
     /// from [appended] so the mutation is not resent.
@@ -103,6 +107,7 @@ impl std::fmt::Debug for Error {
             Error::Untrusted(e) => f.debug_tuple("Untrusted").field(e).finish(),
             Error::SignedOut => f.write_str("SignedOut"),
             Error::Pending(e) => f.debug_tuple("Pending").field(e).finish(),
+            Error::BlobMissing(e) => f.debug_tuple("BlobMissing").field(e).finish(),
             Error::AppendPersistFailed { appended, detail } => {
                 f.debug_struct("AppendPersistFailed").field("appended", appended).field("detail", detail).finish()
             }
@@ -136,6 +141,7 @@ impl std::fmt::Display for Error {
             Error::Untrusted(e) => write!(f, "untrusted: {e}"),
             Error::SignedOut => f.write_str("signed out"),
             Error::Pending(what) => write!(f, "{what} is not here yet"),
+            Error::BlobMissing(name) => write!(f, "referenced blob {name} is missing"),
             Error::AppendPersistFailed { detail, .. } => write!(f, "host: {detail}"),
             Error::SnapshotPersistFailed { detail, .. } => write!(f, "host: {detail}"),
             Error::KeyFilePersistFailed { detail, .. } => write!(f, "host: {detail}"),

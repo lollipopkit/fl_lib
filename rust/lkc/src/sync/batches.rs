@@ -154,7 +154,7 @@ impl<S: Store> SyncClient<S> {
         }
         if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq, &self.observer_at_for(auth_gen, ticket, session)).await {
             if e.kind == Kind::Invalid {
-                let still_active = {
+                let still_current = {
                     let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                     self.session
@@ -162,12 +162,15 @@ impl<S: Store> SyncClient<S> {
                             if slot.generation == auth_gen && guard.generation == auth_gen && guard.session == Some(session) {
                                 let id = guard.next_id();
                                 guard.batches.insert(commit_key, (id, res.clone()));
+                                true
+                            } else {
+                                false
                             }
                         })
-                        .is_some()
+                        .unwrap_or(false)
                 };
-                if !still_active {
-                    return Err(Error::new(Kind::SignedOut, "session changed during append").with_committed(Committed::Batch(res)));
+                if !still_current {
+                    return Err(Error::new(Kind::SignedOut, "session or auth changed during append").with_committed(Committed::Batch(res)));
                 }
                 return Err(e.with_committed(Committed::Batch(res)));
             }

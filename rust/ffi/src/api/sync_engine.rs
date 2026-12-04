@@ -77,6 +77,7 @@ impl From<Error> for SyncEngineError {
             Error::Untrusted(d) => (K::Untrusted, d),
             Error::SignedOut => (K::SignedOut, String::new()),
             Error::Pending(what) => (K::Remote, format!("{what} is not here yet")),
+            Error::BlobMissing(name) => (K::Remote, format!("referenced blob {name} is missing")),
             Error::AppendPersistFailed { detail, .. } => (K::Host, detail),
             Error::SnapshotPersistFailed { detail, .. } => (K::Host, detail),
             Error::KeyFilePersistFailed { detail, .. } => (K::Host, detail),

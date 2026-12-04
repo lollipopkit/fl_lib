@@ -254,10 +254,22 @@ impl BlobStore for MemLog {
 
 impl LogTransport for MemLog {
     async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+        self.append_with_blobs(key, body, Vec::new()).await
+    }
+
+    async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
         self.append_calls.fetch_add(1, Ordering::SeqCst);
         let mut s = self.lock();
         if let Some(&(seq, _, _)) = s.batches.iter().find(|(_, k, _)| *k == key) {
             return Ok(Appended { log: s.log.clone(), seq, compact: false });
+        }
+        // Enforce blob-reference safety atomically under the same lock as
+        // `delete_blob_if_log_unchanged`: never commit a batch whose referenced
+        // blob was removed.
+        for name in &blobs {
+            if !s.blobs.contains_key(name) {
+                return Err(Error::BlobMissing(name.clone()));
+            }
         }
         let covered = s.snapshot.as_ref().map_or(0, |(seq, _)| *seq);
         let live = s.batches.iter().filter(|(seq, _, _)| *seq > covered).count();
