@@ -619,6 +619,76 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         Ok(Some((ops, bindings)))
     }
 
+    /// Computes a deterministic local-only fingerprint of the records and
+    /// passed ops that [`Self::snapshot_ops_bound`] would include, without
+    /// performing any remote blob requests. Returns `Ok(None)` when a record
+    /// cannot be stably read.
+    pub async fn snapshot_state_fingerprint(&self, run: &Run<'_>) -> Result<Option<[u8; 32]>> {
+        const MAX_REREADS: usize = 3;
+        self.host.stamp().await?;
+        let mut all: Vec<Stamped> = self.host.all().await?.into_iter().filter(|r| run.carries(&r.c)).collect();
+        all.sort_by(|a, b| a.c.cmp(&b.c).then_with(|| a.id.cmp(&b.id)));
+        let held: HashSet<(&str, &str)> = all.iter().map(|r| (r.c.as_str(), r.id.as_str())).collect();
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"sync-snapshot-state-v1\0");
+        for chunk in all.chunks(READ_CHUNK) {
+            let mut to_read: Vec<(usize, Hlc)> = chunk.iter().enumerate().map(|(i, r)| (i, r.h)).collect();
+            let mut resolved: Vec<Option<(Hlc, Read)>> = vec![None; chunk.len()];
+            for _ in 0..MAX_REREADS {
+                let ids: Vec<(String, String)> = to_read.iter().map(|&(i, _)| (chunk[i].c.clone(), chunk[i].id.clone())).collect();
+                let read = self.host.read(ids.clone()).await?;
+                if read.len() != to_read.len() {
+                    return Err(Error::Host(format!("read {} of {} records", read.len(), to_read.len())));
+                }
+                self.host.stamp().await?;
+                let after_stamps = self.host.stamps(ids).await?;
+                if after_stamps.len() != to_read.len() {
+                    return Err(Error::Host(format!("stamps {} of {} records", after_stamps.len(), to_read.len())));
+                }
+                let mut retry = Vec::new();
+                for (((idx, h_before), val), h_after) in to_read.into_iter().zip(read).zip(after_stamps) {
+                    match h_after {
+                        Some(h_after) if h_after == h_before => {
+                            resolved[idx] = Some((h_before, val));
+                        }
+                        Some(h_after) => retry.push((idx, h_after)),
+                        None => resolved[idx] = Some((h_before, Read::Silent)),
+                    }
+                }
+                if retry.is_empty() {
+                    break;
+                }
+                to_read = retry;
+            }
+            for (r, item) in chunk.iter().zip(resolved) {
+                let Some((emit_h, val)) = item else {
+                    return Ok(None);
+                };
+                let d = match val {
+                    Read::Unread => return Ok(None),
+                    Read::Silent => continue,
+                    Read::Gone => None,
+                    Read::Value(v) => Some(v),
+                };
+                hash_snapshot_entry(&mut h, &r.c, &r.id, emit_h, &d);
+            }
+        }
+        h.update(&[0xff]);
+        let mut passed: Vec<Op> = self
+            .host
+            .passed(self.prefix.to_string())
+            .await?
+            .into_iter()
+            .filter(|op| !run.carries(&op.c) || !held.contains(&(op.c.as_str(), op.id.as_str())))
+            .collect();
+        passed.sort_by(|a, b| a.c.cmp(&b.c).then_with(|| a.id.cmp(&b.id)));
+        for op in passed {
+            hash_snapshot_entry(&mut h, &op.c, &op.id, op.h, &op.d);
+        }
+        Ok(Some(*h.finalize().as_bytes()))
+    }
+
     /// The ops that win over what is here written, then [state] set. Without
     /// [received] (nothing here reads the batch), only the state. With
     /// [wait_for_blobs], nothing is written while a blob is not there yet
@@ -1222,6 +1292,18 @@ fn scoped_blob_seed(op: &Op) -> String {
 /// Fixed-size canonical fingerprint of an `Option<Value>`, preserving
 /// `None`/`Some` distinction and `serde_json::Value`'s equality semantics
 /// without keeping cloned payloads in memory.
+fn hash_snapshot_entry(h: &mut blake3::Hasher, c: &str, id: &str, stamp: Hlc, d: &Option<Value>) {
+    h.update(&[0x01]);
+    h.update(&(c.len() as u64).to_le_bytes());
+    h.update(c.as_bytes());
+    h.update(&(id.len() as u64).to_le_bytes());
+    h.update(id.as_bytes());
+    let stamp_text = stamp.to_string();
+    h.update(&(stamp_text.len() as u64).to_le_bytes());
+    h.update(stamp_text.as_bytes());
+    h.update(&value_fingerprint(d));
+}
+
 fn value_fingerprint(value: &Option<Value>) -> [u8; 32] {
     // Detect at runtime whether Cargo unified `serde_json/arbitrary_precision`
     // into the build: when enabled, `Number` equality compares exact decimal
