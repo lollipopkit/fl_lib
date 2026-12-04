@@ -18,6 +18,19 @@ Map<String, String> reproducibleCargoEnvironment({
   return {'CARGO_ENCODED_RUSTFLAGS': flags.join(_encodedRustFlagSeparator)};
 }
 
+/// The release profile without its whole-program optimization, for a build
+/// that links nothing: Flutter's debug builds (`flutter run`, `flutter test`).
+/// The hook builds with `--release` in every mode; `lto` and
+/// `codegen-units = 1` there are for what ships, and serialize the slowest
+/// part of a cold build.
+Map<String, String> debugBuildCargoEnvironment({required bool linkingEnabled}) =>
+    linkingEnabled
+        ? const {}
+        : const {
+            'CARGO_PROFILE_RELEASE_LTO': 'false',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16',
+          };
+
 String? _inheritedEncodedRustFlags(Map<String, String> environment) {
   final encoded = environment['CARGO_ENCODED_RUSTFLAGS'];
   if (encoded != null && encoded.isNotEmpty) return encoded;
