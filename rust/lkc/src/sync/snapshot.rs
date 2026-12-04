@@ -46,7 +46,7 @@ impl<S: Store> SyncClient<S> {
         if expected_id.is_some() {
             for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                 let Some(entry_id) = expected_id else { break };
-                let flushed = auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await;
+                let flushed = auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await;
                 let current_log = auth.signed_log_id(&self.app).await;
                 match flushed {
                     Ok(()) => {
@@ -110,7 +110,7 @@ impl<S: Store> SyncClient<S> {
                             CacheCheck::Hit(etag) => return Ok(etag),
                             CacheCheck::HitAndRecordLog(log_id, etag) => {
                                 let compatible = match auth
-                                    .record_snapshot_if_log_compatible(&self.app, Some(&log_id), seq, &self.observer(auth_gen))
+                                    .record_snapshot_if_log_compatible(&self.app, Some(&log_id), seq, &self.observer_for(auth_gen, session))
                                     .await
                                 {
                                     Ok(compatible) => compatible,
@@ -256,7 +256,7 @@ impl<S: Store> SyncClient<S> {
             }
             self.ensure_personal_gen(auth_gen)?;
         }
-        auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
+        auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await?;
         self.ensure_personal_gen(auth_gen)?;
         if let Some(entry_id) = gone_entry
             && !self.settle_committed_snapshots(auth_gen, Settle::Entry(commit_key.clone(), entry_id))
@@ -281,21 +281,77 @@ impl<S: Store> SyncClient<S> {
             }
             other => other?,
         };
+        // Reject a conflicting `Sync-Log` acknowledgement instead of recording
+        // a confirmed receipt or polluting `observed_log` with the unverified
+        // header; store an `Unknown` recovery entry (unless a newer observation
+        // already replaced `log`) so retry reconciles `/snapshot`.
+        if let Some(log_id) = resp_log.as_deref()
+            && log_id != log
+        {
+            let mismatch = Error::new(Kind::Invalid, format!("{}: snapshot answered Sync-Log {log_id} for {log}", self.app));
+            let retain = {
+                if self.session.identity() != Some(session) {
+                    false
+                } else {
+                    let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.generation == auth_gen && slot.auth.is_some() {
+                        let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.generation == auth_gen && guard.session == Some(session) {
+                            let superseded = guard.observed_ticket > ticket && guard.observed_log.as_deref() != Some(log);
+                            if !superseded {
+                                if !guard.snapshots.contains_key(&commit_key) {
+                                    let id = guard.next_id();
+                                    guard.snapshots.insert(commit_key, (id, SnapshotLogBinding::Unknown, etag.clone()));
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if retain {
+                return Err(mismatch.with_committed(Committed::Snapshot { etag, seq, log: None }));
+            }
+            return Err(mismatch);
+        }
         // On a log another observation replaced meanwhile, only its marker is
         // kept: the newer log's binding stays.
+        if self.session.identity() != Some(session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during snapshot write")
+                .with_committed(Committed::Snapshot { etag, seq, log: resp_log }));
+        }
         let recorded = match resp_log.as_deref() {
-            Some(log_id) => auth.record_snapshot_if_log_compatible(&self.app, Some(log_id), seq, &self.observer_at(auth_gen, ticket)).await.map(drop),
-            None => auth.record_snapshot_written_on(&self.app, None, seq).await,
+            Some(log_id) => auth.record_snapshot_if_log_compatible(&self.app, Some(log_id), seq, &self.observer_at_for(auth_gen, ticket, session)).await.map(drop),
+            None => auth
+                .record_snapshot_written_on_checked(&self.app, None, seq, || {
+                    self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)
+                })
+                .await,
         };
         if let Err(e) = recorded {
             if e.kind == Kind::Invalid {
                 // Answered on its log whatever is saved: observed in its
                 // request's place, so a retry finds it still current. A log a
                 // later request observed replaced keeps no receipt.
-                if let Some(log_id) = resp_log.as_deref()
-                    && !auth.ordered_observation(|| self.retain_log_commits(auth_gen, Some(log_id), ticket)).await?
-                {
-                    return Err(e);
+                if let Some(log_id) = resp_log.as_deref() {
+                    match auth
+                        .ordered_observation(|| self.retain_log_commits_for(auth_gen, session, Some(log_id), ticket))
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return Err(e),
+                        Err(retain_err) if retain_err.kind == Kind::SignedOut => {
+                            return Err(retain_err.with_committed(Committed::Snapshot { etag, seq, log: resp_log }));
+                        }
+                        Err(retain_err) => return Err(retain_err),
+                    }
                 }
                 let committed_log = resp_log.clone();
                 // Unanswered, it is of the log it was signed for, which a
@@ -305,7 +361,7 @@ impl<S: Store> SyncClient<S> {
                     None => SnapshotLogBinding::Assumed(log.to_string()),
                 };
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.generation == auth_gen {
+                if slot.generation == auth_gen && self.session.identity() == Some(session) {
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                     // One recorded meanwhile by another write of the same
                     // snapshot stays: a retry holding it still finds it.
@@ -316,7 +372,14 @@ impl<S: Store> SyncClient<S> {
                 }
                 return Err(e.with_committed(Committed::Snapshot { etag, seq, log: committed_log }));
             }
+            if e.kind == Kind::SignedOut {
+                return Err(e.with_committed(Committed::Snapshot { etag, seq, log: resp_log }));
+            }
             return Err(e);
+        }
+        if self.session.identity() != Some(session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during snapshot write")
+                .with_committed(Committed::Snapshot { etag, seq, log: resp_log }));
         }
         Ok(etag)
     }
@@ -381,20 +444,23 @@ impl<S: Store> SyncClient<S> {
                     && digest == expected_digest
                     && log.is_none_or(|l| l == snap.log);
                 let verified = auth
-                    .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer(auth_gen))
+                    .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_for(auth_gen, session))
                     .await;
                 if matches!(verified, Ok(false)) {
                     // Another log observed live: nothing was bound to this one.
                     self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)?;
                     return Ok(ReconciledSnapshot::Conflicted);
                 }
                 if let Err(e) = verified {
                     self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)?;
                     if e.kind == Kind::Invalid && same_snapshot {
                         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                         if slot.generation == auth_gen && slot.auth.is_some() {
                             let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                             if guard.generation == auth_gen
+                                && guard.session == Some(session)
                                 && let Some((cur_id, binding, _)) = guard.snapshots.get_mut(&commit_key)
                                 && *cur_id == entry_id
                             {
@@ -416,10 +482,11 @@ impl<S: Store> SyncClient<S> {
                     return Err(e);
                 }
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.generation == auth_gen && slot.auth.is_some() {
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == auth_gen {
+                    if guard.generation == auth_gen && guard.session == Some(session) {
                         // A log observed live under `auth_gen` takes precedence:
                         // its observation and recovery entries stay. Only an
                         // unsigned snapshot gets here unordered by the verification.
@@ -443,6 +510,7 @@ impl<S: Store> SyncClient<S> {
                 }
                 drop(slot);
                 self.ensure_personal_gen(auth_gen)?;
+                self.same_session(session)?;
                 Ok(ReconciledSnapshot::Gone)
             }
             Fetched::Unchanged => Err(Error::new(Kind::Invalid, "a snapshot answered 304")),

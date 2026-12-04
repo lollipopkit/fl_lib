@@ -175,6 +175,8 @@ abstract class SyncIface<T extends Mergeable, I> {
     return '${rs.runtimeType}@${digest.substring(0, 12)}:$tag';
   }
 
+  final _cycleBackupZoneKey = Object();
+
   /// Backup data to remote storage.
   FutureOr<void> backup([RemoteStorage<I>? rs]) async {
     rs ??= await remoteStorage;
@@ -182,7 +184,8 @@ abstract class SyncIface<T extends Mergeable, I> {
       Loggers.app.warning('No remote storage available');
       return;
     }
-    final expectedIdentity = identical(rs, _currentSyncStorage) ? (_currentSyncIdentity ?? rs.identity) : rs.identity;
+    final cycle = Zone.current[_cycleBackupZoneKey] as (RemoteStorage<I>, String)?;
+    final expectedIdentity = cycle != null && identical(rs, cycle.$1) ? cycle.$2 : rs.identity;
     if (rs.identity != expectedIdentity) return;
 
     await saveToFile();
@@ -332,18 +335,15 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// storage a cycle is downloading from (e.g. while switching sync channels).
   RemoteStorage<I>? get currentSyncStorage => _currentSyncStorage;
   RemoteStorage<I>? _currentSyncStorage;
-  String? _currentSyncIdentity;
 
   /// Download, merge, upload, record. [beforeRemote] is the remote's tag as
   /// read before, null when not read.
   Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote, String startIdentity) async {
     _currentSyncStorage = rs;
-    _currentSyncIdentity = startIdentity;
     try {
       await _runCycle(rs, beforeRemote, startIdentity);
     } finally {
       _currentSyncStorage = null;
-      _currentSyncIdentity = null;
     }
   }
 
@@ -407,7 +407,10 @@ abstract class SyncIface<T extends Mergeable, I> {
     await Future.delayed(const Duration(milliseconds: 77));
     if (rs.identity != startIdentity) return;
     final writtenBefore = _writtenTag(rs);
-    await backup(rs);
+    await runZoned(
+      () => backup(rs),
+      zoneValues: {_cycleBackupZoneKey: (rs, startIdentity)},
+    );
     if (rs.identity != startIdentity) return;
 
     // Only here, and only on the path that got this far. Every early return

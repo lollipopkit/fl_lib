@@ -82,8 +82,7 @@ final class LkcTeamAccount {
         final opened = await t.accountKey(passphrase: passphrase, secretKey: secretKey, allowLegacy: !upgraded);
         if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
         if (opened.twoFactor()) await LkcClient.markAccountKey2fa(uid);
-        final key = opened.key();
-        await _put(uid, key);
+        final key = await _put(uid, opened.key(), teams: t);
         return (t, key);
       });
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
@@ -112,8 +111,8 @@ final class LkcTeamAccount {
         );
         if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
         if (secretKey != null) await LkcClient.markAccountKey2fa(uid);
-        await _put(uid, key);
-        return (t, key);
+        final kept = await _put(uid, key, teams: t);
+        return (t, kept);
       });
       if (client.user.value?.id != uid) throw StateError('LK Cloud: account changed');
       await client.updatePersonalAuthKey(key);
@@ -122,11 +121,18 @@ final class LkcTeamAccount {
     return (teams, await teams.rewrapTeams());
   }
 
-  /// [key], from the key file itself, kept for [uid].
-  Future<void> _put(String uid, LkcAccountKey key) async {
-    if (!await LkcAccountKeyStore.put(uid, key, stillValid: () => client.user.value?.id == uid)) {
+  /// [key], from the key file itself, kept for [uid] under [teams]'s session
+  /// without rolling back a strictly newer key already stored.
+  Future<LkcAccountKey> _put(String uid, LkcAccountKey key, {required LkcTeams teams}) async {
+    final kept = await LkcAccountKeyStore.putIfNotOlder(
+      uid,
+      key,
+      stillValid: () => client.isBoundUser(uid) && teams.current(),
+    );
+    if (kept == null) {
       throw StateError('LK Cloud: account changed');
     }
+    return kept;
   }
 
   /// Forgets the account key here; it stays on LK Cloud, and in iCloud

@@ -74,8 +74,7 @@ async fn main() {
     session.sign_in(tokens).await.expect("session");
 
     let passphrase = std::env::var("LKC_KEY_PASSPHRASE").ok();
-    let secret_key = std::env::var("LKC_SECRET_KEY").ok().map(|s| SecretKey::parse(&s).expect("LKC_SECRET_KEY"));
-    let result = tokio::spawn(run(session.clone(), me, passphrase, secret_key)).await;
+    let result = tokio::spawn(run(session.clone(), me, passphrase)).await;
     session.sign_out("the e2e run ended".into()).await;
     println!("signed out");
     if let Err(e) = result {
@@ -84,7 +83,7 @@ async fn main() {
     println!("all passed");
 }
 
-async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<String>, secret_key: Option<SecretKey>) {
+async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<String>) {
     let dir = std::env::temp_dir().join(format!("fl-lkc-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let name = format!("e2e-{}.age", fl_lkc::now_ms());
@@ -142,7 +141,10 @@ async fn run(session: Arc<Session<Memory>>, me: String, passphrase: Option<Strin
     // The signed run keeps nothing on disk.
     let _ = std::fs::remove_dir_all(&dir);
     match passphrase {
-        Some(p) => signed(session, &me, &p, secret_key.as_ref()).await,
+        Some(p) => {
+            let secret_key = std::env::var("LKC_SECRET_KEY").ok().map(|s| SecretKey::parse(&s).expect("LKC_SECRET_KEY"));
+            signed(session, &me, &p, secret_key.as_ref()).await;
+        }
         None => println!("signed log skipped: no LKC_KEY_PASSPHRASE"),
     }
 }

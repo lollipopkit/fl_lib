@@ -633,17 +633,23 @@ struct PendingLogObserver<'a, S: Store> {
     client: &'a SyncClient<S>,
     auth_gen: u64,
     ticket: Option<u64>,
+    session: Option<u64>,
 }
 
 impl<S: Store> PendingLogObserver<'_, S> {
     fn with_pending<T>(&self, f: impl FnOnce(&mut PendingCommits) -> T) -> Result<T, Error> {
         let changed = || Error::new(Kind::SignedOut, "personal signing auth changed during write");
+        if let Some(expected) = self.session
+            && self.client.session.identity() != Some(expected)
+        {
+            return Err(Error::new(Kind::SignedOut, "session changed during write"));
+        }
         let slot = self.client.personal.lock().unwrap_or_else(|e| e.into_inner());
         if slot.generation != self.auth_gen || slot.auth.is_none() {
             return Err(changed());
         }
         let mut guard = self.client.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation != self.auth_gen {
+        if guard.generation != self.auth_gen || self.session.is_some_and(|s| guard.session != Some(s)) {
             return Err(changed());
         }
         Ok(f(&mut guard))
@@ -795,12 +801,20 @@ impl<S: Store> SyncClient<S> {
 
     /// The observer for what is verified here under [auth_gen].
     fn observer(&self, auth_gen: u64) -> PendingLogObserver<'_, S> {
-        PendingLogObserver { client: self, auth_gen, ticket: None }
+        PendingLogObserver { client: self, auth_gen, ticket: None, session: None }
+    }
+
+    fn observer_for(&self, auth_gen: u64, session: u64) -> PendingLogObserver<'_, S> {
+        PendingLogObserver { client: self, auth_gen, ticket: None, session: Some(session) }
     }
 
     /// The observer for the answer of a request sent at [ticket].
     fn observer_at(&self, auth_gen: u64, ticket: u64) -> PendingLogObserver<'_, S> {
-        PendingLogObserver { client: self, auth_gen, ticket: Some(ticket) }
+        PendingLogObserver { client: self, auth_gen, ticket: Some(ticket), session: None }
+    }
+
+    fn observer_at_for(&self, auth_gen: u64, ticket: u64, session: u64) -> PendingLogObserver<'_, S> {
+        PendingLogObserver { client: self, auth_gen, ticket: Some(ticket), session: Some(session) }
     }
 
     fn personal_generation(&self) -> u64 {

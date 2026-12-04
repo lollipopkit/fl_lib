@@ -71,13 +71,14 @@ abstract final class LkcAccountKeyStore {
     if (hidden == _hiddenUnknown) return null;
     final text = await _prop(uid).read(limited: false);
     if (text == null || text.isEmpty) return null;
-    if (hidden != null) {
-      if (hidden == _fingerprint(text)) return null;
-      await _hidden(uid).write(null, limited: false);
-    }
+    if (hidden != null && hidden == _fingerprint(text)) return null;
     try {
       final key = LkcAccountKey.fromText(text: text);
-      return key.userId() == uid ? key : null;
+      if (key.userId() != uid) return null;
+      if (hidden != null) {
+        await _hidden(uid).write(null, limited: false);
+      }
+      return key;
     } catch (e) {
       Loggers.app.warning('Ignoring unreadable cached account key', e);
       return null;
@@ -108,6 +109,24 @@ abstract final class LkcAccountKeyStore {
     if (!stillValid()) return false;
     await _write(uid, key);
     return true;
+  });
+
+  /// Like [put], keeping a strictly newer descendant already held (a key that
+  /// follows [key] while [key] does not follow it) while still allowing
+  /// deliberate rotations and unrelated post-reset keys. Returns the key held
+  /// after, or null when [stillValid] says no.
+  static Future<LkcAccountKey?> putIfNotOlder(
+    String uid,
+    LkcAccountKey key, {
+    required bool Function() stillValid,
+  }) => _serial(uid, () async {
+    final earlier = await _heldUnlocked(uid);
+    if (!stillValid()) return null;
+    if (earlier != null && earlier.follows(earlier: key) && !key.follows(earlier: earlier)) {
+      return earlier;
+    }
+    await _write(uid, key);
+    return key;
   });
 
   static Future<void> _write(String uid, LkcAccountKey key) async {

@@ -781,12 +781,14 @@ async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
     type BatchEntry = (i64, String, Vec<u8>, Option<(String, String, String)>);
     let blobs: Arc<Mutex<BTreeMap<String, BlobEntry>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let log_batches: Arc<Mutex<Vec<BatchEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let hide_listing = Arc::new(AtomicBool::new(false));
+    let hide_blob: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let conflicts = Arc::new(AtomicU64::new(0));
     let log_id = "1a0a";
 
     let blobs_srv = blobs.clone();
     let batches_srv = log_batches.clone();
-    let hide_srv = hide_listing.clone();
+    let hide_srv = hide_blob.clone();
+    let conflicts_srv = conflicts.clone();
     let pub_srv = pub_key.clone();
     let rec_srv = recipient.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -833,16 +835,14 @@ async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
                 }
                 ("GET", "/v2/sync/serverbox") => {
-                    let items: Vec<Value> = if hide_srv.load(Ordering::SeqCst) {
-                        Vec::new()
-                    } else {
-                        blobs_srv
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .map(|(n, (_, sig))| json!({ "name": n, "etag": "e1", "size": 1, "updated_at": "2025-01-01T00:00:00Z", "signed": sig.is_some() }))
-                            .collect()
-                    };
+                    let hidden = hide_srv.lock().unwrap().clone();
+                    let items: Vec<Value> = blobs_srv
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(n, _)| hidden.as_deref() != Some(n.as_str()))
+                        .map(|(n, (_, sig))| json!({ "name": n, "etag": "e1", "size": 1, "updated_at": "2025-01-01T00:00:00Z", "signed": sig.is_some() }))
+                        .collect();
                     let body = json!({ "code": 0, "data": items }).to_string();
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
                 }
@@ -850,6 +850,7 @@ async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
                     let name = p.trim_start_matches("/v2/sync/serverbox/").to_string();
                     let mut map = blobs_srv.lock().unwrap();
                     if hdr("if-none-match").is_some() && map.contains_key(&name) {
+                        conflicts_srv.fetch_add(1, Ordering::SeqCst);
                         let body = json!({ "code": 4, "reason": "sync_conflict" }).to_string();
                         format!("HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
                     } else {
@@ -964,24 +965,28 @@ async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
     assert_eq!(dev_b.host.value("servers", "rec-a"), Some(val_a.clone()));
     assert_eq!(dev_b.host.value("servers", "rec-b"), Some(val_b.clone()));
 
-    // Simulate a concurrent device whose listing is stale (misses existing
-    // `Hlc::ZERO` blob) so its `put_blob_signed` hits HTTP 412 conflict: it
-    // must verify content, detect mismatch, and upload a distinct scoped blob.
-    hide_listing.store(true, Ordering::SeqCst);
+    // Simulate a concurrent device whose listing is stale (omits the shared
+    // base `Hlc::ZERO` blob name) and whose new record `"rec-0"` sorts before
+    // `"rec-a"`, so its `put_blob_signed` directly hits HTTP 412 conflict on
+    // the shared name, detects content mismatch, and uploads a scoped blob.
     let dev_c = Device::new("pw");
     *dev_c.secrets.secret_key.lock().unwrap() = sk_a;
     let sync_key_c = dev_c.key(&key_file).await.unwrap();
+    let base_zero_blob = format!("op-{}.age", sync_key_c.name_of(Hlc::ZERO.to_string().as_bytes()));
+    *hide_blob.lock().unwrap() = Some(base_zero_blob);
     let val_c = json!({ "payload": "C".repeat(70 << 10) });
-    dev_c.host.lock().records.insert(("servers".into(), "rec-c".into()), (Hlc::ZERO, Some(val_c.clone())));
+    dev_c.host.lock().records.insert(("servers".into(), "rec-0".into()), (Hlc::ZERO, Some(val_c.clone())));
+    let conflicts_before = conflicts.load(Ordering::SeqCst);
     let log_c = LogSync::new(dev_c.host.clone(), Arc::new(LkcLog::new(make_client().await, "u1".into()).unwrap()), sync_key_c);
     log_c.sync().await.unwrap();
+    assert_eq!(conflicts.load(Ordering::SeqCst) - conflicts_before, 1, "stale listing must hit exactly one HTTP 412 conflict");
     assert_eq!(blobs.lock().unwrap().len(), 3, "412 conflict on shared Hlc::ZERO must upload a distinct scoped signed blob");
-    hide_listing.store(false, Ordering::SeqCst);
+    *hide_blob.lock().unwrap() = None;
 
     log_b.sync().await.unwrap();
     assert_eq!(dev_b.host.value("servers", "rec-a"), Some(val_a));
     assert_eq!(dev_b.host.value("servers", "rec-b"), Some(val_b));
-    assert_eq!(dev_b.host.value("servers", "rec-c"), Some(val_c));
+    assert_eq!(dev_b.host.value("servers", "rec-0"), Some(val_c));
 
     server.abort();
 }

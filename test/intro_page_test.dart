@@ -971,12 +971,15 @@ void main() {
 
   testWidgets('tapping Done with an empty page list invokes onDone', (tester) async {
     var doneCalls = 0;
+    final closedGate = false.vn;
+    addTearDown(closedGate.dispose);
     await tester.pumpWidget(
       MaterialApp(
         localizationsDelegates: const [LibLocalizations.delegate],
         home: IntroPage(
           args: IntroPageArgs(
             pages: const [],
+            canProceed: (_) => closedGate,
             onDone: (_) => doneCalls++,
           ),
         ),

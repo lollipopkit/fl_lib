@@ -185,6 +185,10 @@ pub struct LogSync<H, T, S> {
     /// with its original key while unaccepted, or checkpointed directly without
     /// resending once accepted.
     unanswered: Mutex<Option<PendingAppend>>,
+    /// An empty superseding-compaction append that committed remotely while its
+    /// local signing watermark save failed: retried with the exact same key and
+    /// bytes so the transport flushes its receipt without posting another batch.
+    pending_superseding_append: Mutex<Option<(String, Vec<u8>)>>,
     /// A snapshot committed remotely whose local watermark save failed: retried
     /// with the exact same bytes so transport flushes local state without
     /// resending, then sweeps covered blobs.
@@ -208,6 +212,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             core: Core::new(host, transport.clone(), seal, PREFIX, Naming::Keyed),
             transport,
             unanswered: Mutex::new(None),
+            pending_superseding_append: Mutex::new(None),
             pending_snapshot: Mutex::new(None),
             pending_sweep: Mutex::new(None),
             compact_due: AtomicBool::new(false),
@@ -225,14 +230,14 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     pub async fn sync(&self) -> Result<()> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
-        let read = self.pull_in(&run).await;
+        let read = Box::pin(self.pull_in(&run)).await;
         let pending = if read.is_ok() { self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
         let defer_sweep = match pending {
             Some(pending)
                 if pending.log.is_some() && self.core.get(LOG).await? == pending.log && self.core.get_int(CURSOR).await? <= pending.seq =>
             {
                 let log_id = pending.log.as_deref().expect("checked is_some");
-                if self.sweep_deferred_if_unchanged(log_id, &pending).await {
+                if Box::pin(self.sweep_deferred_if_unchanged(log_id, &pending)).await {
                     let mut held = self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner());
                     if held.as_ref().is_some_and(|h| h.log == pending.log && h.seq == pending.seq) {
                         *held = None;
@@ -249,10 +254,13 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             Some(_) => true,
             None => false,
         };
-        let wrote_snapshot = self.push(&run).await?;
+        let wrote_snapshot = Box::pin(self.push(&run)).await?;
         if defer_sweep && !wrote_snapshot {
-            self.pull_in(&run).await?;
-            self.write_snapshot(&run).await?;
+            Box::pin(self.pull_in(&run)).await?;
+            Box::pin(self.write_snapshot(&run)).await?;
+        }
+        if read.is_ok() {
+            *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         read
     }
@@ -274,6 +282,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Self::forget(&*self.core.host).await?;
         // Sealed under what was carried before: its records are read again.
         *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.compact_due.store(false, Ordering::SeqCst);
@@ -324,36 +333,48 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
         self.flush_accepted_append(&run).await?;
-        let superseded_pull = match self.pull_in(&run).await {
+        let superseded_pull = match Box::pin(self.pull_in(&run)).await {
             Ok(()) => false,
-            Err(Error::Untrusted(_) | Error::Unreadable(_)) => true,
+            Err(Error::Untrusted(_) | Error::Unreadable(_)) => {
+                // Recover independently verifiable valid batches beyond the
+                // rejected batch before rekeying and superseding history.
+                Box::pin(self.recover_valid_batches(&run, None, None)).await?;
+                true
+            }
             Err(e) => return Err(e),
         };
+        // Any prior superseding empty batch was sealed under the old key;
+        // drop it before rekeying so a retry seals under the new key.
+        *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
         rekey.await?;
         if superseded_pull {
-            self.append_and_snapshot_superseding(&run).await
+            Box::pin(self.append_and_snapshot_superseding(&run)).await
         } else {
-            self.append_and_snapshot(&run).await
+            Box::pin(self.append_and_snapshot(&run)).await
         }
     }
 
     /// Syncs local records and writes a fresh snapshot at the new head under
     /// the current key, superseding any older unreadable or unbound legacy log
-    /// history without accepting untrusted historical batches.
+    /// history while recovering independently valid batches that follow it.
     pub async fn compact(&self) -> Result<()> {
         let run = self.core.run().await?;
         self.flush_pending_snapshot().await?;
         self.flush_accepted_append(&run).await?;
-        let superseded_pull = match self.pull_in(&run).await {
+        let superseded_pull = match Box::pin(self.pull_in(&run)).await {
             Ok(()) => false,
-            Err(Error::Untrusted(_) | Error::Unreadable(_)) => true,
+            Err(Error::Untrusted(_) | Error::Unreadable(_)) => {
+                Box::pin(self.recover_valid_batches(&run, None, None)).await?;
+                true
+            }
             Err(e) => return Err(e),
         };
         if superseded_pull {
-            return self.append_and_snapshot_superseding(&run).await;
+            return Box::pin(self.append_and_snapshot_superseding(&run)).await;
         }
-        self.push(&run).await?;
-        self.append_and_snapshot(&run).await
+        *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Box::pin(self.push(&run)).await?;
+        Box::pin(self.append_and_snapshot(&run)).await
     }
 
     /// Advances the log past any previous snapshot and lands a snapshot sealed
@@ -376,14 +397,162 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Err(Error::Host("snapshot stayed stale after retries".into()))
     }
 
+    /// Scans remote batches from local `(CURSOR, LOG)` (or starting at
+    /// [start_after] on [target_log]), applying every independently verifiable
+    /// valid batch into local host state while skipping only batches/snapshots
+    /// that fail with `Untrusted` or `Unreadable` — without advancing persisted
+    /// `CURSOR`. Returns the confirmed `(log, head)` when the end of the log is
+    /// reached.
+    async fn recover_valid_batches(
+        &self,
+        run: &Run<'_>,
+        start_after: Option<(String, i64)>,
+        stop_at_seq: Option<i64>,
+    ) -> Result<Option<(String, i64)>> {
+        const MAX_SCAN_PAGES: usize = 256;
+        let scan = async {
+            self.core.begin_read();
+            let mut covering: Option<Option<Covering>> = None;
+            let (mut log, mut cursor) = match start_after {
+                Some((l, c)) => (Some(l), c),
+                None => {
+                    let c = self.core.get_int(CURSOR).await?;
+                    let l = if c == 0 { None } else { self.core.get(LOG).await? };
+                    (l, c)
+                }
+            };
+            let mut head = cursor;
+            let mut reached_end = false;
+            for _ in 0..MAX_SCAN_PAGES {
+                match self.transport.read(cursor, log.clone()).await? {
+                    Page::Compacted { log: compacted_log } => {
+                        let Some(snapshot) = self.transport.snapshot().await? else {
+                            log = compacted_log;
+                            if cursor == 0 {
+                                reached_end = true;
+                                break;
+                            }
+                            cursor = 0;
+                            head = 0;
+                            continue;
+                        };
+                        match self.core.decode_bound(&snapshot.body, &format!("snapshot {}", snapshot.seq)).await {
+                            Ok(ops) => {
+                                if let Err(e) = self.core.apply_bound(run, ops, snapshot.signed, vec![], false).await {
+                                    match e {
+                                        Error::Untrusted(msg) | Error::Unreadable(msg) => {
+                                            self.core.host.warn(format!("Sync recovery skipped snapshot {}: {msg}", snapshot.seq));
+                                        }
+                                        other => return Err(other),
+                                    }
+                                }
+                            }
+                            Err(Error::Untrusted(msg) | Error::Unreadable(msg)) => {
+                                self.core.host.warn(format!("Sync recovery skipped snapshot {}: {msg}", snapshot.seq));
+                            }
+                            Err(other) => return Err(other),
+                        }
+                        log = Some(snapshot.log);
+                        cursor = snapshot.seq;
+                        head = snapshot.seq;
+                    }
+                    Page::Batches { log: page_log, batches, more } => {
+                        if let Some(l) = page_log.as_ref()
+                            && log.as_deref() != Some(l.as_str())
+                        {
+                            head = 0;
+                            log = Some(l.clone());
+                        }
+                        let mut page_max = None;
+                        for (seq, body, signed) in batches {
+                            if stop_at_seq.is_some_and(|limit| seq > limit) {
+                                reached_end = true;
+                                break;
+                            }
+                            page_max = Some(page_max.map_or(seq, |m: i64| m.max(seq)));
+                            let mut ops = match self.core.decode_bound(&body, &format!("batch {seq}")).await {
+                                Ok(ops) => ops,
+                                Err(Error::Untrusted(msg) | Error::Unreadable(msg)) => {
+                                    self.core.host.warn(format!("Sync recovery skipped batch {seq}: {msg}"));
+                                    continue;
+                                }
+                                Err(other) => return Err(other),
+                            };
+                            if !signed
+                                && let Some((batch_ops, bindings)) = ops.as_mut()
+                                && batch_ops.iter().any(|op| engine::blob_of(&op.d).is_some())
+                            {
+                                if covering.is_none() {
+                                    covering = Some(if self.transport.signs_blobs() {
+                                        match self.signed_snapshot_covering().await {
+                                            Ok(c) => c,
+                                            Err(Error::Untrusted(_) | Error::Unreadable(_)) => None,
+                                            Err(other) => return Err(other),
+                                        }
+                                    } else {
+                                        None
+                                    });
+                                }
+                                if let Some(Some(c)) = &covering
+                                    && log.as_ref() == Some(&c.log)
+                                    && c.seq >= seq
+                                {
+                                    bindings.covering = Some(Arc::clone(&c.blobs));
+                                }
+                            }
+                            if let Err(e) = self.core.apply_bound(run, ops, signed, vec![], false).await {
+                                match e {
+                                    Error::Untrusted(msg) | Error::Unreadable(msg) => {
+                                        self.core.host.warn(format!("Sync recovery skipped batch {seq}: {msg}"));
+                                    }
+                                    other => return Err(other),
+                                }
+                            }
+                        }
+                        if let Some(m) = page_max {
+                            head = head.max(m);
+                            cursor = head;
+                        }
+                        if reached_end || !more {
+                            reached_end = true;
+                            break;
+                        }
+                        if page_max.is_none() {
+                            return Err(Error::Remote("log scan reported more batches with an empty page".into()));
+                        }
+                    }
+                }
+            }
+            if !reached_end {
+                return Err(Error::Remote("log head scan did not reach end of log".into()));
+            }
+            Ok(log.filter(|_| head > 0).map(|l| (l, head)))
+        }
+        .await;
+        match scan {
+            Ok(found) => {
+                self.core.reading(run, Ok(())).await?;
+                Ok(found)
+            }
+            Err(e) => {
+                // Propagate the real error through `core.reading` so
+                // `Error::TooNew` still updates the `too_new` watch channel.
+                self.core.reading(run, Err(e)).await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Discovers the remote `(log, head)` without decoding historical batches,
     /// paginating across all available pages (and handling compaction) when the
-    /// remote log is full.
+    /// remote log is full. Fails rather than returning a partial head if the
+    /// scan limit is reached while `more` is still true.
     async fn discover_remote_head(&self) -> Result<(String, i64)> {
         const MAX_DISCOVER_PAGES: usize = 256;
         let mut cursor = self.core.get_int(CURSOR).await?;
         let mut log = if cursor == 0 { None } else { self.core.get(LOG).await? };
         let mut head = cursor;
+        let mut reached_end = false;
         for _ in 0..MAX_DISCOVER_PAGES {
             match self.transport.read(cursor, log.clone()).await? {
                 Page::Batches { log: Some(l), batches, more } => {
@@ -397,8 +566,12 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                         head = head.max(m);
                         cursor = head;
                     }
-                    if !more || page_max.is_none() {
+                    if !more {
+                        reached_end = true;
                         break;
+                    }
+                    if page_max.is_none() {
+                        return Err(Error::Remote("log head scan reported more batches with an empty page".into()));
                     }
                 }
                 Page::Batches { log: None, .. } => return Err(Error::LogFull),
@@ -408,6 +581,9 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                         cursor = snap.seq;
                         head = snap.seq;
                     } else {
+                        if cursor == 0 {
+                            return Err(Error::LogFull);
+                        }
                         log = None;
                         cursor = 0;
                         head = 0;
@@ -415,27 +591,58 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                 }
             }
         }
+        if !reached_end {
+            return Err(Error::Remote("log head scan did not reach end of log".into()));
+        }
         match log {
             Some(l) if head > 0 => Ok((l, head)),
             _ => Err(Error::LogFull),
         }
     }
 
-    /// Writes a fresh snapshot covering this device's trusted local state at
-    /// the remote head without decoding or accepting older untrusted/unreadable
-    /// batches (e.g. a pre-signing batch referencing an unbound legacy blob).
+    /// Writes a fresh snapshot covering this device's trusted local state (plus
+    /// all independently verifiable valid batches recovered from the log) at
+    /// the remote head, without accepting rejected untrusted/unreadable batches.
     async fn append_and_snapshot_superseding(&self, run: &Run<'_>) -> Result<()> {
         for _ in 0..3 {
-            let body = self.core.seal.seal(&engine::encode(&[], Map::new())?)?;
-            let (target_log, target_seq) = match self.transport.append(engine::new_key(), body).await {
-                Ok(appended) => (appended.log, appended.seq),
-                Err(Error::AppendPersistFailed { detail, .. }) => return Err(Error::Host(detail)),
-                Err(Error::LogFull) => self.discover_remote_head().await?,
+            let (key, body) = {
+                let held = self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_ref() {
+                    Some(existing) => existing.clone(),
+                    None => (engine::new_key(), self.core.seal.seal(&engine::encode(&[], Map::new())?)?),
+                }
+            };
+            let (target_log, target_seq) = match self.transport.append(key.clone(), body.clone()).await {
+                Ok(appended) => {
+                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    (appended.log, appended.seq)
+                }
+                Err(Error::AppendPersistFailed { detail, .. }) => {
+                    // Retain the committed append key/body so the next retry
+                    // flushes the transport's receipt cache without posting a
+                    // duplicate empty batch; keep local CURSOR unchanged until
+                    // the superseding snapshot lands.
+                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, body));
+                    return Err(Error::Host(detail));
+                }
+                Err(Error::LogFull) => {
+                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.discover_remote_head().await?
+                }
                 Err(e) => return Err(e),
             };
+            // Recover any valid batches that landed before `target_seq` and
+            // require confirmed coverage through `(target_log, target_seq)` so
+            // the superseding snapshot never retires unread valid edits.
+            let recovered = Box::pin(self.recover_valid_batches(run, None, Some(target_seq))).await?;
+            if !matches!(recovered, Some((ref l, seq)) if l == &target_log && seq >= target_seq) {
+                return Err(Error::Untrusted(format!(
+                    "log recovery could not confirm coverage through {target_log}@{target_seq}"
+                )));
+            }
             // Only advance local `(LOG, CURSOR)` AFTER the superseding snapshot
             // actually lands, so a snapshot failure never skips unread history.
-            match self.write_snapshot_at(run, target_log.clone(), target_seq).await? {
+            match Box::pin(self.write_snapshot_at(run, target_log.clone(), target_seq)).await? {
                 SnapWritten::Written => {
                     self.core
                         .put(vec![(LOG, Some(target_log)), (CURSOR, Some(target_seq.to_string()))])
@@ -765,7 +972,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let extra = bindings.extra_for(&ops);
         let body = core.seal.seal(&engine::encode(&ops, extra)?)?;
         let named: HashSet<String> = ops.iter().filter_map(|op| engine::blob_of(&op.d).map(str::to_string)).collect();
-        let put = self.transport.put_snapshot(log, cursor, body.clone()).await;
+        let put = self.transport.put_snapshot(log.clone(), cursor, body.clone()).await;
         // One is there now, written or committed: what was asked for is done.
         if matches!(put, Ok(_) | Err(Error::SnapshotPersistFailed { .. })) {
             self.compact_due.store(false, Ordering::SeqCst);
@@ -794,9 +1001,15 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             }
             Err(e) => return Err(e),
         }
-        // What it names is newer than any sweep waiting.
-        *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        core.sweep_blobs_as_of(named, created_at).await;
+        // Recheck that no batch landed after `cursor` before deleting each
+        // candidate; if the remote log moved, defer the sweep to a later cycle
+        // that covers the new batches.
+        let snap = PendingSnapshot { log: Some(log.clone()), seq: cursor, body: Vec::new(), named, created_at };
+        if Box::pin(self.sweep_deferred_if_unchanged(&log, &snap)).await {
+            *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        } else {
+            *self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        }
         Ok(SnapWritten::Written)
     }
 

@@ -113,7 +113,9 @@ impl<S: Store> LogTransport for LkcLog<S> {
         match self.on(self.client.append(&key, body)).await {
             Ok(a) => Ok(Appended { log: a.log, seq: a.seq, compact: a.compact }),
             Err(e) => {
-                if let Some(Committed::Batch(a)) = e.committed {
+                if e.kind == Kind::Invalid
+                    && let Some(Committed::Batch(a)) = e.committed
+                {
                     return Err(Error::AppendPersistFailed {
                         appended: Appended { log: a.log, seq: a.seq, compact: a.compact },
                         detail: e.detail,
@@ -141,7 +143,9 @@ impl<S: Store> LogTransport for LkcLog<S> {
             Ok(_) => Ok(true),
             Err(LkcError { kind: Kind::Refused(reason), .. }) if reason == "sync_snapshot_stale" => Ok(false),
             Err(e) => {
-                if let Some(Committed::Snapshot { log, seq, .. }) = e.committed {
+                if e.kind == Kind::Invalid
+                    && let Some(Committed::Snapshot { log, seq, .. }) = e.committed
+                {
                     return Err(Error::SnapshotPersistFailed { log, seq, detail: e.detail });
                 }
                 Err(remote(e))

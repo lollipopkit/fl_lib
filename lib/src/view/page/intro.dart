@@ -456,7 +456,7 @@ final class _IntroPageState extends State<IntroPage> {
   }
 
   Widget _buildNext(BuildContext context) {
-    final gate = _args.canProceed?.call(_currentPage.value);
+    final gate = _pageCount == 0 ? null : _args.canProceed?.call(_currentPage.value);
     return ValBuilder(
       listenable: _unsettled,
       builder: (unsettled) {

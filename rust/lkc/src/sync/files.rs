@@ -518,7 +518,7 @@ impl<S: Store> SyncClient<S> {
         let start_session = self.call_session()?;
         let (start_gen, start_personal_attached) = {
             let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-            (slot.generation, slot.auth.is_some())
+            (slot.generation, self.team.is_none() && slot.auth.is_some())
         };
         #[cfg(test)]
         if let Some(notify) = self.before_file_lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -666,6 +666,9 @@ impl<S: Store> SyncClient<S> {
             } else {
                 self.publish_verified(start_session, auth_gen, staged, to)?;
             }
+        } else {
+            self.ensure_personal_gen(auth_gen)?;
+            self.same_session(start_session)?;
         }
         Ok(fetched)
     }

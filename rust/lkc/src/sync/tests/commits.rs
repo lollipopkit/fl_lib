@@ -717,7 +717,7 @@ async fn a_snapshot_committed_on_a_log_a_later_read_replaced_keeps_no_receipt() 
     sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     let s1 = sync.clone();
-    let mut put = tokio::spawn(async move { s1.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await });
+    let mut put = tokio::spawn(async move { s1.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await });
     reach("PUT at the fixture", &put_arrived, &mut put).await;
     // Log 8c3d observed by a read sent after the PUT, then its answer on
     // 7a2b is not saved.
@@ -726,7 +726,7 @@ async fn a_snapshot_committed_on_a_log_a_later_read_replaced_keeps_no_receipt() 
     release_tx.send(()).unwrap();
     assert!(put.await.unwrap().unwrap_err().committed.is_none());
     keeper.fail.store(false, Ordering::SeqCst);
-    sync.put_snapshot_bytes("6f1c", 2, b"snap".to_vec()).await.unwrap();
+    sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap();
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2, "sent again");
 }
 
@@ -779,20 +779,34 @@ async fn a_receipt_for_another_log_than_the_one_asked_for_is_not_answered() {
     let key = AccountKey::generate("u1");
     let pub_key = key.signing_public();
     let recipient = key.recipient();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let puts_srv = puts.clone();
     let (fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
         ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
-        ("PUT", "/v2/sync/serverbox/snapshot") => written("s-committed").header("Sync-Log", "7a2b"),
+        ("PUT", "/v2/sync/serverbox/snapshot") => {
+            if puts_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                written("s-committed").header("Sync-Log", "7a2b")
+            } else {
+                written("s-8c3d").header("Sync-Log", "8c3d")
+            }
+        }
         _ => Response::status(404),
     })
     .await;
     let keeper = TestKeeper::new();
-    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
-    // Asked for log 8c3d, server answered Sync-Log: 7a2b; its binding not saved.
+    let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
+    // Asked for log 8c3d, server answered Sync-Log: 7a2b: must be rejected as
+    // a conflicting acknowledgement without recording a confirmed receipt.
     keeper.fail.store(true, Ordering::SeqCst);
-    assert!(sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err().committed.is_some());
+    let first_err = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err();
+    assert_eq!(first_err.kind, Kind::Invalid);
+    assert!(matches!(first_err.committed, Some(Committed::Snapshot { log: None, .. })));
     keeper.fail.store(false, Ordering::SeqCst);
-    // Retrying for log 8c3d finds the same receipt key but rejects the
-    // conflicting 7a2b binding and sends a fresh PUT.
-    let _ = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await;
+    // Retrying for log 8c3d reconciles `/snapshot` (404 -> Gone), sends a fresh
+    // PUT, returns the 8c3d ETag, and binds 8c3d in auth.
+    let etag = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap();
+    assert_eq!(etag, "s-8c3d");
+    assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("8c3d"));
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").iter().filter(|r| r.method == "PUT").count(), 2);
 }

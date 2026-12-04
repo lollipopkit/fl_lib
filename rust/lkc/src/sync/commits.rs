@@ -319,9 +319,22 @@ impl<S: Store> SyncClient<S> {
     /// that one is newer and keeps what is bound to it. Personal auth
     /// replaced since [auth_gen]: what it observed is not taken.
     pub(super) fn retain_log_commits(&self, auth_gen: u64, observed_log: Option<&str>, ticket: u64) -> Result<bool, Error> {
+        self.retain_log_commits_inner(auth_gen, None, observed_log, ticket)
+    }
+
+    pub(super) fn retain_log_commits_for(&self, auth_gen: u64, session: u64, observed_log: Option<&str>, ticket: u64) -> Result<bool, Error> {
+        self.retain_log_commits_inner(auth_gen, Some(session), observed_log, ticket)
+    }
+
+    fn retain_log_commits_inner(&self, auth_gen: u64, session: Option<u64>, observed_log: Option<&str>, ticket: u64) -> Result<bool, Error> {
+        if let Some(expected) = session
+            && self.session.identity() != Some(expected)
+        {
+            return Err(Error::new(Kind::SignedOut, "session changed during request"));
+        }
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.generation != auth_gen || guard.generation != auth_gen {
+        if slot.generation != auth_gen || guard.generation != auth_gen || session.is_some_and(|s| guard.session != Some(s)) {
             return Err(Error::new(Kind::SignedOut, "personal signing auth changed during request"));
         }
         Ok(match observed_log {

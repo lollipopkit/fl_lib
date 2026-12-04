@@ -162,7 +162,12 @@ async fn detached_snapshot_binding_is_persisted_only_once_accepted() {
         Kind::Invalid
     );
     assert_eq!(auth2.signed_log_id("serverbox").await.as_deref(), Some("log-a"));
-    let restored = PersonalVersions::from_json(&keeper2.saved.lock().unwrap()).unwrap();
+    let raw_saved = keeper2.saved.lock().unwrap().clone();
+    let raw_json: serde_json::Value = serde_json::from_str(&raw_saved).unwrap();
+    assert_eq!(raw_json["signed_log_ids"]["serverbox"], "log-b");
+    assert_eq!(raw_json["staged"]["serverbox"]["log"], "log-a");
+    assert_eq!(raw_json["staged"]["serverbox"]["from"], 5);
+    let restored = PersonalVersions::from_json(&raw_saved).unwrap();
     assert_eq!(restored.signed_log_ids.get("serverbox").map(String::as_str), Some("log-a"));
     assert_eq!(restored.log_signed_from("serverbox"), Some(5));
 }

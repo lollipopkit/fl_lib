@@ -376,11 +376,12 @@ impl LkcTeams {
             Some(existing) => existing,
             None => {
                 // Never upload a fresh unrelated account key when `/v2/keys`
-                // already holds a signing head; leave the file absent so
-                // explicit recovery is required.
+                // already holds a signing head; leave the file absent and
+                // direct the caller to restore `lkc/identity.age` from backup
+                // or explicitly clear the remote signing head out-of-band.
                 if self.api().has_signing_head().await? {
                     return Err(TeamError::Untrusted(
-                        "account key file missing while remote signing key head exists; refusing silent reset".into(),
+                        "account key file missing while remote signing key head exists; restore lkc/identity.age from backup or explicitly clear the remote signing head".into(),
                     )
                     .into());
                 }

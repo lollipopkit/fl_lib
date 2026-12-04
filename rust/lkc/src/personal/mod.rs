@@ -511,7 +511,21 @@ impl PersonalAuth {
     }
 
     pub async fn record_snapshot_written_on(&self, app: &str, log: Option<&str>, seq: i64) -> Result<(), Error> {
+        self.record_snapshot_written_on_checked(app, log, seq, || Ok(())).await
+    }
+
+    /// Like [`Self::record_snapshot_written_on`], invoking [check] after
+    /// acquiring `self.versions` so callers can verify session/auth validity
+    /// under the lock before mutating or saving state.
+    pub async fn record_snapshot_written_on_checked(
+        &self,
+        app: &str,
+        log: Option<&str>,
+        seq: i64,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
+        check()?;
         if let Some(l) = log {
             held.recorded_log_ids.insert(app.to_string(), l.to_string());
         }

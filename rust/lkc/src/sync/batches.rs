@@ -29,7 +29,7 @@ impl<S: Store> SyncClient<S> {
         if expected_id.is_some() {
             for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                 let Some(entry_id) = expected_id else { break };
-                let flushed = auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await;
+                let flushed = auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await;
                 match flushed {
                     Ok(()) => {
                         // A result kept for another session is not this one's.
@@ -124,7 +124,7 @@ impl<S: Store> SyncClient<S> {
             }
             self.ensure_personal_gen(auth_gen)?;
         }
-        auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
+        auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await?;
         self.ensure_personal_gen(auth_gen)?;
         self.same_session(session)?;
         auth.ensure_published(&self.session, session, false).await?;
@@ -145,11 +145,17 @@ impl<S: Store> SyncClient<S> {
             other => other?,
         };
         // Answered on a log another observation replaced meanwhile: it stays
-        // that one's, its state and binding untouched.
-        if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq, &self.observer_at(auth_gen, ticket)).await {
+        // that one's, its state and binding untouched. Check the sending
+        // session before recording and through the observer so an ended
+        // session never updates the replacement session's state while still
+        // surfacing the committed receipt to the caller.
+        if self.session.identity() != Some(session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during append").with_committed(Committed::Batch(res)));
+        }
+        if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq, &self.observer_at_for(auth_gen, ticket, session)).await {
             if e.kind == Kind::Invalid {
                 let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.generation == auth_gen {
+                if slot.generation == auth_gen && self.session.identity() == Some(session) {
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.generation == auth_gen && guard.session == Some(session) {
                         let id = guard.next_id();
@@ -158,7 +164,13 @@ impl<S: Store> SyncClient<S> {
                 }
                 return Err(e.with_committed(Committed::Batch(res)));
             }
+            if e.kind == Kind::SignedOut {
+                return Err(e.with_committed(Committed::Batch(res)));
+            }
             return Err(e);
+        }
+        if self.session.identity() != Some(session) {
+            return Err(Error::new(Kind::SignedOut, "session changed during append").with_committed(Committed::Batch(res)));
         }
         Ok(res)
     }

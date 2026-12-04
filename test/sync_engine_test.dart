@@ -367,18 +367,33 @@ void main() {
     await writeStarted.future;
 
     // Concurrently attempt to import conflicting secret key B while write is in flight.
-    // Wait until the import has entered SyncKeyring before releasing the remote write.
+    // Wait until the import has entered SyncKeyring (or detect early exit) before releasing.
     final importEntered = Completer<void>();
     SyncKeyring.debugOnStoreSecretKeyEnter = () {
       if (!importEntered.isCompleted) importEntered.complete();
     };
-    addTearDown(() => SyncKeyring.debugOnStoreSecretKeyEnter = null);
+    addTearDown(() {
+      if (!releaseWrite.isCompleted) releaseWrite.complete();
+      SyncKeyring.debugOnStoreSecretKeyEnter = null;
+    });
     final keyB = SyncKeyring.generateSecretKey();
-    final importAssertion = expectLater(
-      _storeOverHeld(keyB),
-      throwsA(isA<SyncSecretKeyChanged>()),
+    final importFuture = _storeOverHeld(keyB);
+    final importExitedEarly = Completer<Object>();
+    unawaited(
+      importFuture.then(
+        (_) {
+          if (!importExitedEarly.isCompleted) importExitedEarly.complete('resolved before hook');
+        },
+        onError: (Object e, StackTrace _) {
+          if (!importExitedEarly.isCompleted) importExitedEarly.complete(e);
+        },
+      ),
     );
-    await importEntered.future;
+    final early = await Future.any<Object?>([
+      importEntered.future.then((_) => null),
+      importExitedEarly.future,
+    ]).timeout(const Duration(seconds: 5));
+    expect(early, isNull, reason: 'import exited before entering SyncKeyring: $early');
 
     // Allow the remote write with staged key A to commit and promote.
     releaseWrite.complete();
@@ -388,7 +403,7 @@ void main() {
     expect(committedA, isNot(keyB));
 
     // Conflicting import B must be rejected rather than overwriting committed key A.
-    await importAssertion;
+    await expectLater(importFuture, throwsA(isA<SyncSecretKeyChanged>()));
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), committedA);
     expect(await handle.open(sealed: await handle.seal(plain: Uint8List.fromList([7, 8]))), [7, 8]);
   });

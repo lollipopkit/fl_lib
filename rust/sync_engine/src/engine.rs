@@ -794,10 +794,10 @@ struct Sender {
     there: Option<HashMap<String, bool>>,
     known_signed: HashMap<String, bool>,
     newly_signed: HashSet<String>,
-    /// Verified plaintext values of blobs already known/uploaded in this send
+    /// Fixed-size fingerprints of blobs already verified/uploaded in this send
     /// pass, preventing two distinct records with the same stamp from silently
-    /// aliasing one blob name.
-    verified_values: HashMap<String, Option<Value>>,
+    /// aliasing one blob name without retaining cloned blob payloads in memory.
+    verified_values: HashMap<String, [u8; 32]>,
     known_legacy: HashMap<String, String>,
     newly_legacy: HashMap<String, String>,
     legacy_blobs: HashMap<String, String>,
@@ -837,9 +837,11 @@ impl Sender {
         core: &Core<H, B, S>,
         name: &str,
         expected_value: &Option<Value>,
+        mut allow_put: bool,
     ) -> Result<BindOutcome> {
-        if let Some(known_val) = self.verified_values.get(name) {
-            return Ok(if known_val == expected_value {
+        let expected_fp = value_fingerprint(expected_value);
+        if let Some(&known_fp) = self.verified_values.get(name) {
+            return Ok(if known_fp == expected_fp {
                 BindOutcome::Bound
             } else {
                 BindOutcome::UnsignedContentMismatch
@@ -849,7 +851,7 @@ impl Sender {
             match core.blobs.get_blob(name.to_string()).await? {
                 Some(sealed) => match core.seal.open(&sealed).and_then(|plain| blob_value(&plain)) {
                     Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => {
-                        self.verified_values.insert(name.to_string(), expected_value.clone());
+                        self.verified_values.insert(name.to_string(), expected_fp);
                         return Ok(BindOutcome::Bound);
                     }
                     Ok(_) => return Ok(BindOutcome::UnsignedContentMismatch),
@@ -857,14 +859,18 @@ impl Sender {
                     Err(_) => return Ok(BindOutcome::UnsignedContentMismatch),
                 },
                 None => {
+                    if !allow_put {
+                        return Err(Error::Remote(format!("{name}: blob missing immediately after put")));
+                    }
                     let json = serde_json::to_vec(expected_value).map_err(|e| Error::Host(e.to_string()))?;
                     let sealed = core.seal.seal(&gzip(&json)?)?;
                     core.blobs.put_blob(name.to_string(), sealed).await?;
                     if let Some(there) = self.there.as_mut() {
                         there.insert(name.to_string(), false);
                     }
-                    self.verified_values.insert(name.to_string(), expected_value.clone());
-                    return Ok(BindOutcome::Bound);
+                    // Verify what the store actually holds after `put_blob`, as
+                    // an unsigned store may silently no-op on a concurrent race.
+                    allow_put = false;
                 }
             }
         }
@@ -886,7 +892,7 @@ impl Sender {
                         Some((sealed, true)) => {
                             match core.seal.open(&sealed).and_then(|plain| blob_value(&plain)) {
                                 Ok(v) if (!v.is_null()).then_some(&v) == expected_value.as_ref() => {
-                                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                                    self.verified_values.insert(name.to_string(), value_fingerprint(expected_value));
                                     return Ok(BindOutcome::Bound);
                                 }
                                 Ok(_) => return Ok(BindOutcome::SignedContentMismatch),
@@ -906,7 +912,7 @@ impl Sender {
                                     there.insert(name.to_string(), true);
                                 }
                                 self.newly_signed.insert(name.to_string());
-                                self.verified_values.insert(name.to_string(), expected_value.clone());
+                                self.verified_values.insert(name.to_string(), value_fingerprint(expected_value));
                                 return Ok(BindOutcome::Bound);
                             }
                             if core.blobs.signs_blobs() {
@@ -917,8 +923,7 @@ impl Sender {
                             if let Some(there) = self.there.as_mut() {
                                 there.insert(name.to_string(), false);
                             }
-                            self.verified_values.insert(name.to_string(), expected_value.clone());
-                            return Ok(BindOutcome::Bound);
+                            return self.check_existing_unsigned_keyed(core, name, expected_value, false).await;
                         }
                     }
                 }
@@ -965,7 +970,7 @@ impl Sender {
                     if !matches {
                         return Ok(BindOutcome::SignedContentMismatch);
                     }
-                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                    self.verified_values.insert(name.to_string(), value_fingerprint(expected_value));
                     return Ok(BindOutcome::Bound);
                 }
                 Some((remote_sealed, false)) => {
@@ -980,7 +985,7 @@ impl Sender {
                     }
                     self.newly_legacy.insert(name.to_string(), hex.clone());
                     self.legacy_blobs.insert(name.to_string(), hex);
-                    self.verified_values.insert(name.to_string(), expected_value.clone());
+                    self.verified_values.insert(name.to_string(), value_fingerprint(expected_value));
                     return Ok(BindOutcome::Bound);
                 }
                 None => {
@@ -994,7 +999,7 @@ impl Sender {
                             there.insert(name.to_string(), true);
                         }
                         self.newly_signed.insert(name.to_string());
-                        self.verified_values.insert(name.to_string(), expected_value.clone());
+                        self.verified_values.insert(name.to_string(), value_fingerprint(expected_value));
                         return Ok(BindOutcome::Bound);
                     }
                     if core.blobs.signs_blobs() {
@@ -1004,8 +1009,7 @@ impl Sender {
                     if let Some(there) = self.there.as_mut() {
                         there.insert(name.to_string(), false);
                     }
-                    self.verified_values.insert(name.to_string(), expected_value.clone());
-                    return Ok(BindOutcome::Bound);
+                    return self.check_existing_unsigned_keyed(core, name, expected_value, false).await;
                 }
             }
         }
@@ -1093,19 +1097,23 @@ impl Sender {
                     self.there.as_mut().expect("listed").insert(name.clone(), signed);
                     if signed {
                         self.newly_signed.insert(name.clone());
-                        self.verified_values.insert(name.clone(), op.d.clone());
+                        self.verified_values.insert(name.clone(), value_fingerprint(&op.d));
                         BindOutcome::Bound
                     } else if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
                         self.bind_existing_unsigned_blob(core, &name, &json, &op.d, true).await?
+                    } else if matches!(core.naming, Naming::Keyed) {
+                        // Unsigned keyed `put_blob` may silently no-op when a
+                        // concurrent writer already created `name`: verify what
+                        // the store actually holds before reusing or caching it.
+                        self.check_existing_unsigned_keyed(core, &name, &op.d, false).await?
                     } else {
-                        self.verified_values.insert(name.clone(), op.d.clone());
                         BindOutcome::Bound
                     }
                 }
                 Some(true) => {
                     if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
-                        if let Some(known_val) = self.verified_values.get(&name) {
-                            if known_val == &op.d {
+                        if let Some(&known_fp) = self.verified_values.get(&name) {
+                            if known_fp == value_fingerprint(&op.d) {
                                 BindOutcome::Bound
                             } else {
                                 BindOutcome::SignedContentMismatch
@@ -1117,7 +1125,7 @@ impl Sender {
                             self.bind_existing_unsigned_blob(core, &name, &json, &op.d, false).await?
                         }
                     } else if matches!(core.naming, Naming::Keyed) {
-                        self.check_existing_unsigned_keyed(core, &name, &op.d).await?
+                        self.check_existing_unsigned_keyed(core, &name, &op.d, true).await?
                     } else {
                         BindOutcome::Bound
                     }
@@ -1126,7 +1134,7 @@ impl Sender {
                     if matches!(core.naming, Naming::Keyed) && core.blobs.signs_blobs() {
                         self.bind_existing_unsigned_blob(core, &name, &json, &op.d, false).await?
                     } else if matches!(core.naming, Naming::Keyed) {
-                        self.check_existing_unsigned_keyed(core, &name, &op.d).await?
+                        self.check_existing_unsigned_keyed(core, &name, &op.d, true).await?
                     } else {
                         BindOutcome::Bound
                     }
@@ -1171,6 +1179,82 @@ impl Sender {
 
 fn scoped_blob_seed(op: &Op) -> String {
     format!("{}\0{}\0{}", op.h, op.c, op.id)
+}
+
+/// Fixed-size canonical fingerprint of an `Option<Value>`, preserving
+/// `None`/`Some` distinction and `serde_json::Value`'s equality semantics
+/// without keeping cloned payloads in memory.
+fn value_fingerprint(value: &Option<Value>) -> [u8; 32] {
+    // Detect at runtime whether Cargo unified `serde_json/arbitrary_precision`
+    // into the build: when enabled, `Number` equality compares exact decimal
+    // text (so `-0.0 != 0.0` and high-precision values differ); otherwise it
+    // compares `u64`/`i64`/`f64` where `-0.0 == 0.0`.
+    static ARBITRARY_PRECISION: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        serde_json::from_str::<serde_json::Number>("-0.0").ok() != serde_json::from_str::<serde_json::Number>("0.0").ok()
+    });
+    fn hash_value(h: &mut blake3::Hasher, v: &Value) {
+        match v {
+            Value::Null => {
+                h.update(&[0x00]);
+            }
+            Value::Bool(b) => {
+                h.update(&[0x01, u8::from(*b)]);
+            }
+            Value::Number(n) => {
+                if *ARBITRARY_PRECISION {
+                    let s = n.to_string();
+                    h.update(&[0x08]);
+                    h.update(&(s.len() as u64).to_le_bytes());
+                    h.update(s.as_bytes());
+                } else if let Some(u) = n.as_u64() {
+                    h.update(&[0x02]);
+                    h.update(&u.to_le_bytes());
+                } else if let Some(i) = n.as_i64() {
+                    h.update(&[0x03]);
+                    h.update(&i.to_le_bytes());
+                } else {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    let norm = if f == 0.0 { 0.0_f64 } else { f };
+                    h.update(&[0x04]);
+                    h.update(&norm.to_bits().to_le_bytes());
+                }
+            }
+            Value::String(s) => {
+                h.update(&[0x05]);
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Value::Array(items) => {
+                h.update(&[0x06]);
+                h.update(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    hash_value(h, item);
+                }
+            }
+            Value::Object(map) => {
+                h.update(&[0x07]);
+                h.update(&(map.len() as u64).to_le_bytes());
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for k in keys {
+                    h.update(&(k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    hash_value(h, &map[k]);
+                }
+            }
+        }
+    }
+    let mut h = blake3::Hasher::new();
+    match value {
+        None => {
+            h.update(&[0x00]);
+        }
+        Some(v) => {
+            h.update(&[0x01]);
+            hash_value(&mut h, v);
+        }
+    }
+    *h.finalize().as_bytes()
 }
 
 /// [ops] as a batch or snapshot holds them, with [extra] beside them.

@@ -942,8 +942,21 @@ final class LkcClient {
             sources.insert(0, from);
           }
           final rawTarget = decoded['target'];
-          final target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
-          // A structured record, whatever it holds: never its JSON text taken for a passphrase.
+          var target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
+          if (!hasMarker) {
+            // Unversioned JSON matching the legacy shape could be either a
+            // pre-v1 structured record or a literal legacy plain-string
+            // passphrase: keep the original text as an additional candidate,
+            // and for target-only unversioned records treat the extracted
+            // target only as a decryption candidate rather than an auto-reseal
+            // target when `bakPwd` is absent.
+            if (!decoded.containsKey('sources') && !decoded.containsKey('from') && target != null) {
+              if (!sources.contains(target)) sources.add(target);
+              target = null;
+            }
+            if (!sources.contains(raw)) sources.add(raw);
+          }
+          // A versioned structured record with nothing usable: never take its JSON as a passphrase.
           if (sources.isEmpty && target == null) return null;
           return (sources: sources, target: target);
         }
@@ -1184,16 +1197,16 @@ final class LkcClient {
     final session = await _ensureSession();
     if (!session.signedIn()) return _signedOut();
     final initSession = _sessionIdentityOf(session);
-    // The account as last read, until homebase says it again — never bind an
-    // old cached user over a concurrent sign-in or an already-bound session.
-    if (_pendingSignInToken == null && _userSession == null) {
-      final cachedUser = user.value ??
-          _cached(
-            _kUser,
-            (d) => LkcUser.fromJson(d as Map<String, dynamic>),
-          );
+    // Show the last-read account in the UI until homebase confirms who owns the
+    // restored session, without binding `_userSession` to an unverified cached
+    // profile (an interrupted sign-in could have saved a different session).
+    if (_pendingSignInToken == null && _userSession == null && user.value == null) {
+      final cachedUser = _cached(
+        _kUser,
+        (d) => LkcUser.fromJson(d as Map<String, dynamic>),
+      );
       if (cachedUser != null) {
-        _setUserForSession(cachedUser, initSession);
+        _setUserForSession(cachedUser, null);
       }
     }
     entitlements.value ??= _cached(
@@ -1203,9 +1216,12 @@ final class LkcClient {
     try {
       await refresh();
     } on LkcException catch (e) {
-      // Only forget if this session is still the one `init` started with; a
-      // concurrent `signIn` may have replaced it meanwhile.
-      if (e.isPerm && initSession != null && _sessionIdentityOf(session) == initSession) {
+      // Only forget on a homebase permission refusal for the session `init`
+      // started with (not a local session-change guard or a newer `signIn`).
+      if (e.isPerm &&
+          initSession != null &&
+          _sessionIdentityOf(session) == initSession &&
+          _pendingSignInToken == null) {
         await forget('homebase refused the account: ${e.message}');
       }
       rethrow;
@@ -1236,7 +1252,7 @@ final class LkcClient {
     if (reqSession == null ||
         _sessionIdentityOf(session) != reqSession ||
         (signInToken != null ? _pendingSignInToken != signInToken : _pendingSignInToken != null)) {
-      throw const LkcException(code: LkcCode.perm, reason: 'signed_out');
+      throw const LkcException(reason: 'session_superseded', message: 'Signed-in session changed');
     }
     SyncKeyring.syncLkcAccount(u.id);
     _setUserForSession(u, reqSession, clearSignInToken: signInToken);
@@ -1257,6 +1273,11 @@ final class LkcClient {
     final prevUserSession = _userSession;
     _pendingSignInToken = signInToken;
     _userSession = null;
+    // Drop cached profile before installing new tokens so an interrupted
+    // sign-in cannot leave the prior account's cache beside the new session.
+    cache
+      ..remove(_kUser)
+      ..remove(_kEntitlements);
     try {
       await session.signIn(
         access: tokens.access,

@@ -794,10 +794,19 @@ async fn compact_supersedes_full_multi_page_unreadable_log() {
     assert_eq!(snap_seq, 4, "snapshot must cover the final page's head");
     assert_eq!(fresh.host.lock().state.get("log.cursor").map(String::as_str), Some("4"));
 
-    // Joining device reads the superseding snapshot cleanly.
+    // Joining device reads the superseding snapshot cleanly: the rejected
+    // unbound blob batch (`big`) is NOT accepted, while valid batches committed
+    // after it (`old1`..`old3`) and local edits (`keep`) ARE preserved.
     log.drop_covered();
     let joiner = Device::new("pw");
     joiner.log(&log, &file).await.sync().await.unwrap();
     assert_eq!(joiner.host.value("k", "keep"), Some(json!("v5")));
     assert_eq!(joiner.host.value("k", "big"), None);
+    for i in 1..=3 {
+        assert_eq!(
+            joiner.host.value("k", &format!("old{i}")),
+            Some(json!(format!("v{i}"))),
+            "valid batch after rejected batch must be preserved by superseding snapshot"
+        );
+    }
 }
