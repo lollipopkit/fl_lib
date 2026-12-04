@@ -581,6 +581,21 @@ impl PendingCommits {
         }
     }
 
+    /// Associates this pending-commit cache with [session], clearing any
+    /// receipts left behind by a previously ended session.
+    fn bind_session(&mut self, session: u64) {
+        if self.session == Some(session) {
+            return;
+        }
+        self.session = Some(session);
+        self.files.clear();
+        self.recovered_files.clear();
+        self.batches.clear();
+        self.recovered_batches.clear();
+        self.snapshots.clear();
+        self.recovered_snapshots.clear();
+    }
+
     /// Drops cached batch and confirmed-snapshot recovery entries belonging to a
     /// different log once [observed_log] is seen, while keeping unknown-log
     /// snapshot entries until they are reconciled against `/snapshot`.
@@ -639,20 +654,32 @@ struct PendingLogObserver<'a, S: Store> {
 impl<S: Store> PendingLogObserver<'_, S> {
     fn with_pending<T>(&self, f: impl FnOnce(&mut PendingCommits) -> T) -> Result<T, Error> {
         let changed = || Error::new(Kind::SignedOut, "personal signing auth changed during write");
-        if let Some(expected) = self.session
-            && self.client.session.identity() != Some(expected)
-        {
-            return Err(Error::new(Kind::SignedOut, "session changed during write"));
-        }
         let slot = self.client.personal.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.generation != self.auth_gen || slot.auth.is_none() {
-            return Err(changed());
-        }
         let mut guard = self.client.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation != self.auth_gen || self.session.is_some_and(|s| guard.session != Some(s)) {
-            return Err(changed());
+        let run = |guard: &mut PendingCommits| {
+            if slot.generation != self.auth_gen || slot.auth.is_none() {
+                return Err(changed());
+            }
+            if guard.generation != self.auth_gen {
+                return Err(changed());
+            }
+            if let Some(expected) = self.session {
+                match guard.session {
+                    Some(bound) if bound != expected => return Err(changed()),
+                    None => guard.bind_session(expected),
+                    Some(_) => {}
+                }
+            }
+            Ok(f(guard))
+        };
+        match self.session {
+            Some(expected) => self
+                .client
+                .session
+                .with_identity(expected, || run(&mut guard))
+                .unwrap_or_else(|| Err(Error::new(Kind::SignedOut, "session changed during write"))),
+            None => run(&mut guard),
         }
-        Ok(f(&mut guard))
     }
 }
 
@@ -672,6 +699,17 @@ impl<S: Store> LogObserver for PendingLogObserver<'_, S> {
 
     fn confirm(&self, log: &str) -> Result<bool, Error> {
         self.with_pending(|p| p.observed_log.as_deref() == Some(log))
+    }
+
+    fn allows(&self, log: &str) -> Result<bool, Error> {
+        self.with_pending(|p| match self.ticket {
+            Some(ticket) if p.observed_ticket > ticket => p.observed_log.as_deref() == Some(log),
+            _ => p.observed_log.is_none() || p.observed_log.as_deref() == Some(log),
+        })
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        self.with_pending(|_| ())
     }
 
     fn ordered(&self) -> bool {
@@ -755,16 +793,7 @@ impl<S: Store> SyncClient<S> {
         }
         // A session ended since it was captured: the receipts of the one now
         // stay, no write of the old one goes on to keep any.
-        if self.session.identity() != Some(session) {
-            return;
-        }
-        pending.session = Some(session);
-        pending.files.clear();
-        pending.recovered_files.clear();
-        pending.batches.clear();
-        pending.recovered_batches.clear();
-        pending.snapshots.clear();
-        pending.recovered_snapshots.clear();
+        self.session.with_identity(session, || pending.bind_session(session));
     }
 
     pub fn set_personal(&self, auth: Option<Arc<PersonalAuth>>) {
@@ -800,17 +829,13 @@ impl<S: Store> SyncClient<S> {
     }
 
     /// The observer for what is verified here under [auth_gen].
+    #[cfg(test)]
     fn observer(&self, auth_gen: u64) -> PendingLogObserver<'_, S> {
         PendingLogObserver { client: self, auth_gen, ticket: None, session: None }
     }
 
     fn observer_for(&self, auth_gen: u64, session: u64) -> PendingLogObserver<'_, S> {
         PendingLogObserver { client: self, auth_gen, ticket: None, session: Some(session) }
-    }
-
-    /// The observer for the answer of a request sent at [ticket].
-    fn observer_at(&self, auth_gen: u64, ticket: u64) -> PendingLogObserver<'_, S> {
-        PendingLogObserver { client: self, auth_gen, ticket: Some(ticket), session: None }
     }
 
     fn observer_at_for(&self, auth_gen: u64, ticket: u64, session: u64) -> PendingLogObserver<'_, S> {

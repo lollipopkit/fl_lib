@@ -124,15 +124,20 @@ final class LkcTeamAccount {
   /// [key], from the key file itself, kept for [uid] under [teams]'s session
   /// without rolling back a strictly newer key already stored.
   Future<LkcAccountKey> _put(String uid, LkcAccountKey key, {required LkcTeams teams}) async {
-    final kept = await LkcAccountKeyStore.putIfNotOlder(
+    final status = await LkcAccountKeyStore.putIfNotOlder(
       uid,
       key,
       stillValid: () => client.isBoundUser(uid) && teams.current(),
     );
-    if (kept == null) {
-      throw StateError('LK Cloud: account changed');
-    }
-    return kept;
+    return switch (status) {
+      LkcAccountKeyPutStatus.written => key,
+      LkcAccountKeyPutStatus.stale => throw const LkcTeamError(
+        kind: LkcTeamErrorKind.accountKeyReplaced,
+        users: [],
+        detail: 'A newer account key is already stored; unlock again.',
+      ),
+      LkcAccountKeyPutStatus.cancelled => throw StateError('LK Cloud: account changed'),
+    };
   }
 
   /// Forgets the account key here; it stays on LK Cloud, and in iCloud

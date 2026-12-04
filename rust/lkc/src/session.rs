@@ -114,6 +114,14 @@ impl<S: Store> Session<S> {
         state.1.as_ref().map(|_| state.0)
     }
 
+    /// Runs [f] while holding the session state lock if the active session
+    /// identity is still [expected], preventing concurrent session replacement
+    /// between identity validation and [f]'s synchronous state update.
+    pub(crate) fn with_identity<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        (state.1.is_some() && state.0 == expected).then(f)
+    }
+
     fn current(&self) -> Option<Tokens> {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }

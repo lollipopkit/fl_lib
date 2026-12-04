@@ -59,6 +59,17 @@ pub trait LogObserver {
     fn commit(&self, log: &str) -> Result<bool, Error>;
     /// Whether [log] is still the one observed.
     fn confirm(&self, log: &str) -> Result<bool, Error>;
+    /// Whether [log] has not been superseded by another log observation (nor
+    /// by a newer observation when ordered by ticket), without recording [log]
+    /// as observed.
+    fn allows(&self, log: &str) -> Result<bool, Error> {
+        self.confirm(log)
+    }
+    /// Verifies that the observer's auth/session context is still active
+    /// without recording any observation.
+    fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Whether [Self::commit] places [log] by when its request was sent, so
     /// an observation made before it supersedes nothing by itself.
     fn ordered(&self) -> bool {
@@ -471,6 +482,20 @@ impl PersonalAuth {
         self.record_committed(|v| v.saw_file(app, name, version)).await
     }
 
+    /// Like [`Self::record_file_version`], running [check] under `self.versions`
+    /// before mutating or saving state.
+    pub async fn record_file_version_checked(
+        &self,
+        app: &str,
+        name: &str,
+        version: i64,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut held = self.versions.lock().await;
+        check()?;
+        Self::record_committed_held(&self.keeper, &mut held, |v| v.saw_file(app, name, version)).await
+    }
+
     /// Records a committed signed write-once log blob without adding a per-file
     /// version watermark.
     pub async fn record_blob_written(&self, app: &str) -> Result<(), Error> {
@@ -481,7 +506,19 @@ impl PersonalAuth {
     /// [name] as signed on this auth instance without adding it to persisted
     /// per-file watermarks.
     pub async fn record_named_blob_written(&self, app: &str, name: &str) -> Result<(), Error> {
+        self.record_named_blob_written_checked(app, name, || Ok(())).await
+    }
+
+    /// Like [`Self::record_named_blob_written`], running [check] under
+    /// `self.versions` before mutating or saving state.
+    pub async fn record_named_blob_written_checked(
+        &self,
+        app: &str,
+        name: &str,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
+        check()?;
         held.seen_signed_blobs.insert(file_key(app, name));
         let mut next = held.data.clone();
         next.saw_blob(app);
@@ -511,31 +548,53 @@ impl PersonalAuth {
     }
 
     pub async fn record_snapshot_written_on(&self, app: &str, log: Option<&str>, seq: i64) -> Result<(), Error> {
-        self.record_snapshot_written_on_checked(app, log, seq, || Ok(())).await
-    }
-
-    /// Like [`Self::record_snapshot_written_on`], invoking [check] after
-    /// acquiring `self.versions` so callers can verify session/auth validity
-    /// under the lock before mutating or saving state.
-    pub async fn record_snapshot_written_on_checked(
-        &self,
-        app: &str,
-        log: Option<&str>,
-        seq: i64,
-        check: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<(), Error> {
         let mut held = self.versions.lock().await;
-        check()?;
         if let Some(l) = log {
             held.recorded_log_ids.insert(app.to_string(), l.to_string());
         }
         Self::record_committed_held(&self.keeper, &mut held, |v| v.saw_snapshot(app, log, seq)).await
     }
 
+    /// Records a headerless snapshot acknowledgement (`Sync-Log` absent) for a
+    /// snapshot signed for [target_log] at [seq]. Always records the
+    /// `signed_snapshots` marker, and updates `signed_log_from` only when
+    /// [target_log] is currently the bound log and [observer] confirms no newer
+    /// observation superseded it (never lowering a different bound log's floor).
+    pub async fn record_snapshot_written_headerless(
+        &self,
+        app: &str,
+        target_log: &str,
+        seq: i64,
+        observer: &impl LogObserver,
+    ) -> Result<(), Error> {
+        let mut held = self.versions.lock().await;
+        let allowed = observer.allows(target_log)?;
+        let matches_bound = held.data.signed_log_ids.get(app).map(String::as_str) == Some(target_log);
+        Self::record_committed_held(&self.keeper, &mut held, |v| {
+            if allowed && matches_bound {
+                v.saw_snapshot(app, None, seq);
+            } else {
+                v.signed_snapshots.insert(app.to_string());
+            }
+        })
+        .await
+    }
+
     /// Marks [app] as having seen a signed snapshot without altering its
     /// recorded log identifier or log signing floor.
     pub async fn record_snapshot_seen(&self, app: &str) -> Result<(), Error> {
         self.record_committed(|v| {
+            v.signed_snapshots.insert(app.to_string());
+        })
+        .await
+    }
+
+    /// Like [`Self::record_snapshot_seen`], running [check] under `self.versions`
+    /// before mutating or saving state.
+    pub async fn record_snapshot_seen_checked(&self, app: &str, check: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        let mut held = self.versions.lock().await;
+        check()?;
+        Self::record_committed_held(&self.keeper, &mut held, |v| {
             v.signed_snapshots.insert(app.to_string());
         })
         .await
@@ -638,6 +697,7 @@ impl PersonalAuth {
         superseded: bool,
         observer: &impl LogObserver,
     ) -> Result<bool, Error> {
+        observer.check()?;
         Self::record_committed_held(keeper, held, |v| {
             v.signed_snapshots.insert(app.to_string());
         })

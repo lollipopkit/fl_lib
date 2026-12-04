@@ -63,6 +63,10 @@ abstract class RemoteStorage<ListItemType> {
   /// having this at all rather than claiming an identity that is not there.
   String get identity => '';
 
+  /// A token that changes on every reconfiguration of this storage, even if
+  /// settings later return to their starting [identity].
+  Object get configToken => identity;
+
   /// An opaque token that changes when the remote copy of [relativePath] does.
   ///
   /// An ETag where the backend has one, a modification time and size where it

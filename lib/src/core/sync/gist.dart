@@ -8,19 +8,34 @@ final class GistRs implements RemoteStorage<String> {
   /// GitHub API client.
   final Dio _client;
 
+  var _configGen = 0;
+  String? _gistId;
+  String? _token;
+
   /// Target gist id. If null, will create one on first upload.
-  String? gistId;
+  String? get gistId => _gistId;
+  set gistId(String? value) {
+    if (_gistId == value) return;
+    _gistId = value;
+    _configGen++;
+  }
 
   /// GitHub token used for auth. The shared client loads it from secure storage.
-  String? token;
+  String? get token => _token;
+  set token(String? value) {
+    if (_token == value) return;
+    _token = value;
+    _configGen++;
+  }
 
   /// Keeps the id of the gist the first upload made. When not given, the id
   /// is kept in [PrefProps.gistId] and read from there when [gistId] is
   /// null; when given, [gistId] is the only one.
   final Future<void> Function(String id)? onCreated;
 
-  GistRs({String? gistId, this.token, this.onCreated, Dio? client})
-      : gistId = gistId ?? (onCreated == null ? PrefProps.gistId.get() : null),
+  GistRs({String? gistId, String? token, this.onCreated, Dio? client})
+      : _gistId = gistId ?? (onCreated == null ? PrefProps.gistId.get() : null),
+        _token = token,
         _client = client ??
             Dio(
               BaseOptions(
@@ -253,6 +268,9 @@ final class GistRs implements RemoteStorage<String> {
 
   @override
   String get identity => _gist ?? '';
+
+  @override
+  Object get configToken => (_configGen, identity);
 
   /// The gist's current revision SHA.
   ///

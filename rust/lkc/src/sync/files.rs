@@ -172,7 +172,7 @@ impl<S: Store> SyncClient<S> {
             if expected_id.is_some() {
                 for _ in 0..MAX_CACHE_FLUSH_RETRIES {
                     let Some(entry_id) = expected_id else { break };
-                    let flushed = auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await;
+                    let flushed = auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await;
                     let lock = self.file_lock(name);
                     let _file_guard = lock.lock().await;
                     match flushed {
@@ -246,7 +246,7 @@ impl<S: Store> SyncClient<S> {
                 }
                 self.ensure_personal_gen(auth_gen)?;
             }
-            auth.flush_pending_versions(&self.app, &self.observer(auth_gen)).await?;
+            auth.flush_pending_versions(&self.app, &self.observer_for(auth_gen, session)).await?;
             self.ensure_personal_gen(auth_gen)?;
             self.same_session(session)?;
             auth.ensure_published(&self.session, session, false).await?;
@@ -262,29 +262,49 @@ impl<S: Store> SyncClient<S> {
                     .await
                 {
                     Ok((etag, recovery)) => {
+                        if self.session.identity() != Some(session) {
+                            return Err(Error::new(Kind::SignedOut, "session changed during file write")
+                                .with_committed(Committed::File { etag, version }));
+                        }
+                        let check = || self.same_session(session);
                         let recorded = if write_once_blob {
-                            auth.record_named_blob_written(&self.app, name).await
+                            auth.record_named_blob_written_checked(&self.app, name, check).await
                         } else {
-                            auth.record_file_version(&self.app, name, version).await
+                            auth.record_file_version_checked(&self.app, name, version, check).await
                         };
                         if let Err(e) = recorded {
                             if e.kind == Kind::Invalid {
-                                if let Some(ref token) = recovery {
+                                let still_active = {
                                     let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-                                    if slot.generation == auth_gen {
-                                        let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                                        if guard.generation == auth_gen
-                                            && guard.session == Some(session)
-                                            && guard.file_mutations.get(name).map(|m| m.seq) == Some(token.seq)
-                                        {
-                                            let id = guard.next_id();
-                                            guard.files.insert(commit_key, (id, etag.clone(), version));
-                                        }
-                                    }
+                                    let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
+                                    self.session
+                                        .with_identity(session, || {
+                                            if let Some(ref token) = recovery
+                                                && slot.generation == auth_gen
+                                                && guard.generation == auth_gen
+                                                && guard.session == Some(session)
+                                                && guard.file_mutations.get(name).map(|m| m.seq) == Some(token.seq)
+                                            {
+                                                let id = guard.next_id();
+                                                guard.files.insert(commit_key, (id, etag.clone(), version));
+                                            }
+                                        })
+                                        .is_some()
+                                };
+                                if !still_active {
+                                    return Err(Error::new(Kind::SignedOut, "session changed during file write")
+                                        .with_committed(Committed::File { etag, version }));
                                 }
                                 return Err(e.with_committed(Committed::File { etag, version }));
                             }
+                            if e.kind == Kind::SignedOut {
+                                return Err(e.with_committed(Committed::File { etag, version }));
+                            }
                             return Err(e);
+                        }
+                        if self.session.identity() != Some(session) {
+                            return Err(Error::new(Kind::SignedOut, "session changed during file write")
+                                .with_committed(Committed::File { etag, version }));
                         }
                         if !write_once_blob {
                             self.note_verified(auth_gen, name, &etag, version);

@@ -175,6 +175,9 @@ abstract class SyncIface<T extends Mergeable, I> {
     return '${rs.runtimeType}@${digest.substring(0, 12)}:$tag';
   }
 
+  static bool _sameConfig(RemoteStorage<Object?> rs, String identity, Object token) =>
+      rs.identity == identity && rs.configToken == token;
+
   final _cycleBackupZoneKey = Object();
 
   /// Backup data to remote storage.
@@ -184,12 +187,13 @@ abstract class SyncIface<T extends Mergeable, I> {
       Loggers.app.warning('No remote storage available');
       return;
     }
-    final cycle = Zone.current[_cycleBackupZoneKey] as (RemoteStorage<I>, String)?;
+    final cycle = Zone.current[_cycleBackupZoneKey] as (RemoteStorage<I>, String, Object)?;
     final expectedIdentity = cycle != null && identical(rs, cycle.$1) ? cycle.$2 : rs.identity;
-    if (rs.identity != expectedIdentity) return;
+    final expectedToken = cycle != null && identical(rs, cycle.$1) ? cycle.$3 : rs.configToken;
+    if (!_sameConfig(rs, expectedIdentity, expectedToken)) return;
 
     await saveToFile();
-    if (rs.identity != expectedIdentity) return;
+    if (!_sameConfig(rs, expectedIdentity, expectedToken)) return;
     await rs.upload(relativePath: Paths.bakName);
   }
 
@@ -305,18 +309,21 @@ abstract class SyncIface<T extends Mergeable, I> {
     // used to happen then was a full download, a decrypt, a merge that wrote
     // nothing, a re-encrypt and a full upload. This is one request.
     final startIdentity = rs.identity;
+    final startToken = rs.configToken;
     final localTag = await localVersionTag;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
     final beforeRemote = localTag == null
         ? null
         : await rs.versionTag(Paths.bakName);
-    if (rs.identity != startIdentity) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
     if (await _skippable(rs, localTag, beforeRemote, identity: startIdentity)) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
 
     for (var attempt = 1; ; attempt++) {
       try {
-        return await _cycle(rs, attempt == 1 ? beforeRemote : null, startIdentity);
+        return await _cycle(rs, attempt == 1 ? beforeRemote : null, startIdentity, startToken);
       } on RemoteChangedException {
-        if (rs.identity != startIdentity) return;
+        if (!_sameConfig(rs, startIdentity, startToken)) return;
         if (attempt == _attempts) rethrow;
         Loggers.app.info('Sync: the remote changed meanwhile, merging again');
       }
@@ -338,21 +345,32 @@ abstract class SyncIface<T extends Mergeable, I> {
 
   /// Download, merge, upload, record. [beforeRemote] is the remote's tag as
   /// read before, null when not read.
-  Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote, String startIdentity) async {
+  Future<void> _cycle(
+    RemoteStorage<I> rs,
+    String? beforeRemote,
+    String startIdentity,
+    Object startToken,
+  ) async {
     _currentSyncStorage = rs;
     try {
-      await _runCycle(rs, beforeRemote, startIdentity);
+      await _runCycle(rs, beforeRemote, startIdentity, startToken);
     } finally {
       _currentSyncStorage = null;
     }
   }
 
-  Future<void> _runCycle(RemoteStorage<I> rs, String? beforeRemote, String startIdentity) async {
+  Future<void> _runCycle(
+    RemoteStorage<I> rs,
+    String? beforeRemote,
+    String startIdentity,
+    Object startToken,
+  ) async {
     final localBefore = await localVersionTag;
-    if (rs.identity != startIdentity) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
     final uploaded = await _uploaded(rs, localBefore, identity: startIdentity);
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
     final remoteExists = await rs.exists(Paths.bakName);
-    if (rs.identity != startIdentity) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
 
     // Only try to merge if the remote backup file exists
     if (remoteExists) {
@@ -360,22 +378,22 @@ abstract class SyncIface<T extends Mergeable, I> {
         await rs.download(relativePath: Paths.bakName);
       } catch (e, s) {
         Loggers.app.warning('Download backup', e, s);
-        if (rs.identity == startIdentity) lastFailure.value = e;
+        if (_sameConfig(rs, startIdentity, startToken)) lastFailure.value = e;
         return;
       }
-      if (rs.identity != startIdentity) return;
+      if (!_sameConfig(rs, startIdentity, startToken)) return;
 
       final T dlBak;
       try {
         dlBak = await fromFile(Paths.bak);
-        if (rs.identity != startIdentity) return;
+        if (!_sameConfig(rs, startIdentity, startToken)) return;
         await dlBak.merge();
       } catch (e, s) {
         Loggers.app.warning('Merge backup', e, s);
-        if (rs.identity == startIdentity) lastFailure.value = e;
+        if (_sameConfig(rs, startIdentity, startToken)) lastFailure.value = e;
         return;
       }
-      if (rs.identity != startIdentity) return;
+      if (!_sameConfig(rs, startIdentity, startToken)) return;
 
       bool short;
       try {
@@ -384,7 +402,7 @@ abstract class SyncIface<T extends Mergeable, I> {
         Loggers.app.warning('Compare with the remote backup', e, s);
         short = true;
       }
-      if (rs.identity != startIdentity) return;
+      if (!_sameConfig(rs, startIdentity, startToken)) return;
       if (uploaded && !short) {
         // Both tags as read before: if the remote moved since, the next sync
         // finds it moved and merges again; if this device was edited during
@@ -405,13 +423,13 @@ abstract class SyncIface<T extends Mergeable, I> {
 
     // Upload merged or new backup
     await Future.delayed(const Duration(milliseconds: 77));
-    if (rs.identity != startIdentity) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
     final writtenBefore = _writtenTag(rs);
     await runZoned(
       () => backup(rs),
-      zoneValues: {_cycleBackupZoneKey: (rs, startIdentity)},
+      zoneValues: {_cycleBackupZoneKey: (rs, startIdentity, startToken)},
     );
-    if (rs.identity != startIdentity) return;
+    if (!_sameConfig(rs, startIdentity, startToken)) return;
 
     // Only here, and only on the path that got this far. Every early return
     // above leaves the checkpoint alone, so a failed download or an unreadable
@@ -420,7 +438,7 @@ abstract class SyncIface<T extends Mergeable, I> {
     // Both tags are re-read: the merge may have changed local data, and the
     // upload should have changed the remote.
     final afterLocal = await localVersionTag;
-    if (afterLocal == null || rs.identity != startIdentity) return;
+    if (afterLocal == null || !_sameConfig(rs, startIdentity, startToken)) return;
 
     // A conditional write names the version it made: that is what this
     // device wrote, with no window for another's write to slip in. Unchanged
@@ -441,7 +459,7 @@ abstract class SyncIface<T extends Mergeable, I> {
     }
 
     final afterRemote = await rs.versionTag(Paths.bakName);
-    if (afterRemote == null || rs.identity != startIdentity) return;
+    if (afterRemote == null || !_sameConfig(rs, startIdentity, startToken)) return;
 
     // **The remote has to have actually moved.** [backup] is overridable and
     // an override may decline to upload by *returning* rather than throwing —

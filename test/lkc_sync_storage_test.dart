@@ -991,6 +991,22 @@ void main() {
     expect(await LkcAccountKeyStore.held('u1'), isNull);
     await LkcAccountKeyStore.keep('u1', rotatedKey, stillValid: () => true);
     expect((await LkcAccountKeyStore.held('u1'))?.toText(), rotatedKey.toText());
+    // Hidden newer descendant: `putIfNotOlder` with an older ancestor leaves
+    // the synced key and hidden marker intact and rejects as stale, while
+    // re-opening an equal or newer key succeeds and clears the hidden marker.
+    await const SecureProp('lkcAccountKeyHidden.u1').write('1', limited: false);
+    expect(
+      await LkcAccountKeyStore.putIfNotOlder('u1', older, stillValid: () => true),
+      LkcAccountKeyPutStatus.stale,
+    );
+    expect(await const SecureProp('lkcAccountKey.u1').read(limited: false), rotatedKey.toText());
+    expect(await const SecureProp('lkcAccountKeyHidden.u1').read(limited: false), '1');
+    expect(
+      await LkcAccountKeyStore.putIfNotOlder('u1', rotatedKey, stillValid: () => true),
+      LkcAccountKeyPutStatus.written,
+    );
+    expect(await const SecureProp('lkcAccountKeyHidden.u1').read(limited: false), isNull);
+    expect((await LkcAccountKeyStore.held('u1'))?.toText(), rotatedKey.toText());
 
     // 3. `syncLkcAccount`: invalidates in-flight probe & clears Rust missing-key status for u1
     //    while preserving missing-key status for folder remotes!

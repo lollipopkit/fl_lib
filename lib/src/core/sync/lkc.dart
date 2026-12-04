@@ -34,6 +34,9 @@ final class LkcRemoteStorage
   @override
   String get identity => 'lkc|${client.user.value?.id ?? ''}|$app';
 
+  @override
+  Object get configToken => (client.accountSessionGen, identity);
+
   Future<(String, T)> _call<T>(
     String relativePath,
     Future<T> Function(LkcSync sync) f, {

@@ -802,6 +802,8 @@ async fn a_receipt_for_another_log_than_the_one_asked_for_is_not_answered() {
     let first_err = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err();
     assert_eq!(first_err.kind, Kind::Invalid);
     assert!(matches!(first_err.committed, Some(Committed::Snapshot { log: None, .. })));
+    assert_eq!(sync.pending_commits.lock().unwrap().observed_log, None);
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
     keeper.fail.store(false, Ordering::SeqCst);
     // Retrying for log 8c3d reconciles `/snapshot` (404 -> Gone), sends a fresh
     // PUT, returns the 8c3d ETag, and binds 8c3d in auth.
@@ -809,4 +811,32 @@ async fn a_receipt_for_another_log_than_the_one_asked_for_is_not_answered() {
     assert_eq!(etag, "s-8c3d");
     assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("8c3d"));
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").iter().filter(|r| r.method == "PUT").count(), 2);
+}
+
+#[tokio::test]
+async fn flush_committed_helpers_reject_ended_pinned_session() {
+    let key = AccountKey::generate("u1");
+    let (_fake, sync) = homebase(|_| Response::status(404)).await;
+    let keeper = TestKeeper::new();
+    let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
+    let old_session = sync.session().identity().unwrap();
+    // Replace session with a new sign-in.
+    sync.session()
+        .sign_in(crate::Tokens::received("a2".into(), Some("r2".into()), crate::now_ms() + 3_600_000))
+        .await
+        .unwrap();
+    // Pinned calls under the ended session MUST fail with SignedOut without
+    // persisting watermarks.
+    let file_err = sync
+        .under_session(Some(old_session), sync.flush_committed_file("u1", "identity.age", 2))
+        .await
+        .unwrap_err();
+    assert_eq!(file_err.kind, Kind::SignedOut);
+    let snap_err = sync
+        .under_session(Some(old_session), sync.flush_committed_snapshot_bytes("u1", Some("6f1c"), 3, b"snap"))
+        .await
+        .unwrap_err();
+    assert_eq!(snap_err.kind, Kind::SignedOut);
+    assert!(keeper.saved.lock().unwrap().is_empty(), "ended session must not persist watermarks");
 }

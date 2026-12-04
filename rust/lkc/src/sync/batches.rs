@@ -154,13 +154,20 @@ impl<S: Store> SyncClient<S> {
         }
         if let Err(e) = auth.record_batch_written(&self.app, &res.log, res.seq, &self.observer_at_for(auth_gen, ticket, session)).await {
             if e.kind == Kind::Invalid {
-                let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.generation == auth_gen && self.session.identity() == Some(session) {
+                let still_active = {
+                    let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
                     let mut guard = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == auth_gen && guard.session == Some(session) {
-                        let id = guard.next_id();
-                        guard.batches.insert(commit_key, (id, res.clone()));
-                    }
+                    self.session
+                        .with_identity(session, || {
+                            if slot.generation == auth_gen && guard.generation == auth_gen && guard.session == Some(session) {
+                                let id = guard.next_id();
+                                guard.batches.insert(commit_key, (id, res.clone()));
+                            }
+                        })
+                        .is_some()
+                };
+                if !still_active {
+                    return Err(Error::new(Kind::SignedOut, "session changed during append").with_committed(Committed::Batch(res)));
                 }
                 return Err(e.with_committed(Committed::Batch(res)));
             }
@@ -227,9 +234,12 @@ impl<S: Store> SyncClient<S> {
             query.push_str(&format!("&limit={limit}"));
         }
         let (generation, auth) = self.personal_auth_snapshot();
-        let ticket = auth.as_ref().map_or(0, |_| self.observation_ticket(generation));
         // Sent, and answered, under the session and auth it began with.
         let session = self.call_session()?;
+        if auth.is_some() {
+            self.receipts_for(generation, session);
+        }
+        let ticket = auth.as_ref().map_or(0, |_| self.observation_ticket(generation));
         let bound = Some((session, generation, auth.is_some()));
         let response = self.send_for(bound, Method::GET, &format!("{}/log?{query}", self.app_path()?), |r| r).await?;
         if response.status() == StatusCode::GONE {
@@ -276,19 +286,21 @@ impl<S: Store> SyncClient<S> {
             self.same_session(session)?;
             // A page sent before one that observed another log binds nothing
             // and is not taken: the log is read again from there.
-            let bound_ok = auth.verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at(generation, ticket)).await?;
+            let bound_ok = auth
+                .verify_batches_observed(&self.app, page.log.as_deref(), &batches, &self.observer_at_for(generation, ticket, session))
+                .await?;
             self.ensure_personal_gen(generation)?;
             self.same_session(session)?;
-            if !bound_ok || !auth.ordered_observation(|| self.retain_log_commits(generation, page.log.as_deref(), ticket)).await? {
+            if !bound_ok || !auth.ordered_observation(|| self.retain_log_commits_for(generation, session, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
             // Its log read on: a batch binding not saved yet is saved now, or
             // kept for a later try; the page stands either way, unless
             // another log was observed meanwhile.
-            let _ = auth.flush_pending_versions(&self.app, &self.observer(generation)).await;
+            let _ = auth.flush_pending_versions(&self.app, &self.observer_for(generation, session)).await;
             self.ensure_personal_gen(generation)?;
             self.same_session(session)?;
-            if !auth.ordered_observation(|| self.retain_log_commits(generation, page.log.as_deref(), ticket)).await? {
+            if !auth.ordered_observation(|| self.retain_log_commits_for(generation, session, page.log.as_deref(), ticket)).await? {
                 return Err(superseded_log());
             }
         } else {

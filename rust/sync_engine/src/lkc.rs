@@ -171,6 +171,11 @@ impl<S: Store> LogTransport for LkcLog<S> {
         let (found, verified) = self.on(self.client.download_snapshot_bytes_checked()).await.map_err(remote)?;
         Ok(found.map(|(s, body)| SnapshotBody { log: s.log, seq: s.seq, body, signed: verified && s.signed.is_some() }))
     }
+
+    // TODO: implement `delete_blob_if_log_unchanged` once homebase supports an
+    // atomic log-head precondition on `DELETE /v2/sync/{app}/{name}`. Until
+    // then, `LkcLog` inherits `AtomicBlobDelete::Unsupported` and skips
+    // non-atomic client-side blob deletion.
 }
 
 /// The account's key file on LK Cloud. Writes are ordered: none read is none
@@ -220,7 +225,9 @@ impl<S: Store> KeyFile for LkcKeyFile<S> {
                 Ok(v) => Ok(Some(v)),
                 Err(e) if e.kind == Kind::Changed => Ok(None),
                 Err(e) => {
-                    if let Some(Committed::File { etag, version }) = e.committed {
+                    if e.kind == Kind::Invalid
+                        && let Some(Committed::File { etag, version }) = e.committed
+                    {
                         return Err(Error::KeyFilePersistFailed { version: etag, sync_version: Some(version), detail: e.detail });
                     }
                     Err(remote(e))

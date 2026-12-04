@@ -10,7 +10,7 @@ use fl_sync::{Clock, Hlc, Op};
 use serde_json::{Value, json};
 
 use crate::key::{BoxFuture, KeyFile, KeyRing, Secrets, SyncKey, Versioned};
-use crate::log::{Appended, LogSync, LogTransport, Page, SnapshotBody};
+use crate::log::{Appended, AtomicBlobDelete, LogSync, LogTransport, Page, SnapshotBody};
 use crate::segment::{Files, SegmentSync};
 use crate::{BlobStore, Error, Host, Listed, Read, Result, Seal, Stamped, now_ms};
 
@@ -303,6 +303,15 @@ impl LogTransport for MemLog {
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
         let s = self.lock();
         Ok(s.snapshot.as_ref().map(|(seq, body)| SnapshotBody { log: s.log.clone(), seq: *seq, body: body.clone(), signed: false }))
+    }
+
+    async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+        let mut s = self.lock();
+        if s.log != log || Self::head(&s) > seq {
+            return Ok(AtomicBlobDelete::LogChanged);
+        }
+        s.blobs.remove(&name);
+        Ok(AtomicBlobDelete::Deleted)
     }
 }
 

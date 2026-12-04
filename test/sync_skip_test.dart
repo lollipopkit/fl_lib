@@ -23,6 +23,13 @@ final class _FakeRemote extends RemoteStorage<String> {
   @override
   String identity;
 
+  var configGen = 0;
+
+  @override
+  Object get configToken => (configGen, identity);
+
+  void Function()? onExists;
+
   String? tag;
   var versionTagCalls = 0;
   var existsCalls = 0;
@@ -64,6 +71,7 @@ final class _FakeRemote extends RemoteStorage<String> {
   @override
   Future<bool> exists(String relativePath) async {
     existsCalls++;
+    onExists?.call();
     return hasFile;
   }
 
@@ -567,5 +575,21 @@ void main() {
 
       expect(syncer.checkpoint, good);
     });
+  });
+
+  test('aborts cycle on A -> B -> A reconfiguration during exists check', () async {
+    remote.tag = 'etag-1';
+    remote.onExists = () {
+      // Simulate reconfiguring away to another endpoint and back to the same identity.
+      remote.identity = 'two';
+      remote.configGen++;
+      remote.identity = 'one';
+      remote.configGen++;
+    };
+    await runSync();
+
+    expect(remote.existsCalls, 1);
+    expect(remote.uploadCalls, 0);
+    expect(syncer.checkpoint, isNull);
   });
 }

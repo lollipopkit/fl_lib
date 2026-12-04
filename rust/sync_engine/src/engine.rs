@@ -447,6 +447,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         bindings: &BlobBindings,
         container_signed: bool,
         wait: bool,
+        skip_untrusted_blobs: bool,
     ) -> Result<Vec<Op>> {
         let referenced: HashSet<String> = ops.iter().filter_map(|op| blob_of(&op.d).map(str::to_string)).collect();
         let known_signed = self.known_signed_blobs_for(&referenced).await?;
@@ -497,6 +498,10 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 || covered == Some(Some(&None));
             let fetched = match self.blobs.get_blob_verified(name.clone(), retained).await {
                 Ok(v) => v,
+                Err(Error::Untrusted(msg) | Error::Unreadable(msg)) if skip_untrusted_blobs => {
+                    self.host.warn(format!("Sync recovery skipped {}/{}: {msg}", op.c, op.id));
+                    continue;
+                }
                 Err(e) => {
                     let _ = self.record_signed_blobs(&newly_signed).await;
                     let _ = self.record_legacy_blobs(&newly_legacy).await;
@@ -513,6 +518,10 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 continue;
             };
             if require_signed && !was_signed {
+                if skip_untrusted_blobs {
+                    self.host.warn(format!("Sync recovery skipped {}/{}: {name}: server stripped signature", op.c, op.id));
+                    continue;
+                }
                 self.record_signed_blobs(&newly_signed).await?;
                 self.record_legacy_blobs(&newly_legacy).await?;
                 return Err(Error::Untrusted(format!("{name}: server stripped signature")));
@@ -632,11 +641,11 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
             // Kept for the others: a snapshot written here carries them on,
             // as content, not a blob's name, so a key rotated here seals them
             // again.
-            let passed = self.resolve_bound(Self::newest(passed), &bindings, container_signed, wait_for_blobs).await?;
+            let passed = self.resolve_bound(Self::newest(passed), &bindings, container_signed, wait_for_blobs, false).await?;
             if !passed.is_empty() {
                 self.host.pass(self.prefix.to_string(), passed).await?;
             }
-            let ops = self.resolve_bound(carried, &bindings, container_signed, wait_for_blobs).await?;
+            let ops = self.resolve_bound(carried, &bindings, container_signed, wait_for_blobs, false).await?;
             if !ops.is_empty() {
                 let unkept = self.host.apply(ops).await?;
                 if !unkept.is_empty() {
@@ -645,6 +654,35 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
             }
         }
         self.host.set_state(state).await
+    }
+
+    /// Recovery variant of [`Self::apply_bound`]: skips individual untrusted
+    /// or unreadable blob ops (such as an unbound unsigned blob) while still
+    /// applying independently valid inline edits and verified blobs from the
+    /// same batch/snapshot into local host state without advancing cursor state.
+    pub async fn apply_bound_recovering(
+        &self,
+        run: &Run<'_>,
+        received: Option<(Vec<Op>, BlobBindings)>,
+        container_signed: bool,
+    ) -> Result<()> {
+        if let Some((received, bindings)) = received {
+            let (carried, passed): (Vec<Op>, Vec<Op>) = received.into_iter().partition(|op| run.carries(&op.c));
+            // Resolve before taking `Self::newest` on `passed` so a rejected
+            // blob op cannot shadow an earlier valid op for the same record.
+            let passed = Self::newest(self.resolve_bound(passed, &bindings, container_signed, false, true).await?);
+            if !passed.is_empty() {
+                self.host.pass(self.prefix.to_string(), passed).await?;
+            }
+            let ops = self.resolve_bound(carried, &bindings, container_signed, false, true).await?;
+            if !ops.is_empty() {
+                let unkept = self.host.apply(ops).await?;
+                if !unkept.is_empty() {
+                    self.host.pass(self.prefix.to_string(), Self::newest(unkept)).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [ops] in batches each sealed under [BATCH_MAX]. One op too large alone

@@ -59,6 +59,26 @@ pub trait LogTransport: BlobStore {
 
     /// The snapshot, `None` before there is one.
     fn snapshot(&self) -> impl Future<Output = Result<Option<SnapshotBody>>> + Send;
+
+    /// Atomically verifies that the remote log is still [log] with no batches
+    /// committed after [seq] and deletes blob [name]. Transports that cannot
+    /// enforce the log-head precondition atomically return
+    /// [`AtomicBlobDelete::Unsupported`] so cleanup skips deletion instead of
+    /// risking a TOCTOU race with a concurrent append.
+    fn delete_blob_if_log_unchanged(&self, _name: String, _log: String, _seq: i64) -> impl Future<Output = Result<AtomicBlobDelete>> + Send {
+        async { Ok(AtomicBlobDelete::Unsupported) }
+    }
+}
+
+/// Result of [`LogTransport::delete_blob_if_log_unchanged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicBlobDelete {
+    /// The transport atomically verified the log was unchanged and deleted the blob.
+    Deleted,
+    /// The remote log changed or advanced past `seq`; the blob was not deleted.
+    LogChanged,
+    /// The transport cannot enforce the precondition atomically; deletion is skipped.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,23 +310,12 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         Ok(())
     }
 
-    /// Whether the remote log [log] still has no batches committed after [seq].
-    async fn log_unchanged_after(&self, log: &str, seq: i64) -> bool {
-        matches!(
-            self.transport.read(seq, Some(log.to_string())).await,
-            Ok(Page::Batches { log: Some(ref cur), ref batches, more: false, .. })
-                if cur == log && batches.is_empty()
-        )
-    }
-
-    /// Runs a deferred blob sweep only while the remote log has no batches
-    /// committed after `pending.seq`, rechecking before each deletion so a
-    /// concurrently committed batch referencing an older blob upload is never
-    /// stripped of its blob. Returns `true` when the sweep completed.
+    /// Runs a deferred blob sweep using the transport's atomic
+    /// log-unchanged conditional delete. Returns `true` when the sweep
+    /// completed (or when the transport does not support atomic conditional
+    /// deletion and skips cleanup safely), and `false` when the remote log
+    /// advanced past `pending.seq` so the sweep is deferred to a fresh snapshot.
     async fn sweep_deferred_if_unchanged(&self, log: &str, pending: &PendingSnapshot) -> bool {
-        if !self.log_unchanged_after(log, pending.seq).await {
-            return false;
-        }
         let candidates = match self.core.sweep_candidates(&pending.named, pending.created_at).await {
             Ok(c) => c,
             Err(e) => {
@@ -315,11 +324,11 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             }
         };
         for name in candidates {
-            if !self.log_unchanged_after(log, pending.seq).await {
-                return false;
-            }
-            if let Err(e) = self.core.blobs.delete_blob(name).await {
-                self.core.host.warn(format!("Sync blob sweep: {e}"));
+            match self.transport.delete_blob_if_log_unchanged(name, log.to_string(), pending.seq).await {
+                Ok(AtomicBlobDelete::Deleted) => {}
+                Ok(AtomicBlobDelete::LogChanged) => return false,
+                Ok(AtomicBlobDelete::Unsupported) => return true,
+                Err(e) => self.core.host.warn(format!("Sync blob sweep: {e}")),
             }
         }
         true
@@ -438,14 +447,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                         };
                         match self.core.decode_bound(&snapshot.body, &format!("snapshot {}", snapshot.seq)).await {
                             Ok(ops) => {
-                                if let Err(e) = self.core.apply_bound(run, ops, snapshot.signed, vec![], false).await {
-                                    match e {
-                                        Error::Untrusted(msg) | Error::Unreadable(msg) => {
-                                            self.core.host.warn(format!("Sync recovery skipped snapshot {}: {msg}", snapshot.seq));
-                                        }
-                                        other => return Err(other),
-                                    }
-                                }
+                                self.core.apply_bound_recovering(run, ops, snapshot.signed).await?;
                             }
                             Err(Error::Untrusted(msg) | Error::Unreadable(msg)) => {
                                 self.core.host.warn(format!("Sync recovery skipped snapshot {}: {msg}", snapshot.seq));
@@ -500,14 +502,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                                     bindings.covering = Some(Arc::clone(&c.blobs));
                                 }
                             }
-                            if let Err(e) = self.core.apply_bound(run, ops, signed, vec![], false).await {
-                                match e {
-                                    Error::Untrusted(msg) | Error::Unreadable(msg) => {
-                                        self.core.host.warn(format!("Sync recovery skipped batch {seq}: {msg}"));
-                                    }
-                                    other => return Err(other),
-                                }
-                            }
+                            self.core.apply_bound_recovering(run, ops, signed).await?;
                         }
                         if let Some(m) = page_max {
                             head = head.max(m);
@@ -606,13 +601,17 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     async fn append_and_snapshot_superseding(&self, run: &Run<'_>) -> Result<()> {
         for _ in 0..3 {
             let (key, body) = {
-                let held = self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner());
+                let mut held = self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner());
                 match held.as_ref() {
                     Some(existing) => existing.clone(),
-                    None => (engine::new_key(), self.core.seal.seal(&engine::encode(&[], Map::new())?)?),
+                    None => {
+                        let created = (engine::new_key(), self.core.seal.seal(&engine::encode(&[], Map::new())?)?);
+                        *held = Some(created.clone());
+                        created
+                    }
                 }
             };
-            let (target_log, target_seq) = match self.transport.append(key.clone(), body.clone()).await {
+            let (target_log, target_seq) = match self.transport.append(key, body).await {
                 Ok(appended) => {
                     *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     (appended.log, appended.seq)
@@ -622,13 +621,19 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
                     // flushes the transport's receipt cache without posting a
                     // duplicate empty batch; keep local CURSOR unchanged until
                     // the superseding snapshot lands.
-                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, body));
                     return Err(Error::Host(detail));
                 }
                 Err(Error::LogFull) => {
                     *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.discover_remote_head().await?
                 }
+                Err(e @ (Error::Refused(_) | Error::SignedOut)) => {
+                    *self.pending_superseding_append.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(e);
+                }
+                // Ambiguous failures (e.g. `Error::Remote`) keep the retained
+                // `(key, body)` so the next retry reuses the same idempotency
+                // key instead of creating a second empty batch.
                 Err(e) => return Err(e),
             };
             // Recover any valid batches that landed before `target_seq` and

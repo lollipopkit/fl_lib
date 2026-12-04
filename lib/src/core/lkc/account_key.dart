@@ -6,6 +6,9 @@ import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/secure.dart';
 import 'package:fl_lib/src/rust/api/team.dart';
 
+/// Outcome of [LkcAccountKeyStore.putIfNotOlder].
+enum LkcAccountKeyPutStatus { written, stale, cancelled }
+
 /// The account key kept on this device: in the synced keychain, per
 /// account, with a device-local marker hiding a copy other devices still
 /// read. Every reader and writer of it goes through here, each change one
@@ -66,23 +69,36 @@ abstract final class LkcAccountKeyStore {
   /// read, which a key read from the file then replaces.
   static Future<LkcAccountKey?> held(String uid) => _serial(uid, () => _heldUnlocked(uid));
 
+  static Future<LkcAccountKey?> _storedUnlocked(String uid) async {
+    final text = await _prop(uid).read(limited: false);
+    if (text == null || text.isEmpty) return null;
+    try {
+      final key = LkcAccountKey.fromText(text: text);
+      return key.userId() == uid ? key : null;
+    } catch (e) {
+      Loggers.app.warning('Ignoring unreadable cached account key', e);
+      return null;
+    }
+  }
+
   static Future<LkcAccountKey?> _heldUnlocked(String uid) async {
     final hidden = await _hidden(uid).read(limited: false);
     if (hidden == _hiddenUnknown) return null;
     final text = await _prop(uid).read(limited: false);
     if (text == null || text.isEmpty) return null;
     if (hidden != null && hidden == _fingerprint(text)) return null;
+    final LkcAccountKey key;
     try {
-      final key = LkcAccountKey.fromText(text: text);
-      if (key.userId() != uid) return null;
-      if (hidden != null) {
-        await _hidden(uid).write(null, limited: false);
-      }
-      return key;
+      key = LkcAccountKey.fromText(text: text);
     } catch (e) {
       Loggers.app.warning('Ignoring unreadable cached account key', e);
       return null;
     }
+    if (key.userId() != uid) return null;
+    if (hidden != null) {
+      await _hidden(uid).write(null, limited: false);
+    }
+    return key;
   }
 
   /// [key] kept here, unless the one held is newer (one [key] does not
@@ -111,22 +127,23 @@ abstract final class LkcAccountKeyStore {
     return true;
   });
 
-  /// Like [put], keeping a strictly newer descendant already held (a key that
-  /// follows [key] while [key] does not follow it) while still allowing
-  /// deliberate rotations and unrelated post-reset keys. Returns the key held
-  /// after, or null when [stillValid] says no.
-  static Future<LkcAccountKey?> putIfNotOlder(
+  /// Like [put], checking any synced key stored for [uid] even when hidden
+  /// locally. Refuses to overwrite a strictly newer descendant (leaving both
+  /// the synced key and any local hidden marker untouched so the caller
+  /// requires a fresh unlock), while accepting an equal, newer, or unrelated
+  /// key.
+  static Future<LkcAccountKeyPutStatus> putIfNotOlder(
     String uid,
     LkcAccountKey key, {
     required bool Function() stillValid,
   }) => _serial(uid, () async {
-    final earlier = await _heldUnlocked(uid);
-    if (!stillValid()) return null;
-    if (earlier != null && earlier.follows(earlier: key) && !key.follows(earlier: earlier)) {
-      return earlier;
+    final stored = await _storedUnlocked(uid);
+    if (!stillValid()) return LkcAccountKeyPutStatus.cancelled;
+    if (stored != null && stored.follows(earlier: key) && !key.follows(earlier: stored)) {
+      return LkcAccountKeyPutStatus.stale;
     }
     await _write(uid, key);
-    return key;
+    return LkcAccountKeyPutStatus.written;
   });
 
   static Future<void> _write(String uid, LkcAccountKey key) async {

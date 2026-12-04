@@ -175,14 +175,15 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
     assert!(deleted_blobs.lock().unwrap().is_empty());
 
     // 3. Keeper recovers -> next sync flushes `record_snapshot_written` WITHOUT
-    //    resending PUT /snapshot, records snapshot seq, and sweeps the obsolete blob.
+    //    resending PUT /snapshot and records snapshot seq; LkcLog skips
+    //    non-atomic blob deletion because homebase has no atomic log-head DELETE.
     keeper.fail_snapshot.store(false, Ordering::SeqCst);
     log_sync.sync().await.unwrap();
     assert_eq!(snapshot_puts.load(Ordering::SeqCst), 1, "committed snapshot must not be resent");
     let saved_json = keeper.saved.lock().unwrap().clone();
     let parsed: Value = serde_json::from_str(&saved_json).unwrap();
     assert!(snapshot_signed(&parsed));
-    assert_eq!(*deleted_blobs.lock().unwrap(), vec!["op-old-dead.age".to_string()]);
+    assert!(deleted_blobs.lock().unwrap().is_empty(), "LkcLog must skip non-atomic blob deletion");
 
     server.abort();
 }
@@ -456,14 +457,14 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
     keeper.fail_snapshot.store(false, Ordering::SeqCst);
 
     // 3. Recovery sync: flushes seq 1 without resending seq-1 snapshot, reads seq 2,
-    //    defers stale sweep, writes fresh snapshot at seq 2 (PUT #2), and sweeps ONLY
-    //    `op-truly-dead.age` (NEVER deleting `op-reused-live.age`!).
+    //    defers stale sweep, writes fresh snapshot at seq 2 (PUT #2), and skips
+    //    non-atomic blob deletion on LkcLog (NEVER deleting `op-reused-live.age`!).
     log_sync.sync().await.unwrap();
     assert_eq!(snapshot_puts.load(Ordering::SeqCst), 2);
     assert_eq!(*snapshot_seqs.lock().unwrap(), vec![1, 2]);
     assert_eq!(d.host.value("servers", "from_b"), Some(b_val));
     let deleted = deleted_blobs.lock().unwrap().clone();
-    assert_eq!(deleted, vec!["op-truly-dead.age".to_string()]);
+    assert!(deleted.is_empty(), "LkcLog must skip non-atomic blob deletion");
     let sealed_seq2 = seq2_snap_body.lock().unwrap().clone().expect("seq-2 snapshot body captured");
     let plain_seq2 = key_decode.open(&sealed_seq2).unwrap();
     let (decoded_ops, _) = crate::engine::parse(&plain_seq2).unwrap();
@@ -667,6 +668,10 @@ impl LogTransport for ResolvingLog {
 
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
         self.inner.snapshot().await
+    }
+
+    async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+        self.inner.delete_blob_if_log_unchanged(name, log, seq).await
     }
 }
 
@@ -959,6 +964,10 @@ impl LogTransport for PersistFailOnceLog {
     }
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
         self.inner.snapshot().await
+    }
+
+    async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+        self.inner.delete_blob_if_log_unchanged(name, log, seq).await
     }
 }
 

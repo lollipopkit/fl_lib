@@ -988,3 +988,67 @@ async fn a_snapshot_written_with_a_malformed_log_still_answers_its_version() {
     let (_fake, sync) = homebase(|_| written("s1").header("Sync-Log", "not a log!")).await;
     assert_eq!(sync.put_snapshot_bytes("6f1c", 1, b"snap".to_vec()).await.unwrap(), "s1");
 }
+
+#[tokio::test]
+async fn a_headerless_snapshot_ack_does_not_lower_a_different_bound_log_floor() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        // Headerless 204 acknowledgement (no Sync-Log header).
+        ("PUT", "/v2/sync/serverbox/snapshot") => written("s-headerless"),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    let versions = PersonalVersions::from_json(r#"{"v":2,"signed_log_from":{"serverbox":10},"signed_log_ids":{"serverbox":"1a0b"}}"#).unwrap();
+    let auth = Arc::new(PersonalAuth::new(key, versions, keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
+    assert_eq!(sync.put_snapshot_bytes("1a0a", 5, b"snap".to_vec()).await.unwrap(), "s-headerless");
+    let saved: Value = serde_json::from_str(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved["signed_log_ids"]["serverbox"], "1a0b");
+    assert_eq!(saved["signed_log_from"]["serverbox"], 10, "log 1a0b floor must stay at 10");
+    assert!(saved["signed_snapshots"].as_array().unwrap().iter().any(|a| a == "serverbox"));
+}
+
+#[tokio::test]
+async fn a_superseded_headerless_snapshot_ack_does_not_cache_an_assumed_receipt() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let puts_srv = puts.clone();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        ("PUT", "/v2/sync/serverbox/snapshot") => {
+            let n = puts_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 { written("s-stale-a") } else { written("s-fresh-a") }
+        }
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    // Log A is still bound in auth (e.g. log B's binding save failed), while
+    // live observation already moved to log B.
+    let versions = PersonalVersions::from_json(r#"{"v":2,"signed_log_from":{"serverbox":1},"signed_log_ids":{"serverbox":"1a0a"}}"#).unwrap();
+    let auth = Arc::new(PersonalAuth::new(key, versions, keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
+    let auth_gen = sync.personal_generation();
+    let ticket = sync.observation_ticket(auth_gen);
+    assert!(sync.retain_log_commits(auth_gen, Some("1a0b"), ticket).unwrap());
+
+    // Headerless PUT for superseded log A fails keeper save -> must NOT cache
+    // `Assumed("1a0a")` or attach a committed receipt.
+    keeper.fail.store(true, Ordering::SeqCst);
+    let err = sync.put_snapshot_bytes("1a0a", 5, b"snap".to_vec()).await.unwrap_err();
+    assert_eq!(err.kind, Kind::Invalid);
+    assert!(err.committed.is_none(), "superseded headerless ack must not attach receipt");
+    assert!(sync.pending_commits.lock().unwrap().snapshots.is_empty(), "superseded headerless ack must not cache Assumed receipt");
+
+    // Retrying after keeper recovers sends a fresh PUT rather than returning `s-stale-a`.
+    keeper.fail.store(false, Ordering::SeqCst);
+    let etag = sync.put_snapshot_bytes("1a0a", 5, b"snap".to_vec()).await.unwrap();
+    assert_eq!(etag, "s-fresh-a");
+    assert_eq!(puts.load(Ordering::SeqCst), 2);
+}

@@ -810,3 +810,90 @@ async fn compact_supersedes_full_multi_page_unreadable_log() {
         );
     }
 }
+
+#[tokio::test]
+async fn compact_recovery_preserves_inline_edits_in_same_batch_as_rejected_unbound_blob_and_reuses_append_key() {
+    struct SignedStrictWrapper {
+        inner: Arc<MemLog>,
+    }
+    impl BlobStore for SignedStrictWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SignedStrictWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+        async fn delete_blob_if_log_unchanged(&self, name: String, log: String, seq: i64) -> Result<AtomicBlobDelete> {
+            self.inner.delete_blob_if_log_unchanged(name, log, seq).await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    // Pre-signing device writes ONE batch containing BOTH an oversized blob op
+    // (unbound unsigned blob) AND a valid inline edit!
+    let legacy = Device::new("pw");
+    legacy.host.edit("k", "big", Some(json!({ "blob": "z".repeat(70 << 10) })));
+    legacy.host.edit("k", "inline_ok", Some(json!("kept-inline")));
+    legacy.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(log.lock().batches.len(), 1, "both ops landed in a single batch");
+
+    // Signing device runs compact(): first superseding append loses its answer
+    // (`Error::Remote`), second retry MUST reuse the same idempotency key so
+    // only ONE superseding empty batch is created (total 2 batches, not 3).
+    let transport = Arc::new(SignedStrictWrapper { inner: log.clone() });
+    let signer = Device::new("pw");
+    signer.host.edit("k", "local", Some(json!("mine")));
+    let signer_log = LogSync::new(signer.host.clone(), transport, signer.key(&file).await.unwrap());
+    log.lose_answer.store(true, Ordering::SeqCst);
+    assert!(matches!(signer_log.compact().await, Err(Error::Remote(_))));
+    assert_eq!(log.lock().batches.len(), 2, "superseding append committed on server before answer was lost");
+
+    signer_log.compact().await.unwrap();
+    assert_eq!(log.lock().batches.len(), 2, "retry must reuse idempotency key and not create a third batch");
+
+    // Verify the superseding snapshot rejected the unbound blob (`big`) while
+    // preserving the valid inline edit (`inline_ok`) from the SAME batch!
+    log.drop_covered();
+    let joiner = Device::new("pw");
+    joiner.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(joiner.host.value("k", "big"), None, "unbound blob must remain rejected");
+    assert_eq!(
+        joiner.host.value("k", "inline_ok"),
+        Some(json!("kept-inline")),
+        "valid inline edit in the same batch must be preserved"
+    );
+    assert_eq!(joiner.host.value("k", "local"), Some(json!("mine")));
+}

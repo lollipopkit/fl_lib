@@ -1,26 +1,42 @@
 part of 'base.dart';
 
 final class Webdav implements RemoteStorage<String> {
-  Webdav({this.prefix = defaultPrefix, this.client});
+  Webdav({String prefix = defaultPrefix, WebdavClient? client})
+      : _prefix = prefix,
+        _client = client;
 
   /// {@template webdav_prefix}
   /// Some WebDAV provider only support non-root path
   /// {@endtemplate}
   static const defaultPrefix = 'lpkt-apps/';
 
+  var _configGen = 0;
+  String _prefix;
+  WebdavClient? _client;
+
   /// The prefix of the path.
   ///
   /// - Defaults to [defaultPrefix].
   ///
   /// {@macro webdav_prefix}
-  String prefix;
+  String get prefix => _prefix;
+  set prefix(String value) {
+    if (_prefix == value) return;
+    _prefix = value;
+    _configGen++;
+  }
 
   /// The WebDAV client.
   ///
   /// {@template webdav_client}
   /// You should call [init] before using this.
   /// {@endtemplate}
-  WebdavClient? client;
+  WebdavClient? get client => _client;
+  set client(WebdavClient? value) {
+    if (identical(_client, value)) return;
+    _client = value;
+    _configGen++;
+  }
 
   static final shared = Webdav();
 
@@ -142,6 +158,9 @@ final class Webdav implements RemoteStorage<String> {
 
   @override
   String get identity => '${client?.url ?? ''}|$prefix';
+
+  @override
+  Object get configToken => (_configGen, identity);
 
   /// The ETag, and nothing else.
   ///

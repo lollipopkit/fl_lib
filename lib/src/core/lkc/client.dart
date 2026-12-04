@@ -170,9 +170,20 @@ final class LkcClient {
   var _signInToken = 0;
   int? _pendingSignInToken;
   var _settingUser = false;
+  var _accountSessionGen = 0;
+  String? _lastUserId;
+
+  /// Monotonic counter bumped on sign-in, sign-out, and account changes so
+  /// sync cycles detect `A -> B -> A` reconfigurations.
+  int get accountSessionGen => _accountSessionGen;
 
   void _onUserChanged() {
     if (_settingUser) return;
+    final nextId = user.value?.id;
+    if (nextId != _lastUserId) {
+      _lastUserId = nextId;
+      _accountSessionGen++;
+    }
     _pendingSignInToken = null;
     _userSession = user.value == null ? null : sessionIdentity;
   }
@@ -180,10 +191,17 @@ final class LkcClient {
   void _setUserForSession(LkcUser? u, BigInt? session, {int? clearSignInToken}) {
     _settingUser = true;
     try {
+      final nextId = u?.id;
+      final nextSession = u == null ? null : session;
+      if (nextId != _lastUserId ||
+          (nextSession != null && _userSession != null && nextSession != _userSession)) {
+        _accountSessionGen++;
+      }
+      _lastUserId = nextId;
       if (clearSignInToken != null && _pendingSignInToken == clearSignInToken) {
         _pendingSignInToken = null;
       }
-      _userSession = u == null ? null : session;
+      _userSession = nextSession;
       user.value = u;
     } finally {
       _settingUser = false;
@@ -592,8 +610,8 @@ final class LkcClient {
         if (!stillValid()) return null;
         if (pendingPwd != null) {
           final candidates = <String>[
-            ...pendingPwd.sources,
-            if (pendingPwd.target case final prevTarget? when prevTarget != pwd) prevTarget,
+            for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+              if (c.isNotEmpty && c != pwd) c,
           ];
           var matchedPending = false;
           for (final oldPwd in candidates) {
@@ -700,8 +718,8 @@ final class LkcClient {
           if (!stillValid()) return null;
           if (pendingPwd != null) {
             final candidates = <String>[
-              ...pendingPwd.sources,
-              if (pendingPwd.target case final prevTarget? when prevTarget != pwd) prevTarget,
+              for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+                if (c.isNotEmpty && c != pwd) c,
             ];
             for (final oldPwd in candidates) {
               if (oldPwd == pwd || oldPwd.isEmpty) continue;
@@ -806,7 +824,7 @@ final class LkcClient {
   Future<String?> _legacySource(LkcTeams t, String uid, String pwd, bool Function() stillValid) async {
     final record = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
     if (record == null) return null;
-    for (final old in {...record.sources, ?record.target}) {
+    for (final old in {...record.sources, ?record.target, ?record.rawFallback}) {
       if (old.isEmpty || old == pwd || !stillValid()) continue;
       try {
         if (await t.fetchAccountKey(passphrase: old, allowLegacy: true) != null) return old;
@@ -912,9 +930,10 @@ final class LkcClient {
   static const _pendingPassphraseKeys = {'v', 'sources', 'from', 'target'};
 
   /// Reads persisted pending passphrase recovery state (`sources` + `target`),
-  /// accepting both the structured JSON format and the legacy plain-string
-  /// source format (including passphrases that happen to be arbitrary JSON).
-  static Future<({List<String> sources, String? target})?> _readPendingPassphrase(
+  /// tracking any unversioned raw-string fallback separately from structured
+  /// recovery sources so a literal JSON-shaped legacy passphrase cannot
+  /// auto-reseal to a parsed `target` without a current/explicit password.
+  static Future<({List<String> sources, String? target, String? rawFallback})?> _readPendingPassphrase(
     SecureProp prop,
   ) async {
     final raw = await prop.read(limited: false);
@@ -943,29 +962,30 @@ final class LkcClient {
           }
           final rawTarget = decoded['target'];
           var target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
+          String? rawFallback;
           if (!hasMarker) {
             // Unversioned JSON matching the legacy shape could be either a
             // pre-v1 structured record or a literal legacy plain-string
-            // passphrase: keep the original text as an additional candidate,
-            // and for target-only unversioned records treat the extracted
-            // target only as a decryption candidate rather than an auto-reseal
-            // target when `bakPwd` is absent.
+            // passphrase: track the raw text separately so it is only tried
+            // when a current backup password or explicit target is present.
             if (!decoded.containsKey('sources') && !decoded.containsKey('from') && target != null) {
               if (!sources.contains(target)) sources.add(target);
               target = null;
             }
-            if (!sources.contains(raw)) sources.add(raw);
+            if (!sources.contains(raw) && target != raw) {
+              rawFallback = raw;
+            }
           }
           // A versioned structured record with nothing usable: never take its JSON as a passphrase.
-          if (sources.isEmpty && target == null) return null;
-          return (sources: sources, target: target);
+          if (sources.isEmpty && target == null && rawFallback == null) return null;
+          return (sources: sources, target: target, rawFallback: rawFallback);
         }
       }
     } on FormatException {
       // TODO: remove with the legacy plain-string record (only the source
       // passphrase) once every install has written a JSON one.
     }
-    return (sources: [raw], target: null);
+    return (sources: const <String>[], target: null, rawFallback: raw);
   }
 
   static Future<void> _writePendingPassphrase(
@@ -995,24 +1015,25 @@ final class LkcClient {
     required String newPassphrase,
   }) async {
     if (old.isEmpty || newPassphrase.isEmpty || old == newPassphrase) return;
-    // The account the change is made for, as it is now: one switched to
-    // while the session is restored is not it. None known, no account key
-    // of anyone's is sealed with [old] here.
-    final uid =
-        user.value?.id ??
-        (_session == null || signedIn
-            ? _cached(_kUser, (d) => LkcUser.fromJson(d as Map<String, dynamic>))?.id
-            : null);
-    if (uid == null || (_session != null && !signedIn)) return;
-    try {
-      await _ensureSession();
-    } catch (_) {}
+    // Ensure a saved session is loaded before checking binding; when already
+    // loaded, validate synchronously so a subsequent account switch still
+    // preserves the queued change for the bound initiating account.
+    if (_session == null) {
+      try {
+        await _ensureSession();
+      } catch (_) {
+        return;
+      }
+    }
+    final uid = user.value?.id;
+    final sid = userSessionIdentity;
+    if (uid == null || sid == null || !isBoundUser(uid)) return;
     await _serializePassphrase(uid, () async {
       await debugInPassphraseChange?.call(uid);
-      // Always persist the recovery state for the account that initiated the
-      // change so a sign-out or account switch while queued never silently
-      // drops `old -> newPassphrase`. Flush immediately only if that account is
-      // still active and signed in.
+      // Always persist the recovery state for the bound account that initiated
+      // the change so a sign-out or account switch while queued never silently
+      // drops `old -> newPassphrase`. Flush immediately only if that account
+      // and session are still bound and active.
       final pendingProp = _pendingAccountKeyPwdProp(uid);
       final existing = await _readPendingPassphrase(pendingProp);
       final sources = <String>[];
@@ -1023,10 +1044,13 @@ final class LkcClient {
         if (existing.target case final prevTarget? when !sources.contains(prevTarget)) {
           sources.add(prevTarget);
         }
+        if (existing.rawFallback case final raw? when !sources.contains(raw)) {
+          sources.add(raw);
+        }
       }
       if (!sources.contains(old)) sources.add(old);
       await _writePendingPassphrase(pendingProp, sources: sources, target: newPassphrase);
-      if (signedIn && user.value?.id == uid) {
+      if (signedIn && isBoundUser(uid) && sessionIdentity == sid) {
         await _flushPendingAccountKeyPassphraseUnlocked(uid, targetPassphrase: newPassphrase);
       }
     });
@@ -1060,23 +1084,41 @@ final class LkcClient {
     if (record == null) return;
     if (!sameAccount()) return;
     final storedPwd = targetPassphrase == null ? await SecureStoreProps.bakPwd.read(limited: false) : null;
-    final newPwd = targetPassphrase ?? (storedPwd != null && storedPwd.isNotEmpty ? storedPwd : record.target);
+    final explicitNewPwd = targetPassphrase ?? (storedPwd != null && storedPwd.isNotEmpty ? storedPwd : null);
+    final newPwd = explicitNewPwd ?? record.target;
     final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
     if (!sameAccount()) return;
     if (newPwd == null || newPwd.isEmpty || secretKey == null || secretKey.isEmpty) return;
 
-    // What the file may be sealed with, a target set before (the password
-    // here changed since) too: none but the new one, nothing to change.
-    final candidates = <String>[
+    // Structured recovery sources may reseal to either an explicit/current
+    // password or the record's own target. A raw-string fallback from an
+    // unversioned record may only reseal when a current backup password or an
+    // explicitly selected target is present.
+    final structuredCandidates = <String>[
       for (final c in {...record.sources, ?record.target})
         if (c.isNotEmpty && c != newPwd) c,
     ];
+    final rawFallback = record.rawFallback;
+    final useRawFallback = explicitNewPwd != null &&
+        rawFallback != null &&
+        rawFallback.isNotEmpty &&
+        rawFallback != newPwd &&
+        !structuredCandidates.contains(rawFallback);
+    final candidates = <String>[
+      ...structuredCandidates,
+      if (useRawFallback) rawFallback,
+    ];
     if (candidates.isEmpty) {
-      await pendingProp.write(null, limited: false);
+      if (rawFallback == null || explicitNewPwd != null) {
+        await pendingProp.write(null, limited: false);
+      }
       return;
     }
-    // Persist intended target alongside source candidates before resealing.
-    if (record.target != newPwd || !listEquals(candidates, record.sources)) {
+    // Persist intended target alongside source candidates before resealing,
+    // without discarding or promoting an unused raw fallback when no explicit
+    // target is available.
+    if ((rawFallback == null || explicitNewPwd != null) &&
+        (record.target != newPwd || !listEquals(candidates, record.sources))) {
       await _writePendingPassphrase(pendingProp, sources: candidates, target: newPwd);
     }
 
@@ -1273,12 +1315,16 @@ final class LkcClient {
     final prevUserSession = _userSession;
     _pendingSignInToken = signInToken;
     _userSession = null;
-    // Drop cached profile before installing new tokens so an interrupted
-    // sign-in cannot leave the prior account's cache beside the new session.
-    cache
-      ..remove(_kUser)
-      ..remove(_kEntitlements);
+    _accountSessionGen++;
+    // Drop cached profile before installing new tokens and wait for the
+    // removals to finish so an interrupted sign-in cannot leave the prior
+    // account's cache beside the new session.
     try {
+      await cache.remove(_kUser);
+      await cache.remove(_kEntitlements);
+      if (cache.read(_kUser) != null || cache.read(_kEntitlements) != null) {
+        throw StateError('LK Cloud: failed to clear cached profile before sign-in');
+      }
       await session.signIn(
         access: tokens.access,
         refresh: tokens.refresh,
@@ -1363,6 +1409,7 @@ final class LkcClient {
 
   void _clear() {
     // Of the account signed in: another's teams and signing auth are not this one's.
+    _accountSessionGen++;
     _teams = null;
     _detachPersonalAuth();
     SyncKeyring.syncLkcAccount(null);
@@ -1611,8 +1658,15 @@ final class LkcClient {
   // Subscriptions
 
   Future<List<LkcEntitlement>> refreshEntitlements() async {
+    final session = await _ensureSession();
+    final reqSession = _sessionIdentityOf(session);
     final data = await _call('GET', '/v2/entitlements');
     final list = _list(data, LkcEntitlement.fromJson);
+    if (reqSession == null ||
+        _sessionIdentityOf(session) != reqSession ||
+        _pendingSignInToken != null) {
+      throw const LkcException(reason: 'session_superseded', message: 'Signed-in session changed');
+    }
     entitlements.value = list;
     cache.write(_kEntitlements, data);
     return list;
@@ -1957,11 +2011,8 @@ class LkcCache {
     );
   }
 
-  void remove(String key) {
-    unawaited(
-      PrefStore.shared.remove('$prefix$key', updateLastUpdateTsOnRemove: false),
-    );
-  }
+  FutureOr<void> remove(String key) =>
+      PrefStore.shared.remove('$prefix$key', updateLastUpdateTsOnRemove: false).then((_) {});
 }
 
 /// A cache held in memory only, for tests and for apps without preferences.
