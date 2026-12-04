@@ -58,6 +58,11 @@ pub(super) struct KeyTable {
     /// recovery entry into [`Self::pending_writes`], while ordinary
     /// [`KeyRing::release`] preserves recovery.
     forget_gens: HashMap<String, u64>,
+    /// Remotes whose [`KeyRing::forget`] invalidated the in-memory handle but
+    /// whose durable cleanup (`set_kept`, `clear_epoch`, `clear_all_pending`)
+    /// has not yet succeeded. Lookups and probes for these IDs must finish
+    /// durable cleanup before proceeding, and ring-wide scans skip them.
+    pub(super) pending_forget: HashSet<String>,
     pub(super) next_pending_write_seq: u64,
     /// Committed remote key-file writes whose local signing watermark save has
     /// not yet completed, retained across [`KeyRing::release`] until flushed or
@@ -242,6 +247,36 @@ impl RingInner {
         map.insert(id.to_string(), Arc::downgrade(&lock));
         lock
     }
+
+    /// Clears durable per-remote metadata (kept identities, epoch/2FA floor,
+    /// pending password and write intents) and removes [id] from
+    /// `pending_forget` only once every step succeeds. Caller must hold
+    /// `lifecycle_lock(id)` and must not hold `pending_lock`, `epochs_lock`,
+    /// `kept_lock`, or `keys`.
+    async fn clear_durable_forget(&self, id: &str) -> Result<()> {
+        // Each goes, one failing or not; the first failure is answered.
+        let kept = {
+            // A save begun before the forget finds its generation gone.
+            let _kept = self.kept_lock.lock().await;
+            self.secrets.set_kept(id.to_string(), String::new()).await
+        };
+        let epoch = self.clear_epoch(id).await;
+        let pending = self.clear_all_pending(id).await;
+        kept.and(epoch).and(pending)?;
+        self.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_forget.remove(id);
+        Ok(())
+    }
+
+    /// Completes any unfinished [`KeyRing::forget`] durable cleanup for [id].
+    /// Caller must hold `lifecycle_lock(id)` and must not hold `pending_lock`,
+    /// `epochs_lock`, `kept_lock`, or `keys`.
+    pub(super) async fn finish_pending_forget(&self, id: &str) -> Result<()> {
+        let pending = self.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_forget.contains(id);
+        if !pending {
+            return Ok(());
+        }
+        self.clear_durable_forget(id).await
+    }
 }
 
 /// Every [SyncKey] of this process, one per key file, and what the backup
@@ -320,6 +355,7 @@ impl KeyRing {
             // and metadata before registering a fresh handle for `id`.
             let id_lock = self.0.lifecycle_lock(&id);
             let _lifecycle = id_lock.lock().await;
+            self.0.finish_pending_forget(&id).await?;
             // Rebound under the pending lock: a settlement that found the
             // handle and its store current writes before this replaces them.
             let _settling = self.0.pending_lock.lock().await;
@@ -371,15 +407,16 @@ impl KeyRing {
         if let Err(e) = key.check(false, create).await {
             drop(lookup);
             let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
-            if start_lkc_tokens.is_some_and(|t| !table.lkc_tokens_live(&id, t)) {
+            if table.forget_gen_of(&id) != key.forget_gen
+                || start_lkc_tokens.is_some_and(|t| !table.lkc_tokens_live(&id, t))
+            {
                 return Err(Error::SignedOut);
             }
             return Err(e);
         }
         let mut table = lookup.returned();
-        key.handed_out.store(true, Ordering::SeqCst);
-        if let Some(t) = start_lkc_tokens
-            && !table.lkc_tokens_live(&id, t)
+        if table.forget_gen_of(&id) != key.forget_gen
+            || start_lkc_tokens.is_some_and(|t| !table.lkc_tokens_live(&id, t))
         {
             if table.keys.get(&id).is_some_and(|k| Arc::ptr_eq(k, &key)) {
                 table.keys.remove(&id);
@@ -388,6 +425,7 @@ impl KeyRing {
             }
             return Err(Error::SignedOut);
         }
+        key.handed_out.store(true, Ordering::SeqCst);
         Ok(key)
     }
 
@@ -480,17 +518,10 @@ impl KeyRing {
             table.pending_writes.remove(id);
             table.bump_id(id);
             table.bump_forget_gen(id);
+            table.pending_forget.insert(id.to_string());
             self.0.said_ok(id);
         }
-        // Each goes, one failing or not; the first failure is answered.
-        let kept = {
-            // A save begun before the forget finds its generation gone.
-            let _kept = self.0.kept_lock.lock().await;
-            self.0.secrets.set_kept(id.to_string(), String::new()).await
-        };
-        let epoch = self.0.clear_epoch(id).await;
-        let pending = self.0.clear_all_pending(id).await;
-        kept.and(epoch).and(pending)
+        self.0.clear_durable_forget(id).await
     }
 
     /// Before the backup password here changes from [previous]: the files of
@@ -503,20 +534,24 @@ impl KeyRing {
         let Some(previous) = previous.filter(|p| !p.is_empty()) else { return Ok(()) };
         let mut st = self.0.pending_lock.lock().await;
         let mut pending = self.0.secrets.pending().await?;
-        let mut ids: BTreeSet<String> = self
-            .0
-            .keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys
-            .iter()
-            .filter(|(_, k)| !k.in_first_lookup())
-            .map(|(id, _)| id.clone())
-            .collect();
+        let (mut ids, pending_forget) = {
+            let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: BTreeSet<String> = table
+                .keys
+                .iter()
+                .filter(|(_, k)| !k.in_first_lookup())
+                .map(|(id, _)| id.clone())
+                .collect();
+            (ids, table.pending_forget.clone())
+        };
         for id in self.0.secrets.epochs().await?.into_keys() {
-            if !id.starts_with(TWO_FA_PREFIX) && validate_remote_id(&id).is_ok() {
+            if !id.starts_with(TWO_FA_PREFIX) && validate_remote_id(&id).is_ok() && !pending_forget.contains(&id) {
                 ids.insert(id);
             }
+        }
+        {
+            let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+            ids.retain(|id| !table.pending_forget.contains(id));
         }
         for id in &ids {
             pending.entry(id.clone()).or_insert_with(|| previous.clone());
@@ -563,14 +598,21 @@ impl KeyRing {
         let mut refused = self.0.mismatch.borrow().clone();
         refused.extend(self.0.secret_key_missing.borrow().iter().cloned());
         let mut identities: Vec<String> = Vec::new();
-        for (id, k) in self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).keys.iter() {
-            if !refused.contains(id) {
-                identities.extend(k.lock().identities.clone());
+        {
+            let table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, k) in table.keys.iter() {
+                if !k.in_first_lookup() && !refused.contains(id) && !table.pending_forget.contains(id) {
+                    identities.extend(k.lock().identities.clone());
+                }
             }
         }
         for id in self.0.secrets.epochs().await?.into_keys() {
-            if !id.starts_with(TWO_FA_PREFIX) && !refused.contains(&id) {
-                identities.extend(lines(self.0.secrets.kept(id).await?.as_deref(), false));
+            let forgetting = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_forget.contains(&id);
+            if !id.starts_with(TWO_FA_PREFIX) && !refused.contains(&id) && !forgetting {
+                let kept = self.0.secrets.kept(id.clone()).await?;
+                if !self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).pending_forget.contains(&id) {
+                    identities.extend(lines(kept.as_deref(), false));
+                }
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -607,6 +649,9 @@ impl KeyRing {
         let id = file.id();
         validate_remote_id(&id)?;
         let (recheck_before, id_gen_before, lkc_allowed_before) = {
+            let id_lock = self.0.lifecycle_lock(&id);
+            let _lifecycle = id_lock.lock().await;
+            self.0.finish_pending_forget(&id).await?;
             let mut table = self.0.keys.lock().unwrap_or_else(|e| e.into_inner());
             let (id_gen, allowed) = match lkc_probe {
                 None => (table.gen_of(&id), true),

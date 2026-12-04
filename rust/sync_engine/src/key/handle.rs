@@ -11,9 +11,14 @@ impl SyncKey {
         self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Whether this handle is still its remote's, reading from [file]'s store.
-    pub(super) fn reads_from(&self, file: &Arc<dyn KeyFile>) -> bool {
-        self.registered() && self.file().store() == file.store()
+    /// The settling policy of the file bound now if this handle is still its
+    /// remote's, reading from [file]'s store.
+    pub(super) fn settles_for(&self, file: &Arc<dyn KeyFile>) -> Option<Settles> {
+        if !self.registered() {
+            return None;
+        }
+        let cur = self.file();
+        (cur.store() == file.store()).then(|| Settles::of(&*cur))
     }
 
     /// Whether a lookup is checking it before any returned it.
@@ -28,8 +33,14 @@ impl SyncKey {
 
     /// [read]'s settling, held to the file bound now too: one bound since the
     /// read (another store, signed in again) settles nothing either does not.
+    /// A released handle never settles other same-epoch intents as ordered,
+    /// since a replacement handle on the same store may not order writes.
     pub(super) fn settles_now(&self, read: Settles) -> Settles {
-        read.and(Settles::of(&*self.file()))
+        let mut settles = read.and(Settles::of(&*self.file()));
+        if !self.registered() {
+            settles.ordered = false;
+        }
+        settles
     }
 
     pub fn id(&self) -> String {
@@ -58,16 +69,6 @@ impl SyncKey {
         let awaiting = self.lock().awaiting_secret_key;
         let was_missing = self.ring.secret_key_missing.borrow().contains(&id);
         let was_mismatch = self.ring.mismatch.borrow().contains(&id);
-        if recent && !awaiting && !was_missing && !was_mismatch && self.lock().opened.is_some() {
-            let epoch = self.lock().epoch;
-            let epochs = self.ring.secrets.epochs().await?;
-            if self.ring.recheck_gen() == started_gen && epochs.get(&id).copied().is_none_or(|floor| epoch >= floor) {
-                return Ok(None);
-            }
-            let mut s = self.lock();
-            s.opened = None;
-            s.checked_at = None;
-        }
         // Flush any committed remote key-file PUT whose local signing watermark
         // save previously failed, without resending the PUT, even if the
         // backup password was cleared meanwhile.
@@ -110,6 +111,30 @@ impl SyncKey {
                     if self.lock().refused == Some((tag, false)) {
                         return Err(Error::PasswordMismatch(id));
                     }
+                } else if self.lock().opened.is_some() {
+                    let sk = self.ring.secret_key().await?;
+                    let tag = cred_tag(&pwd, sk.as_ref());
+                    let cached = {
+                        let s = self.lock();
+                        s.opened.as_ref().is_some_and(|(_, t)| *t == tag).then_some(s.epoch)
+                    };
+                    if let Some(epoch) = cached {
+                        let epochs = self.ring.secrets.epochs().await?;
+                        self.ring.ensure_not_forgotten(&id, self.forget_gen)?;
+                        let still_opened = {
+                            let s = self.lock();
+                            s.epoch == epoch && s.opened.as_ref().is_some_and(|(_, t)| *t == tag)
+                        };
+                        if still_opened
+                            && self.ring.recheck_gen() == started_gen
+                            && epochs.get(&id).copied().is_none_or(|floor| epoch >= floor)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    let mut s = self.lock();
+                    s.opened = None;
+                    s.checked_at = None;
                 }
             }
         }
@@ -119,7 +144,7 @@ impl SyncKey {
         }
         self.lock().awaiting_secret_key = false;
         let opened_sk = loop {
-            let (sk, mut seen) = match self.open(&pwd, create).await {
+            let (sk, seen) = match self.open(&pwd, create).await {
                 Ok(opened) => opened,
                 Err(e) => {
                     if matches!(e, Error::PasswordMismatch(_))
@@ -137,11 +162,14 @@ impl SyncKey {
             // Only the handle registered for the remote settles, and only what
             // it still holds: one released meanwhile settles nothing and stops
             // there, its replacement's settlement standing.
-            seen.read.settles = self.settles_now(seen.read.settles);
             let current = || {
-                self.registered()
-                    && self.file().store() == seen.read.store
-                    && self.lock().opened.as_ref().is_some_and(|(v, _)| *v == seen.version)
+                if !self.registered()
+                    || !self.lock().opened.as_ref().is_some_and(|(v, _)| *v == seen.version)
+                {
+                    return None;
+                }
+                let cur = self.file();
+                (cur.store() == seen.read.store).then(|| Settles::of(&*cur))
             };
             if !self.ring.clear_pending_if_settled(&self.id(), self.forget_gen, &seen, &pwd, current).await? {
                 if !self.registered() {
@@ -210,22 +238,12 @@ impl SyncKey {
     ) -> Result<Option<(String, Option<String>)>> {
         let id = self.id();
         let store = file.store();
-        let staged = self.ring.stage_write_intent(&id, self.forget_gen, epoch, pwd, &store).await?;
-        self.ring.dispatching(&id, &staged.intent).await;
-        // Admitted last: nothing is awaited between the check and the PUT, so
-        // no account switch meanwhile sends it under another.
-        let admitted = match self.admit_write(&id, file) {
-            Ok(Some(admitted)) => admitted,
-            Ok(None) => {
-                let _ = self.ring.rollback_write_intent(&id, self.forget_gen, &staged).await;
-                return Ok(None);
-            }
-            Err(e) => {
-                // A rollback that fails leaves an intent for a write that never
-                // committed: it goes once the verified epoch floor passes it.
-                let _ = self.ring.rollback_write_intent(&id, self.forget_gen, &staged).await;
-                return Err(e);
-            }
+        let Some((staged, admitted)) = self
+            .ring
+            .stage_and_admit_write(&id, self.forget_gen, epoch, pwd, &store, || self.admit_write(&id, file))
+            .await?
+        else {
+            return Ok(None);
         };
         let res = self.put_key_file(id.clone(), admitted, body, if_version).await;
         if matches!(res, Ok(None)) {
@@ -359,7 +377,7 @@ impl SyncKey {
         // persist the epoch, reconcile `pending`, and clear the write intent
         // BEFORE `set_secret_key` or `set_kept`, so a later or concurrent
         // `password_changed` matches `pwd` instead of keeping a stale entry.
-        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &file.store(), self.settles_now(settles)).await {
+        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &file.store(), || self.settles_now(settles)).await {
             init.committed_staged = None;
             return Err(e);
         }

@@ -61,7 +61,7 @@ async fn rotation_reencrypts_the_space_and_writes_follow_it() {
     keyed(&state, &alice, &bob).await;
     let space = bob.teams.space(TEAM, "serverbox").await.unwrap();
     space.write("servers", b"hosts", Condition::Absent).await.unwrap();
-    space.put_snapshot("1f", 5, b"log").await.unwrap();
+    space.put_snapshot(LOG, 5, b"log").await.unwrap();
     let ring1 = space.ring().await;
 
     // Pages of two records: three epochs read in two.
@@ -197,7 +197,7 @@ async fn an_account_key_rotation_keeps_its_teams() {
     let old_text = bob.key().to_text();
     let bob2 = person_with(&fake, rotated, bob.kept.clone()).await;
     assert!(bob2.teams.keyring(TEAM).await.unwrap().stale_own());
-    bob2.teams.rewrap_teams().await.unwrap();
+    assert!(bob2.teams.rewrap_teams().await.unwrap().is_empty());
     assert!(!bob2.teams.status(TEAM).await.unwrap().stale_own);
     // His other device, still on the old key, is told.
     let stale = AccountKey::from_text(&old_text).unwrap();
@@ -208,7 +208,7 @@ async fn an_account_key_rotation_keeps_its_teams() {
     // Alice rotates and commits under her new signing key, which her old
     // one signed: bob's device follows it on its own.
     let alice2 = person_with(&fake, alice.key().rotated(), alice.kept.clone()).await;
-    alice2.teams.rewrap_teams().await.unwrap();
+    assert!(alice2.teams.rewrap_teams().await.unwrap().is_empty());
     alice2.teams.rotate(TEAM, &[]).await.unwrap();
     assert_eq!(bob2.teams.keyring(TEAM).await.unwrap().epoch(), 2);
 
@@ -260,7 +260,7 @@ async fn a_member_awaiting_a_grant_is_told_so_and_rewraps_nothing() {
     let dave = person(&fake, "dave").await;
     dave.teams.join(&plain.made.token, None).await.unwrap();
     assert_eq!(dave.teams.keyring(TEAM).await.err(), Some(TeamError::Unkeyed));
-    dave.teams.rewrap_teams().await.unwrap();
+    assert!(dave.teams.rewrap_teams().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn a_replaced_signing_key_signs_nothing_after_its_successor() {
     bob.teams.keyring(TEAM).await.unwrap();
     alice.teams.rotate(TEAM, &[]).await.unwrap();
     let alice2 = person_with(&fake, alice.key().rotated(), alice.kept.clone()).await;
-    alice2.teams.rewrap_teams().await.unwrap();
+    assert!(alice2.teams.rewrap_teams().await.unwrap().is_empty());
     alice2.teams.rotate(TEAM, &[]).await.unwrap();
     // Her old key signed the new one: followed without asking.
     assert_eq!(bob.teams.keyring(TEAM).await.unwrap().epoch(), 3);

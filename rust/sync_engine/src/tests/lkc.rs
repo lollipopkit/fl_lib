@@ -751,22 +751,22 @@ async fn lkc_first_account_selection_probe_release_and_pending_legacy_password()
     );
 }
 
+fn b64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 #[tokio::test]
 async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    fn b64(bytes: &[u8]) -> String {
-        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for c in bytes.chunks(3) {
-            let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
-            out.push(T[((n >> 18) & 63) as usize] as char);
-            out.push(T[((n >> 12) & 63) as usize] as char);
-            out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-            out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
-        }
-        out
-    }
 
     let key_file = Arc::new(MemKeyFile::default());
     let dev_a = Device::new("pw");
@@ -987,6 +987,374 @@ async fn two_large_records_sharing_zero_stamp_keep_distinct_signed_blobs() {
     assert_eq!(dev_b.host.value("servers", "rec-a"), Some(val_a));
     assert_eq!(dev_b.host.value("servers", "rec-b"), Some(val_b));
     assert_eq!(dev_b.host.value("servers", "rec-0"), Some(val_c));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn lkc_recovery_recovers_valid_signed_batch_after_rejected_batch_in_same_page() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
+    let pub_key = account_key.signing_public();
+    let rec = account_key.recipient();
+    let log_id = "6f1c";
+
+    let key_file = Arc::new(MemKeyFile::default());
+    let dev = Device::new("pw");
+    let sync_key = dev.key(&key_file).await.unwrap();
+    let keeper = ToggleKeeper::new(false);
+    let auth = Arc::new(fl_lkc::personal::PersonalAuth::new(
+        account_key.clone(),
+        fl_lkc::personal::PersonalVersions::default(),
+        keeper.clone(),
+    ));
+
+    // seq 1: forged signature carrying `poison` (must be rejected).
+    let poison_op = Op {
+        c: "servers".into(),
+        id: "poison".into(),
+        h: dev.host.clock.lock().unwrap().tick(now_ms() as u64),
+        d: Some(json!("forged")),
+    };
+    let poison_body = sync_key.seal(&crate::engine::encode(&[poison_op], serde_json::Map::new()).unwrap()).unwrap();
+    let poison_idem = "idem-poison-00000001";
+    let bad_sig = b64(&[0u8; 64]);
+
+    // seq 2: valid signed inline edit in the SAME page (must be recovered).
+    let good_op = Op {
+        c: "servers".into(),
+        id: "good_inline".into(),
+        h: dev.host.clock.lock().unwrap().tick(now_ms() as u64),
+        d: Some(json!("recovered")),
+    };
+    let good_body = sync_key.seal(&crate::engine::encode(&[good_op], serde_json::Map::new()).unwrap()).unwrap();
+    let good_idem = "idem-good-0000000002";
+    let good_sig = auth.sign_batch("serverbox", good_idem, &good_body).await.signature;
+
+    type StoredBatch = (i64, String, Vec<u8>, Option<(String, String, String)>);
+    let batches: Arc<Mutex<Vec<StoredBatch>>> = Arc::new(Mutex::new(vec![
+        (1, poison_idem.into(), poison_body, Some(("u1".into(), pub_key.clone(), bad_sig))),
+        (2, good_idem.into(), good_body, Some(("u1".into(), pub_key.clone(), good_sig))),
+    ]));
+    type StoredSnap = (i64, Vec<u8>);
+    let stored_snap: Arc<Mutex<Option<StoredSnap>>> = Arc::new(Mutex::new(None));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let batches_srv = batches.clone();
+    let snap_srv = stored_snap.clone();
+    let pub_srv = pub_key.clone();
+    let rec_srv = rec.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else { continue };
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut parts = head_str.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let hdr = |name: &str| {
+                head_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(body_end) = header_end.checked_add(content_len) else { continue };
+            while buf.len() < body_end {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let Some(body) = buf.get(header_end..body_end).map(<[u8]>::to_vec) else { continue };
+            let resp = match (method, path) {
+                ("GET", "/v2/keys") => {
+                    let j = json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                }
+                ("GET", "/v2/sync/serverbox/log") => {
+                    let after: i64 = query.split('&').find_map(|kv| kv.strip_prefix("after=")?.parse().ok()).unwrap_or(0);
+                    let b = batches_srv.lock().unwrap();
+                    let head = b.len() as i64;
+                    let items: Vec<Value> = b
+                        .iter()
+                        .filter(|(seq, _, _, _)| *seq > after)
+                        .map(|(seq, idem, bytes, sig)| {
+                            let mut m = json!({
+                                "seq": seq,
+                                "size": bytes.len(),
+                                "digest": blake3::hash(bytes).to_hex().to_string(),
+                                "body": b64(bytes),
+                                "idempotency_key": idem,
+                            });
+                            if let Some((signer, pk, s)) = sig {
+                                m["signer"] = json!(signer);
+                                m["signing_key"] = json!(pk);
+                                m["signature"] = json!(s);
+                            }
+                            m
+                        })
+                        .collect();
+                    let j = json!({ "code": 0, "data": { "log": log_id, "batches": items, "head": head, "snapshot_seq": 0, "more": false } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                }
+                ("POST", "/v2/sync/serverbox/log") => {
+                    let idem = hdr("idempotency-key").unwrap_or_default();
+                    let sig = hdr("x-signature").map(|s| ("u1".into(), pub_srv.clone(), s));
+                    let mut b = batches_srv.lock().unwrap();
+                    let seq = b.len() as i64 + 1;
+                    b.push((seq, idem, body, sig));
+                    let j = json!({ "code": 0, "data": { "log": log_id, "seq": seq, "live": { "batches": seq, "bytes": 100 }, "compact": false } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                }
+                ("PUT", "/v2/sync/serverbox/snapshot") => {
+                    let seq: i64 = query.split('&').find_map(|kv| kv.strip_prefix("seq=")?.parse().ok()).unwrap_or(0);
+                    *snap_srv.lock().unwrap() = Some((seq, body));
+                    b"HTTP/1.1 204 No Content\r\nETag: \"snap-3\"\r\nSync-Log: 6f1c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            };
+            let _ = stream.write_all(&resp).await;
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let http = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
+    let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("ref".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
+    let session = Arc::new(fl_lkc::Session::restore(http, MemSessionStore, Some(stored)).await);
+    let sync_client = Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox"));
+    sync_client.set_personal(Some(auth));
+
+    dev.host.edit("servers", "local_edit", Some(json!("mine")));
+    let log_sync = LogSync::new(dev.host.clone(), Arc::new(LkcLog::new(sync_client, "u1".into()).unwrap()), sync_key.clone());
+
+    // Normal pull MUST stay strictly fail-closed on the tampered batch in seq 1.
+    assert!(matches!(log_sync.pull().await, Err(Error::Untrusted(_))));
+    assert_eq!(dev.host.value("servers", "poison"), None);
+    assert_eq!(dev.host.value("servers", "good_inline"), None);
+
+    // Compact recovers valid signed seq 2 in the SAME page while rejecting seq 1.
+    log_sync.compact().await.unwrap();
+    assert_eq!(dev.host.value("servers", "poison"), None, "forged seq 1 must remain rejected");
+    assert_eq!(dev.host.value("servers", "good_inline"), Some(json!("recovered")), "valid signed seq 2 in same page must be recovered");
+    assert_eq!(dev.host.value("servers", "local_edit"), Some(json!("mine")));
+    assert!(!dev.host.lock().warnings.is_empty(), "recovery must warn about skipped seq 1");
+
+    // Watermark floor was set from verified seq 2 (not rejected seq 1).
+    let saved: Value = serde_json::from_str(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved["signed_log_ids"]["serverbox"], log_id);
+    assert_eq!(saved["signed_log_from"]["serverbox"], 2);
+
+    // Superseding snapshot at seq 3 contains `good_inline` + `local_edit`, not `poison`.
+    let (snap_seq, snap_bytes) = stored_snap.lock().unwrap().clone().expect("superseding snapshot written");
+    assert_eq!(snap_seq, 3);
+    let plain = sync_key.open(&snap_bytes).unwrap();
+    let (ops, _) = crate::engine::parse(&plain).unwrap();
+    assert!(ops.iter().any(|op| op.id == "good_inline"));
+    assert!(ops.iter().any(|op| op.id == "local_edit"));
+    assert!(!ops.iter().any(|op| op.id == "poison"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn lkc_recovery_skips_rejected_snapshot_and_recovers_subsequent_signed_batches() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let account_key = fl_lkc::team::identity::AccountKey::generate("u1");
+    let pub_key = account_key.signing_public();
+    let rec = account_key.recipient();
+    let log_id = "6f1c";
+
+    let key_file = Arc::new(MemKeyFile::default());
+    let dev = Device::new("pw");
+    let sync_key = dev.key(&key_file).await.unwrap();
+    let keeper = ToggleKeeper::new(false);
+    // Device already saw a signed snapshot previously, so an unsigned snapshot is Untrusted.
+    let init_versions = fl_lkc::personal::PersonalVersions::from_json(r#"{"v":2,"signed_snapshots":["serverbox"]}"#).unwrap();
+    let auth = Arc::new(fl_lkc::personal::PersonalAuth::new(account_key.clone(), init_versions, keeper.clone()));
+
+    let poison_snap_op = Op {
+        c: "servers".into(),
+        id: "poison_snap".into(),
+        h: dev.host.clock.lock().unwrap().tick(now_ms() as u64),
+        d: Some(json!("stripped-snap")),
+    };
+    let poison_snap_body = sync_key
+        .seal(&crate::engine::encode(&[poison_snap_op], serde_json::Map::new()).unwrap())
+        .unwrap();
+
+    let after_op = Op {
+        c: "servers".into(),
+        id: "after_snap".into(),
+        h: dev.host.clock.lock().unwrap().tick(now_ms() as u64),
+        d: Some(json!("valid-after-rejected-snap")),
+    };
+    let after_body = sync_key.seal(&crate::engine::encode(&[after_op], serde_json::Map::new()).unwrap()).unwrap();
+    let after_idem = "idem-after-snap-0002";
+    let after_sig = auth.sign_batch("serverbox", after_idem, &after_body).await.signature;
+
+    type StoredBatch = (i64, String, Vec<u8>, Option<(String, String, String)>);
+    let batches: Arc<Mutex<Vec<StoredBatch>>> = Arc::new(Mutex::new(vec![(
+        2,
+        after_idem.into(),
+        after_body,
+        Some(("u1".into(), pub_key.clone(), after_sig)),
+    )]));
+    type StoredSnap = (i64, Vec<u8>);
+    let written_snap: Arc<Mutex<Option<StoredSnap>>> = Arc::new(Mutex::new(None));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let batches_srv = batches.clone();
+    let written_snap_srv = written_snap.clone();
+    let pub_srv = pub_key.clone();
+    let rec_srv = rec.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else { continue };
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut parts = head_str.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let hdr = |name: &str| {
+                head_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let content_len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(body_end) = header_end.checked_add(content_len) else { continue };
+            while buf.len() < body_end {
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let Some(body) = buf.get(header_end..body_end).map(<[u8]>::to_vec) else { continue };
+            let resp = match (method, path) {
+                ("GET", "/v2/keys") => {
+                    let j = json!({ "data": { "recipient": rec_srv, "signing_key": pub_srv, "next_seq": 2, "prev_signing_key": pub_srv } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                }
+                ("GET", "/v2/sync/serverbox/log") => {
+                    let after: i64 = query.split('&').find_map(|kv| kv.strip_prefix("after=")?.parse().ok()).unwrap_or(0);
+                    if after == 0 {
+                        b"HTTP/1.1 410 Gone\r\nSync-Log: 6f1c\r\nSync-Snapshot-Seq: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        let b = batches_srv.lock().unwrap();
+                        let head = b.last().map_or(1, |(s, _, _, _)| *s);
+                        let items: Vec<Value> = b
+                            .iter()
+                            .filter(|(seq, _, _, _)| *seq > after)
+                            .map(|(seq, idem, bytes, sig)| {
+                                let mut m = json!({
+                                    "seq": seq,
+                                    "size": bytes.len(),
+                                    "digest": blake3::hash(bytes).to_hex().to_string(),
+                                    "body": b64(bytes),
+                                    "idempotency_key": idem,
+                                });
+                                if let Some((signer, pk, s)) = sig {
+                                    m["signer"] = json!(signer);
+                                    m["signing_key"] = json!(pk);
+                                    m["signature"] = json!(s);
+                                }
+                                m
+                            })
+                            .collect();
+                        let j = json!({ "code": 0, "data": { "log": log_id, "batches": items, "head": head, "snapshot_seq": 1, "more": false } }).to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                    }
+                }
+                ("GET", "/v2/sync/serverbox/snapshot") => {
+                    // Unsigned snapshot at seq 1 (server stripped signature).
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"s-unsigned\"\r\nSync-Log: 6f1c\r\nSync-Seq: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        poison_snap_body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&poison_snap_body);
+                    out
+                }
+                ("POST", "/v2/sync/serverbox/log") => {
+                    let idem = hdr("idempotency-key").unwrap_or_default();
+                    let sig = hdr("x-signature").map(|s| ("u1".into(), pub_srv.clone(), s));
+                    let mut b = batches_srv.lock().unwrap();
+                    let seq = b.last().map_or(2, |(s, _, _, _)| *s + 1);
+                    b.push((seq, idem, body, sig));
+                    let j = json!({ "code": 0, "data": { "log": log_id, "seq": seq, "live": { "batches": seq, "bytes": 100 }, "compact": false } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}", j.len()).into_bytes()
+                }
+                ("PUT", "/v2/sync/serverbox/snapshot") => {
+                    let seq: i64 = query.split('&').find_map(|kv| kv.strip_prefix("seq=")?.parse().ok()).unwrap_or(0);
+                    *written_snap_srv.lock().unwrap() = Some((seq, body));
+                    b"HTTP/1.1 204 No Content\r\nETag: \"snap-3\"\r\nSync-Log: 6f1c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            };
+            let _ = stream.write_all(&resp).await;
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let http = Arc::new(fl_lkc::Client::with(&format!("{base}/auth/v1/"), "app", &base).unwrap());
+    let stored = fl_lkc::Stored { access: "tok".into(), refresh: Some("ref".into()), expires_at: now_ms() + 3_600_000, refreshing: false };
+    let session = Arc::new(fl_lkc::Session::restore(http, MemSessionStore, Some(stored)).await);
+    let sync_client = Arc::new(fl_lkc::sync::SyncClient::new(session, "serverbox"));
+    sync_client.set_personal(Some(auth));
+
+    dev.host.edit("servers", "local", Some(json!("keep")));
+    let log_sync = LogSync::new(dev.host.clone(), Arc::new(LkcLog::new(sync_client, "u1".into()).unwrap()), sync_key.clone());
+
+    // Normal pull fails closed on the stripped snapshot.
+    assert!(matches!(log_sync.pull().await, Err(Error::Untrusted(_))));
+    assert_eq!(dev.host.value("servers", "poison_snap"), None);
+    assert_eq!(dev.host.value("servers", "after_snap"), None);
+
+    // Compact skips the rejected snapshot, recovers valid signed batch 2, and supersedes at seq 3.
+    log_sync.compact().await.unwrap();
+    assert_eq!(dev.host.value("servers", "poison_snap"), None, "rejected snapshot body must never be applied");
+    assert_eq!(dev.host.value("servers", "after_snap"), Some(json!("valid-after-rejected-snap")));
+    assert_eq!(dev.host.value("servers", "local"), Some(json!("keep")));
+    assert!(!dev.host.lock().warnings.is_empty(), "recovery must warn about skipped rejected snapshot");
+
+    let (snap_seq, snap_bytes) = written_snap.lock().unwrap().clone().expect("superseding snapshot written");
+    assert_eq!(snap_seq, 3);
+    let plain = sync_key.open(&snap_bytes).unwrap();
+    let (ops, _) = crate::engine::parse(&plain).unwrap();
+    assert!(ops.iter().any(|op| op.id == "after_snap"));
+    assert!(ops.iter().any(|op| op.id == "local"));
+    assert!(!ops.iter().any(|op| op.id == "poison_snap"));
 
     server.abort();
 }

@@ -22,11 +22,21 @@ final class SyncToken {
 /// group reset, local/remote reset) run strictly one at a time through this
 /// queue, eliminating overlapping mutations and manual future-set draining.
 final class SyncSerialQueue {
+  SyncSerialQueue({this.onResetsDrained});
+
+  /// Optional callback invoked once all overlapping resets have drained when
+  /// at least one `surviveReset` coalesced sync was superseded by a reset.
+  /// Lets the caller submit a fresh sync using the latest configuration rather
+  /// than replaying stale callbacks or tokens.
+  final void Function()? onResetsDrained;
+
   int _generation = 0;
   int _resetPending = 0;
+  bool _resyncAfterResets = false;
   bool _draining = false;
   final Queue<_QueueEntry> _pending = Queue<_QueueEntry>();
   _CoalescedEntry? _coalesced;
+  _QueueEntry? _active;
 
   /// Monotonic generation advanced by [invalidate] and [enqueueReset].
   int get generation => _generation;
@@ -34,15 +44,28 @@ final class SyncSerialQueue {
   /// Whether a reset operation is queued or currently executing.
   bool get isResetting => _resetPending > 0;
 
-  /// Invalidates any queued or in-flight operation's [SyncToken] and drops all
-  /// waiting coalesced syncs queued before this point.
-  void invalidate() {
+  /// Invalidates any queued or in-flight operation's [SyncToken], clears any
+  /// pending post-reset resync marker, and drops all waiting coalesced syncs
+  /// queued before this point.
+  void invalidate() => _invalidate(preserveSurvivingForReset: false);
+
+  void _invalidate({required bool preserveSurvivingForReset}) {
+    final prevGeneration = _generation;
     _generation++;
     _coalesced = null;
+    if (!preserveSurvivingForReset) {
+      _resyncAfterResets = false;
+    } else if (_active case final _CoalescedEntry active
+        when active.surviveReset && active.generation == prevGeneration) {
+      _resyncAfterResets = true;
+    }
     if (_pending.isEmpty) return;
     final dropped = <_CoalescedEntry>[];
     _pending.removeWhere((entry) {
       if (entry is _CoalescedEntry) {
+        if (preserveSurvivingForReset && entry.surviveReset) {
+          _resyncAfterResets = true;
+        }
         dropped.add(entry);
         return true;
       }
@@ -56,12 +79,19 @@ final class SyncSerialQueue {
   /// Enqueues an ordinary sync action, coalescing multiple waiting callers into
   /// a single execution behind any currently running or queued operations.
   /// Never merges across a subsequent exclusive barrier.
-  Future<void> enqueueCoalesced(Future<void> Function(SyncToken token) action) {
+  ///
+  /// Pass [surviveReset] for configuration-triggered syncs so an overlapping
+  /// [enqueueReset] schedules [onResetsDrained] once the final reset finishes.
+  Future<void> enqueueCoalesced(
+    Future<void> Function(SyncToken token) action, {
+    bool surviveReset = false,
+  }) {
     final existing = _coalesced;
     if (existing != null) {
+      if (surviveReset) existing.surviveReset = true;
       return existing.completer.future;
     }
-    final entry = _CoalescedEntry(action, generation: _generation);
+    final entry = _CoalescedEntry(action, generation: _generation, surviveReset: surviveReset);
     _coalesced = entry;
     _pending.addLast(entry);
     _pump();
@@ -82,12 +112,21 @@ final class SyncSerialQueue {
   /// Invalidates in-flight and coalesced work, marks [isResetting] true until
   /// this operation finishes, and runs [action] exclusively in FIFO order.
   Future<T> enqueueReset<T>(Future<T> Function(SyncToken token) action) {
-    invalidate();
+    _invalidate(preserveSurvivingForReset: true);
     _resetPending++;
     final entry = _TaskEntry<T>(action, generation: _generation, isReset: true);
     _pending.addLast(entry);
     _pump();
     return entry.completer.future;
+  }
+
+  void _onResetDone() {
+    assert(_resetPending > 0);
+    _resetPending--;
+    if (_resetPending == 0 && _resyncAfterResets) {
+      _resyncAfterResets = false;
+      onResetsDrained?.call();
+    }
   }
 
   void _pump() {
@@ -103,10 +142,15 @@ final class SyncSerialQueue {
         if (identical(_coalesced, entry)) {
           _coalesced = null;
         }
-        await entry.run(
-          SyncToken._(this, entry.generation),
-          onDone: entry.isReset ? () => _resetPending-- : null,
-        );
+        _active = entry;
+        try {
+          await entry.run(
+            SyncToken._(this, entry.generation),
+            onDone: entry.isReset ? _onResetDone : null,
+          );
+        } finally {
+          _active = null;
+        }
       }
     } finally {
       _draining = false;
@@ -127,9 +171,10 @@ sealed class _QueueEntry {
 }
 
 final class _CoalescedEntry extends _QueueEntry {
-  _CoalescedEntry(this._action, {required super.generation});
+  _CoalescedEntry(this._action, {required super.generation, this.surviveReset = false});
 
   final Future<void> Function(SyncToken token) _action;
+  bool surviveReset;
   final Completer<void> completer = Completer<void>();
 
   void completeSkipped() {
@@ -138,13 +183,25 @@ final class _CoalescedEntry extends _QueueEntry {
 
   @override
   Future<void> run(SyncToken token, {void Function()? onDone}) async {
+    (Object, StackTrace)? actionError;
     try {
       await _action(token);
-      onDone?.call();
-      if (!completer.isCompleted) completer.complete();
     } catch (e, s) {
-      onDone?.call();
-      if (!completer.isCompleted) completer.completeError(e, s);
+      actionError = (e, s);
+    }
+    if (onDone != null) {
+      try {
+        onDone();
+      } catch (e, s) {
+        Zone.current.handleUncaughtError(e, s);
+      }
+    }
+    if (!completer.isCompleted) {
+      if (actionError != null) {
+        completer.completeError(actionError.$1, actionError.$2);
+      } else {
+        completer.complete();
+      }
     }
   }
 }
@@ -157,13 +214,26 @@ final class _TaskEntry<T> extends _QueueEntry {
 
   @override
   Future<void> run(SyncToken token, {void Function()? onDone}) async {
+    late final T result;
+    (Object, StackTrace)? actionError;
     try {
-      final result = await _action(token);
-      onDone?.call();
-      if (!completer.isCompleted) completer.complete(result);
+      result = await _action(token);
     } catch (e, s) {
-      onDone?.call();
-      if (!completer.isCompleted) completer.completeError(e, s);
+      actionError = (e, s);
+    }
+    if (onDone != null) {
+      try {
+        onDone();
+      } catch (e, s) {
+        Zone.current.handleUncaughtError(e, s);
+      }
+    }
+    if (!completer.isCompleted) {
+      if (actionError != null) {
+        completer.completeError(actionError.$1, actionError.$2);
+      } else {
+        completer.complete(result);
+      }
     }
   }
 }

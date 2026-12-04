@@ -122,6 +122,14 @@ impl<S: Store> Session<S> {
         (state.1.is_some() && state.0 == expected).then(f)
     }
 
+    /// Runs [f] with the current session identity while holding the session
+    /// state lock, preventing concurrent session replacement between checking
+    /// the identity and [f]'s synchronous state update.
+    pub(crate) fn with_current_identity<T>(&self, f: impl FnOnce(Option<u64>) -> T) -> T {
+        let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        f(state.1.as_ref().map(|_| state.0))
+    }
+
     fn current(&self) -> Option<Tokens> {
         self.tokens.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }

@@ -6,7 +6,9 @@ impl<S: Store> SyncClient<S> {
     /// [from] as [log]'s snapshot up to [seq]: further than the last, up to
     /// the head. Answers its version.
     pub async fn put_snapshot(&self, log: &str, seq: i64, from: &Path) -> Result<String, Error> {
-        self.put_snapshot_bytes(log, seq, read_file(from).await?).await
+        let session = self.call_session()?;
+        let bytes = read_file(from).await?;
+        self.under_session(Some(session), self.put_snapshot_bytes(log, seq, bytes)).await
     }
 
     /// [body] as [log]'s snapshot up to [seq]; signed for that log, so one
@@ -16,9 +18,8 @@ impl<S: Store> SyncClient<S> {
             return Err(Error::new(Kind::Invalid, "not a log id"));
         }
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
-        let (auth_gen, auth) = self.personal_auth_snapshot();
+        let (session, auth_gen, auth) = self.capture_session_and_auth()?;
         let Some(auth) = auth else {
-            let session = self.call_session()?;
             let bound = Some((session, auth_gen, false));
             let (etag, answered_log) = self
                 .put_snapshot_signed_bytes_for_log(bound, Some(log), seq, bytes::Bytes::from(body), None)
@@ -31,7 +32,6 @@ impl<S: Store> SyncClient<S> {
         };
         // Every request of the write, an upload's too, goes under the session
         // and auth it began with.
-        let session = self.call_session()?;
         self.receipts_for(auth_gen, session);
         let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
@@ -466,6 +466,12 @@ impl<S: Store> SyncClient<S> {
                     && snap.seq == seq
                     && digest == expected_digest
                     && log.is_none_or(|l| l == snap.log);
+                if snap.signed.is_none() && same_snapshot {
+                    return Err(Error::new(
+                        Kind::Untrusted,
+                        format!("{}/snapshot seq {}: server stripped signature", self.app, snap.seq),
+                    ));
+                }
                 let verified = auth
                     .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_for(auth_gen, session))
                     .await;
@@ -543,8 +549,8 @@ impl<S: Store> SyncClient<S> {
     /// [put_snapshot_bytes], signed by its writer ([sig], no version).
     pub async fn put_snapshot_signed(&self, seq: i64, body: Vec<u8>, sig: Option<&WriteSig>) -> Result<String, Error> {
         // Its requests, an upload's too, go under the session it began with.
-        let (auth_gen, _) = self.personal_auth_snapshot();
-        let bound = Some((self.call_session()?, auth_gen, false));
+        let (session, auth_gen, _) = self.capture_session_and_auth()?;
+        let bound = Some((session, auth_gen, false));
         self.put_snapshot_signed_bytes(bound, seq, bytes::Bytes::from(body), sig).await.map(|(etag, _)| etag)
     }
 
@@ -596,8 +602,7 @@ impl<S: Store> SyncClient<S> {
         // Staged beside [to] and put in its place only once its answer is
         // checked (and, with personal auth, verified): what is there stays
         // otherwise.
-        let start_session = self.call_session()?;
-        let (start_gen, auth) = self.personal_auth_snapshot();
+        let (start_session, start_gen, auth) = self.capture_session_and_auth()?;
         if auth.is_some() {
             self.receipts_for(start_gen, start_session);
         }
@@ -677,8 +682,7 @@ impl<S: Store> SyncClient<S> {
     /// does).
     pub async fn download_snapshot_bytes_checked(&self) -> Result<(Option<(Snapshot, Vec<u8>)>, bool), Error> {
         let mut body = Vec::new();
-        let session = self.call_session()?;
-        let (start_gen, auth) = self.personal_auth_snapshot();
+        let (session, start_gen, auth) = self.capture_session_and_auth()?;
         if auth.is_some() {
             self.receipts_for(start_gen, session);
         }
@@ -710,6 +714,57 @@ impl<S: Store> SyncClient<S> {
             self.ensure_unsigned_unchanged(session, start_gen)?;
         }
         Ok((Some((snap, body)), verified))
+    }
+
+    /// Recovery-mode variant of [`Self::download_snapshot_bytes_checked`]:
+    /// classifies authentication failures (`Kind::Untrusted`) as
+    /// [`RecoverySnapshot::Rejected`] without mutating log observations or
+    /// watermarks, while propagating network, session, and persistence errors
+    /// as `Err`.
+    pub async fn download_snapshot_bytes_recovering(&self) -> Result<RecoverySnapshot, Error> {
+        let mut body = Vec::new();
+        let (session, start_gen, auth) = self.capture_session_and_auth()?;
+        if auth.is_some() {
+            self.receipts_for(start_gen, session);
+        }
+        let ticket = auth.as_ref().map_or(0, |_| self.observation_ticket(start_gen));
+        let Some(snap) = self.under_session(Some(session), self.snapshot_into(Target::Memory(&mut body))).await? else {
+            if auth.is_some() {
+                self.ensure_personal_gen(start_gen)?;
+                self.same_session(session)?;
+            } else {
+                self.ensure_unsigned_unchanged(session, start_gen)?;
+            }
+            return Ok(RecoverySnapshot::Missing);
+        };
+        if let Some(auth) = auth {
+            let auth_gen = start_gen;
+            self.ensure_personal_gen(auth_gen)?;
+            let digest = *blake3::hash(&body).as_bytes();
+            match auth
+                .verify_snapshot_digest_observed(&self.app, &snap, &digest, &self.observer_at_for(auth_gen, ticket, session))
+                .await
+            {
+                Ok(true) => {
+                    if !auth.ordered_observation(|| self.retain_log_commits_for(auth_gen, session, Some(&snap.log), ticket)).await? {
+                        return Err(superseded_log());
+                    }
+                    self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)?;
+                    Ok(RecoverySnapshot::Verified { snapshot: snap, body, checked: true })
+                }
+                Ok(false) => Err(superseded_log()),
+                Err(e) if e.kind == Kind::Untrusted => {
+                    self.ensure_personal_gen(auth_gen)?;
+                    self.same_session(session)?;
+                    Ok(RecoverySnapshot::Rejected { log: snap.log, seq: snap.seq, reason: e.detail })
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.ensure_unsigned_unchanged(session, start_gen)?;
+            Ok(RecoverySnapshot::Verified { snapshot: snap, body, checked: false })
+        }
     }
 
     async fn snapshot_into(&self, into: Target<'_>) -> Result<Option<Snapshot>, Error> {

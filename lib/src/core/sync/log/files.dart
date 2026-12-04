@@ -213,7 +213,7 @@ final class FileLogSync {
   static const _debounce = Duration(seconds: 2);
   static const _every = Duration(minutes: 5);
 
-  final _queue = SyncSerialQueue();
+  late final _queue = SyncSerialQueue(onResetsDrained: () => unawaited(_syncFromConfig()));
   SyncSegmentEngine? _engine;
 
   /// The store [_engine] is bound to.
@@ -333,8 +333,8 @@ final class FileLogSync {
     });
     for (final c in changes) {
       // Enqueue even while a reset is running so config/enable changes take
-      // effect right after the reset completes instead of being dropped.
-      c.addListener(() => unawaited(sync()));
+      // effect right after all resets drain instead of being dropped.
+      c.addListener(() => unawaited(_syncFromConfig()));
     }
     AppLifecycleListener(onResume: () {
       if (!_resetting) unawaited(sync());
@@ -377,6 +377,9 @@ final class FileLogSync {
   /// Reads what other devices wrote, then writes what this one has.
   Future<void> sync() => _queue.enqueueCoalesced((token) => _runDirect((e) => e.run(), token));
 
+  Future<void> _syncFromConfig() =>
+      _queue.enqueueCoalesced((token) => _runDirect((e) => e.run(), token), surviveReset: true);
+
   /// Syncs and immediately writes this device's snapshot so any segment
   /// numbering gap left after a remote reset is closed for joining devices.
   /// When [rs] is provided during activation (before [on] flips true),
@@ -389,6 +392,9 @@ final class FileLogSync {
       if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return;
       final activeId = _activeStoreId();
       final target = rs != null ? _storeOf(rs) : null;
+      if (rs != null && target == null) {
+        throw StateError('Not a store of segments: ${rs.runtimeType}');
+      }
       if (target != null && activeId != target.id) {
         _soon?.cancel();
         if (_openedFor case final was? when was != target.id) {
@@ -401,6 +407,7 @@ final class FileLogSync {
           await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
           _markGroupsReplayed(targetGen);
         }
+        if (!token.isCurrent || _resetting || !SqliteDb.isOpen) return;
         final engine = await _open(target);
         // SQLite `seg.store` is now bound to `target.id`; keep `_openedFor` in
         // sync so a later sync on another store knows to rebind.
@@ -443,7 +450,7 @@ final class FileLogSync {
     if (rs == null || store == null) return;
     bool isStillCurrent() =>
         token.isCurrent && !_resetting && on() && _storeOf(remote(), requireActive: true)?.id == store.id;
-    final SyncSegmentEngine engine;
+    SyncSegmentEngine engine;
     try {
       if (_engine case final existing?) {
         engine = existing;
@@ -473,12 +480,14 @@ final class FileLogSync {
           await syncCall(engine.reset);
           _markGroupsReplayed(targetGen);
         } on Object {
-          if (isStillCurrent() && SqliteDb.isOpen) {
-            await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
-            _engine = null;
-            _markGroupsReplayed(targetGen);
-          }
-          rethrow;
+          if (!isStillCurrent() || !SqliteDb.isOpen) rethrow;
+          await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+          _engine = null;
+          _markGroupsReplayed(targetGen);
+          if (!isStillCurrent() || !SqliteDb.isOpen) return;
+          final reopened = await _open(store);
+          if (!isStillCurrent() || !SqliteDb.isOpen) return;
+          engine = _engine = reopened;
         }
       }
       if (!isStillCurrent()) return;

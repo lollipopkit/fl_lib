@@ -29,7 +29,7 @@ impl SyncKey {
                     // Where a write is ordered, none landed: what was
                     // dispatched past the window is over.
                     if observed.settles.ordered {
-                        self.ring.absent_for(&id, self.forget_gen, observed.clone(), || self.reads_from(&file)).await?;
+                        self.ring.absent_for(&id, self.forget_gen, observed.clone(), || self.settles_for(&file)).await?;
                     }
                     return Err(Error::KeyNotHere(id));
                 }
@@ -161,7 +161,7 @@ impl SyncKey {
                     // Persist the confirmed previous commit FIRST before staging
                     // the next write intent, so a CAS miss or network error on
                     // the new write cannot lose `(old_epoch, intent.pwd)`.
-                    self.ring.record_committed_write(&id, self.forget_gen, old_epoch, &intent.pwd, &observed.store, self.settles_now(observed.settles)).await?;
+                    self.ring.record_committed_write(&id, self.forget_gen, old_epoch, &intent.pwd, &observed.store, || self.settles_now(observed.settles)).await?;
                     let identities = self.merged(old_identities);
                     let epoch = next_epoch(&id, old_epoch)?;
                     let (written, persist_err) = {
@@ -177,7 +177,7 @@ impl SyncKey {
                             continue 'open;
                         };
                         init.committed_staged = Some(staged.format().to_string());
-                        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &observed.store, self.settles_now(observed.settles)).await {
+                        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &observed.store, || self.settles_now(observed.settles)).await {
                             init.committed_staged = None;
                             return Err(e);
                         }
@@ -200,7 +200,7 @@ impl SyncKey {
                     // Persist the confirmed previous commit FIRST before staging
                     // the next write intent, so a CAS miss or network error on
                     // the new write cannot lose `(old_epoch, intent.pwd)`.
-                    self.ring.record_committed_write(&id, self.forget_gen, old_epoch, &intent.pwd, &observed.store, self.settles_now(observed.settles)).await?;
+                    self.ring.record_committed_write(&id, self.forget_gen, old_epoch, &intent.pwd, &observed.store, || self.settles_now(observed.settles)).await?;
                     let identities = self.merged(old_identities);
                     let epoch = next_epoch(&id, old_epoch)?;
                     let Some((written, sk, persist_err)) = self.write_with_secret_key(&file, &identities, epoch, pwd, Some(version), observed.settles).await? else { continue 'open };
@@ -243,7 +243,7 @@ impl SyncKey {
                         // BEFORE `set_secret_key` so a later or concurrent
                         // `password_changed` matches `pwd` instead of keeping
                         // stale `previous`.
-                        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &observed.store, self.settles_now(observed.settles)).await {
+                        if let Err(e) = self.ring.record_committed_write(&id, self.forget_gen, epoch, pwd, &observed.store, || self.settles_now(observed.settles)).await {
                             init.committed_staged = None;
                             return Err(e);
                         }
@@ -291,7 +291,7 @@ impl SyncKey {
                 // No intent opens the file [observed]: those past the window never
                 // took effect there.
                 let tested = pending_map.get(&id).map(String::as_str);
-                self.ring.refused_password_for(&id, self.forget_gen, tested, observed.clone(), || self.reads_from(&file)).await?;
+                self.ring.refused_password_for(&id, self.forget_gen, tested, observed.clone(), || self.settles_for(&file)).await?;
             }
             if sk.is_none() && self.ring.secret_key().await?.is_some() {
                 // Another remote or caller stored an active secret key while we
@@ -339,9 +339,19 @@ impl SyncKey {
                 }
                 let (written, persist_err) = {
                     let _init = self.ring.secret_key_init.lock().await;
-                    self.ensure_writable(&self.id())?;
+                    let id = self.id();
+                    self.ensure_writable(&id)?;
                     let cur_sk = self.ring.secret_key().await?;
                     if cur_sk.as_ref().map(|k| k.format()) != Some(sk.format()) {
+                        return Ok(None);
+                    }
+                    // The epoch floor checked and held through the PUT: no
+                    // floor raised meanwhile sees a merge below it land.
+                    let _floor = self.ring.epochs_lock.lock().await;
+                    if let Some(floor) = self.ring.secrets.epochs().await?.get(&id).copied()
+                        && epoch < floor
+                    {
+                        self.lock().opened = None;
                         return Ok(None);
                     }
                     let Some(res) = self.commit_key_file(file, self.sealed(&identities, epoch, pwd, sk)?, Some(version)).await? else {
@@ -351,7 +361,7 @@ impl SyncKey {
                 };
                 self.use_identities(identities, true).await?;
                 if let Some(detail) = persist_err {
-                    self.ring.record_committed_write(&self.id(), self.forget_gen, epoch, pwd, &observed.store, self.settles_now(observed.settles)).await?;
+                    self.ring.record_committed_write(&self.id(), self.forget_gen, epoch, pwd, &observed.store, || self.settles_now(observed.settles)).await?;
                     return Err(Error::Host(detail));
                 }
                 self.opened_at(epoch, &written, pwd, sk).await?;

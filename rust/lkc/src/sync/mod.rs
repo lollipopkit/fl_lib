@@ -291,6 +291,38 @@ pub struct Snapshot {
     pub signed: Option<Signed>,
 }
 
+/// One batch in a recovery read ([`SyncClient::read_log_recovering`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryBatch {
+    Valid(Batch),
+    Rejected { seq: i64, reason: String },
+}
+
+/// Where the log is after a recovery read ([`SyncClient::read_log_recovering`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryLogRead {
+    Page {
+        /// `None` before the log's first batch.
+        log: Option<String>,
+        batches: Vec<RecoveryBatch>,
+        head: i64,
+        snapshot_seq: i64,
+        /// More batches follow the last: read again after it.
+        more: bool,
+    },
+    /// The batches after the cursor are gone, or the cursor is of another
+    /// log: load the snapshot, then read on from its seq.
+    Compacted { log: Option<String>, snapshot_seq: i64 },
+}
+
+/// Result of [`SyncClient::download_snapshot_bytes_recovering`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoverySnapshot {
+    Missing,
+    Verified { snapshot: Snapshot, body: Vec<u8>, checked: bool },
+    Rejected { log: String, seq: i64, reason: String },
+}
+
 #[derive(Deserialize)]
 struct WireBatch {
     seq: i64,
@@ -378,6 +410,9 @@ struct TeamSpace {
 #[derive(Default)]
 struct PersonalSlot {
     auth: Option<Arc<PersonalAuth>>,
+    /// Session identity under which [auth] was attached (`None` when detached
+    /// or attached while signed out).
+    session: Option<u64>,
     generation: u64,
 }
 
@@ -797,34 +832,61 @@ impl<S: Store> SyncClient<S> {
     }
 
     pub fn set_personal(&self, auth: Option<Arc<PersonalAuth>>) {
-        if self.team.is_none() {
-            let mut slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_personal_for(None, auth);
+    }
+
+    /// Like [`Self::set_personal`], gated on [pinned] when provided:
+    /// - `pinned == None`: applies unconditionally.
+    /// - `pinned == Some(id)` with `auth.is_some()`: applies only while the
+    ///   active session identity is `Some(id)`.
+    /// - `pinned == Some(id)` with `auth.is_none()`: clears only while signed
+    ///   out or while the active session identity is `Some(id)`.
+    pub fn set_personal_for(&self, pinned: Option<u64>, auth: Option<Arc<PersonalAuth>>) {
+        if self.team.is_some() {
+            return;
+        }
+        // Strict lock order: personal -> pending_commits -> session.tokens,
+        // then written after pending_commits is dropped.
+        let mut slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = self.session.with_current_identity(|cur_session| {
+            if let Some(expected) = pinned {
+                let allowed = match auth.is_some() {
+                    true => cur_session == Some(expected),
+                    false => cur_session.is_none_or(|cur| cur == expected),
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            let next_session = auth.as_ref().and(cur_session);
             let same = match (&slot.auth, &auth) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) && slot.session == next_session,
                 (None, None) => true,
                 _ => false,
             };
-            if !same {
-                // Keep `personal` locked while updating `pending_commits` and
-                // `written` (strict lock order: personal -> pending_commits ->
-                // written) so concurrent `set_personal` calls cannot rewind
-                // `pending.generation` or race with writes on the new auth.
-                slot.generation = slot.generation.wrapping_add(1);
-                slot.auth = auth;
-                let mut pending = self.pending_commits.lock().unwrap_or_else(|e| e.into_inner());
-                pending.generation = slot.generation;
-                pending.files.clear();
-                pending.recovered_files.clear();
-                pending.verified_files.clear();
-                pending.file_mutations.clear();
-                pending.batches.clear();
-                pending.recovered_batches.clear();
-                pending.snapshots.clear();
-                pending.recovered_snapshots.clear();
-                pending.observed_log = None;
-                drop(pending);
-                self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if same {
+                return false;
             }
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.auth = auth;
+            slot.session = next_session;
+            pending.generation = slot.generation;
+            pending.session = next_session;
+            pending.files.clear();
+            pending.recovered_files.clear();
+            pending.verified_files.clear();
+            pending.file_mutations.clear();
+            pending.batches.clear();
+            pending.recovered_batches.clear();
+            pending.snapshots.clear();
+            pending.recovered_snapshots.clear();
+            pending.observed_log = None;
+            true
+        });
+        drop(pending);
+        if changed {
+            self.written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
@@ -846,15 +908,27 @@ impl<S: Store> SyncClient<S> {
         self.personal.lock().unwrap_or_else(|e| e.into_inner()).generation
     }
 
-    fn personal_auth_snapshot(&self) -> (u64, Option<Arc<PersonalAuth>>) {
+    /// Atomically captures `(session, auth_gen, auth)` under the `personal` ->
+    /// `session.tokens` lock order, checking any active session pin and
+    /// refusing personal auth bound to a different session.
+    pub(super) fn capture_session_and_auth(&self) -> Result<(u64, u64, Option<Arc<PersonalAuth>>), Error> {
+        let pinned = self.effective_pin()?;
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        let auth = if self.team.is_some() { None } else { slot.auth.clone() };
-        (slot.generation, auth)
-    }
-
-    fn personal_auth_with_gen(&self) -> Option<(u64, Arc<PersonalAuth>)> {
-        let (auth_gen, auth) = self.personal_auth_snapshot();
-        auth.map(|a| (auth_gen, a))
+        let session = self.session.with_current_identity(|now| match pinned {
+            Some(expected) if now == Some(expected) => Ok(expected),
+            Some(_) => Err(Error::new(Kind::SignedOut, "session changed during request")),
+            None => now.ok_or_else(|| Error::new(Kind::SignedOut, "signed out")),
+        })?;
+        if self.team.is_some() {
+            return Ok((session, slot.generation, None));
+        }
+        if let Some(auth) = &slot.auth {
+            if slot.session != Some(session) {
+                return Err(Error::new(Kind::SignedOut, "personal signing auth belongs to a previous session"));
+            }
+            return Ok((session, slot.generation, Some(auth.clone())));
+        }
+        Ok((session, slot.generation, None))
     }
 
     fn ensure_personal_gen(&self, expected_gen: u64) -> Result<(), Error> {
@@ -922,9 +996,14 @@ impl<S: Store> SyncClient<S> {
         }
     }
 
-    /// Whether personal-space signing is currently attached on this client.
+    /// Whether personal-space signing is currently attached on this client for
+    /// the active session.
     pub fn has_personal_auth(&self) -> bool {
-        self.personal_auth_with_gen().is_some()
+        if self.team.is_some() {
+            return false;
+        }
+        let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
+        self.session.with_current_identity(|now| slot.auth.is_some() && now.is_some() && slot.session == now)
     }
 
     /// The key epoch a team's writes now name; after a rotation, or a

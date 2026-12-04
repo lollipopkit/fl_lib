@@ -87,12 +87,17 @@ pub(super) fn external_intent_secret_key(raw: &str) -> Option<String> {
     Some(SecretKey::parse(v["pwd"].as_str()?).ok()?.format().to_string())
 }
 
-/// An external account-key intent: only one carrying explicit provenance
-/// (`owners`) counts, whatever its `pwd` parses as.
+/// An external account-key intent: records carrying explicit provenance
+/// (`owners`/`unowned`) keep their owner set; legacy records omitting both
+/// fields (`{"epoch":0,"pwd":"..."}`) decode as `unowned: true` so no
+/// arbitrary account can clear or overwrite them.
 pub(super) fn decode_external_intent(raw: &str) -> Option<RecoveredExternal> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let _epoch = v["epoch"].as_i64()?;
     let key = SecretKey::parse(v["pwd"].as_str()?).ok()?.format().to_string();
+    if v.get("owners").is_none() && v.get("unowned").is_none() {
+        return Some(RecoveredExternal { key, owners: BTreeSet::new(), unowned: true });
+    }
     let owners: BTreeSet<String> = v
         .get("owners")?
         .as_array()?
@@ -278,7 +283,14 @@ impl RingInner {
     /// one stays: it may still land.
     /// [tested] is the pending password the read was tried with: one set
     /// since (`password_changed`) stays, and its notice.
-    pub(super) async fn refused_password_for(&self, id: &str, expected_forget_gen: u64, tested: Option<&str>, read: Read, current: impl Fn() -> bool) -> Result<()> {
+    pub(super) async fn refused_password_for(
+        &self,
+        id: &str,
+        expected_forget_gen: u64,
+        tested: Option<&str>,
+        read: Read,
+        current: impl Fn() -> Option<Settles>,
+    ) -> Result<()> {
         self.settle_unheld(id, expected_forget_gen, read, Some(tested), current).await
     }
 
@@ -286,7 +298,13 @@ impl RingInner {
     /// may only not have arrived: the intents dispatched longer than the settle window before it
     /// began never landed. `pending[id]` stays: a device may still put a file
     /// there sealed under it.
-    pub(super) async fn absent_for(&self, id: &str, expected_forget_gen: u64, read: Read, current: impl Fn() -> bool) -> Result<()> {
+    pub(super) async fn absent_for(
+        &self,
+        id: &str,
+        expected_forget_gen: u64,
+        read: Read,
+        current: impl Fn() -> Option<Settles>,
+    ) -> Result<()> {
         self.settle_unheld(id, expected_forget_gen, read, None, current).await
     }
 
@@ -294,10 +312,21 @@ impl RingInner {
     /// the handle that read and the store it read from still stand: one
     /// replaced meanwhile leaves its replacement's pending state alone.
     /// [refused]: `Some` with the pending password a refusal tested.
-    async fn settle_unheld(&self, id: &str, expected_forget_gen: u64, read: Read, refused: Option<Option<&str>>, current: impl Fn() -> bool) -> Result<()> {
+    async fn settle_unheld(
+        &self,
+        id: &str,
+        expected_forget_gen: u64,
+        read: Read,
+        refused: Option<Option<&str>>,
+        current: impl Fn() -> Option<Settles>,
+    ) -> Result<()> {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
-        if !current() {
+        let Some(cur_settles) = current() else {
+            return Ok(());
+        };
+        let settles = read.settles.and(cur_settles);
+        if refused.is_none() && !settles.ordered {
             return Ok(());
         }
         let mut all = self.secrets.pending().await?;
@@ -306,7 +335,7 @@ impl RingInner {
         let mut intents = WriteIntent::all_of(&all, id);
         intents.retain(|i| {
             let same_store = i.store.as_deref().is_none_or(|s| s == read.store);
-            !(same_store && st.over_by(id, i, read.began, read.settles.window))
+            !(same_store && st.over_by(id, i, read.began, settles.window))
         });
         if WriteIntent::put_all(&mut all, id, &intents) || removed_pwd {
             self.secrets.set_pending(all).await?;
@@ -323,12 +352,24 @@ impl RingInner {
         Ok(())
     }
 
-    /// Adds the pre-CAS write intent for one attempt on [id] targeting [store],
-    /// beside those of earlier attempts that may still have committed; an equal
-    /// one already there covers it too.
-    pub(super) async fn stage_write_intent(&self, id: &str, expected_forget_gen: u64, epoch: i64, pwd: &str, store: &str) -> Result<StagedIntent> {
+    /// Atomically stages the pre-CAS write intent for one attempt on [id]
+    /// targeting [store] and runs [admit] under a single `pending_lock` hold,
+    /// so no concurrent settlement can drop the persisted intent before the
+    /// write is admitted and dispatched.
+    pub(super) async fn stage_and_admit_write<T>(
+        &self,
+        id: &str,
+        expected_forget_gen: u64,
+        epoch: i64,
+        pwd: &str,
+        store: &str,
+        admit: impl Fn() -> Result<Option<T>>,
+    ) -> Result<Option<(StagedIntent, T)>> {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
+        if admit()?.is_none() {
+            return Ok(None);
+        }
         let mut all = self.secrets.pending().await?;
         let intent = WriteIntent { epoch, pwd: pwd.to_string(), store: Some(store.to_string()) };
         let mut intents = WriteIntent::all_of(&all, id);
@@ -338,17 +379,46 @@ impl RingInner {
             WriteIntent::put_all(&mut all, id, &intents);
             self.secrets.set_pending(all).await?;
         }
-        // Start the settle window only after durable staging succeeds (still
-        // holding `pending_lock`), so a queued read cannot remove an unsaved
-        // intent before `dispatching`.
+        // Final admission check while STILL holding `pending_lock` with zero
+        // further `.await`s before returning to dispatch the PUT: no concurrent
+        // settlement can drop the persisted intent in between.
+        let admitted = match admit() {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => {
+                if added {
+                    let _ = self.rollback_write_intent_locked(&mut st, id, expected_forget_gen, &intent).await;
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                if added {
+                    let _ = self.rollback_write_intent_locked(&mut st, id, expected_forget_gen, &intent).await;
+                }
+                return Err(e);
+            }
+        };
         st.since.insert(PendingState::since_key(id, &intent), MonoInstant::now());
-        Ok(StagedIntent { intent, added })
+        Ok(Some((StagedIntent { intent, added }, admitted)))
     }
 
-    /// Starts [intent]'s settle window anew: its attempt is dispatched now.
-    pub(super) async fn dispatching(&self, id: &str, intent: &WriteIntent) {
-        let mut st = self.pending_lock.lock().await;
-        st.since.insert(PendingState::since_key(id, intent), MonoInstant::now());
+    async fn rollback_write_intent_locked(
+        &self,
+        st: &mut PendingState,
+        id: &str,
+        expected_forget_gen: u64,
+        intent: &WriteIntent,
+    ) -> Result<()> {
+        self.ensure_not_forgotten(id, expected_forget_gen)?;
+        let mut all = self.secrets.pending().await?;
+        let mut intents = WriteIntent::all_of(&all, id);
+        let Some(at) = intents.iter().position(|i| i == intent) else {
+            return Ok(());
+        };
+        intents.remove(at);
+        WriteIntent::put_all(&mut all, id, &intents);
+        self.secrets.set_pending(all).await?;
+        st.keep_since(id, &intents);
+        Ok(())
     }
 
     /// Removes [staged]'s intent when that attempt added it and its write is
@@ -358,17 +428,7 @@ impl RingInner {
             return Ok(());
         }
         let mut st = self.pending_lock.lock().await;
-        self.ensure_not_forgotten(id, expected_forget_gen)?;
-        let mut all = self.secrets.pending().await?;
-        let mut intents = WriteIntent::all_of(&all, id);
-        let Some(at) = intents.iter().position(|i| *i == staged.intent) else {
-            return Ok(());
-        };
-        intents.remove(at);
-        WriteIntent::put_all(&mut all, id, &intents);
-        self.secrets.set_pending(all).await?;
-        st.keep_since(id, &intents);
-        Ok(())
+        self.rollback_write_intent_locked(&mut st, id, expected_forget_gen, &staged.intent).await
     }
 
     /// Settles `pending[id]` for the remote [settled] verified at its epoch
@@ -449,11 +509,19 @@ impl RingInner {
     /// `(committed_pwd, sk)`, persisting the 2FA epoch and reconciling
     /// `pending[id]` + clearing the pre-CAS write intent atomically under
     /// `pending_lock`, without losing a concurrent `password_changed`.
-    pub(super) async fn record_committed_write(&self, id: &str, expected_forget_gen: u64, epoch: i64, committed_pwd: &str, store: &str, settles: Settles) -> Result<()> {
+    pub(super) async fn record_committed_write(
+        &self,
+        id: &str,
+        expected_forget_gen: u64,
+        epoch: i64,
+        committed_pwd: &str,
+        store: &str,
+        settles: impl Fn() -> Settles,
+    ) -> Result<()> {
         let mut st = self.pending_lock.lock().await;
         self.set_epoch_2fa(id, expected_forget_gen, epoch).await?;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
-        let settled = Settled { epoch, pwd: committed_pwd, store, read: None, settles };
+        let settled = Settled { epoch, pwd: committed_pwd, store, read: None, settles: settles() };
         self.reconcile_pending_locked(&mut st, id, settled, true).await
     }
 
@@ -468,13 +536,13 @@ impl RingInner {
         expected_forget_gen: u64,
         seen: &Seen,
         opened_pwd: &str,
-        current: impl Fn() -> bool,
+        current: impl Fn() -> Option<Settles>,
     ) -> Result<bool> {
         let mut st = self.pending_lock.lock().await;
         self.ensure_not_forgotten(id, expected_forget_gen)?;
-        if !current() {
+        let Some(cur_settles) = current() else {
             return Ok(false);
-        }
+        };
         if let Some(floor) = self.secrets.epochs().await?.get(id).copied()
             && seen.epoch < floor
         {
@@ -485,7 +553,7 @@ impl RingInner {
             pwd: opened_pwd,
             store: &seen.read.store,
             read: Some(seen.read.began),
-            settles: seen.read.settles,
+            settles: seen.read.settles.and(cur_settles),
         };
         self.reconcile_pending_locked(&mut st, id, settled, false).await?;
         Ok(true)
@@ -500,8 +568,9 @@ impl KeyRing {
     #[cfg(test)]
     pub(crate) async fn refused_for_test(&self, id: &str, tested: Option<&str>) -> Result<()> {
         let forget_gen = self.0.keys.lock().unwrap_or_else(|e| e.into_inner()).forget_gen_of(id);
-        let read = Read { began: MonoInstant::now(), store: id.to_string(), settles: Settles { ordered: true, window: SETTLE_WINDOW } };
-        self.0.refused_password_for(id, forget_gen, tested, read, || true).await
+        let settles = Settles { ordered: true, window: SETTLE_WINDOW };
+        let read = Read { began: MonoInstant::now(), store: id.to_string(), settles };
+        self.0.refused_password_for(id, forget_gen, tested, read, || Some(settles)).await
     }
 
     #[cfg(test)]

@@ -1235,3 +1235,359 @@ async fn password_changed_skips_two_fa_epoch_markers() {
     assert_eq!(pending.get("account").map(String::as_str), Some("old"));
     assert!(!pending.keys().any(|k| k.starts_with("2fa:")));
 }
+
+#[tokio::test]
+async fn cached_open_rechecks_when_credentials_change_or_clear_externally() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let orig_sk = d.secrets.secret_key.lock().unwrap().clone().unwrap();
+    let key = d.key(&file).await.unwrap();
+
+    // Clearing the password within RECHECK_AFTER without recheck() must route
+    // through PasswordMissing cleanup instead of returning cached Ok(()).
+    *d.secrets.password.lock().unwrap() = None;
+    assert!(matches!(key.check(false, true).await, Err(Error::PasswordMissing)));
+    assert!(d.ring.mismatch().borrow().is_empty());
+
+    // Restoring matching password opens again cleanly.
+    *d.secrets.password.lock().unwrap() = Some("pw".into());
+    key.check(false, true).await.unwrap();
+
+    // Changing password externally within RECHECK_AFTER without recheck() must
+    // invalidate the cached tag and report PasswordMismatch.
+    *d.secrets.password.lock().unwrap() = Some("wrong".into());
+    assert!(matches!(key.check(false, true).await, Err(Error::PasswordMismatch(_))));
+    assert!(d.ring.mismatch().borrow().contains("account"));
+
+    // Restore matching password and re-establish a recent cached open.
+    *d.secrets.password.lock().unwrap() = Some("pw".into());
+    key.check(true, true).await.unwrap();
+    assert!(d.ring.mismatch().borrow().is_empty());
+
+    // Clearing secret key externally within RECHECK_AFTER must fail with SecretKeyMissing.
+    *d.secrets.secret_key.lock().unwrap() = None;
+    assert!(matches!(key.check(false, true).await, Err(Error::SecretKeyMissing)));
+    assert!(d.ring.secret_key_missing().borrow().contains("account"));
+
+    // Restore original secret key and re-establish a recent cached open.
+    *d.secrets.secret_key.lock().unwrap() = Some(orig_sk);
+    key.check(true, true).await.unwrap();
+
+    // Swapping to a different secret key externally within RECHECK_AFTER must
+    // fail cred_tag verification and report PasswordMismatch.
+    let other_sk = fl_lkc::secret_key::SecretKey::generate().format().to_string();
+    *d.secrets.secret_key.lock().unwrap() = Some(other_sk);
+    assert!(matches!(key.check(false, true).await, Err(Error::PasswordMismatch(_))));
+}
+
+#[tokio::test]
+async fn warm_handle_forgotten_during_epochs_read_returns_signed_out() {
+    struct GatedEpochsSecrets {
+        inner: Arc<MemSecrets>,
+        pause_next_epochs: AtomicBool,
+        epochs_entered: Arc<Notify>,
+        epochs_release: Arc<Notify>,
+    }
+    impl Secrets for GatedEpochsSecrets {
+        fn password(&self) -> BoxFuture<'_, Result<Option<String>>> { self.inner.password() }
+        fn secret_key(&self) -> BoxFuture<'_, Result<Option<String>>> { self.inner.secret_key() }
+        fn set_secret_key(&self, key: String) -> BoxFuture<'_, Result<()>> { self.inner.set_secret_key(key) }
+        fn pending_secret_key(&self) -> BoxFuture<'_, Result<Option<String>>> { self.inner.pending_secret_key() }
+        fn set_pending_secret_key(&self, key: Option<String>) -> BoxFuture<'_, Result<()>> { self.inner.set_pending_secret_key(key) }
+        fn allow_auto_generate_secret_key(&self) -> BoxFuture<'_, Result<bool>> { self.inner.allow_auto_generate_secret_key() }
+        fn kept(&self, id: String) -> BoxFuture<'_, Result<Option<String>>> { self.inner.kept(id) }
+        fn set_kept(&self, id: String, identities: String) -> BoxFuture<'_, Result<()>> { self.inner.set_kept(id, identities) }
+        fn epochs(&self) -> BoxFuture<'_, Result<HashMap<String, i64>>> {
+            Box::pin(async {
+                if self.pause_next_epochs.swap(false, Ordering::SeqCst) {
+                    self.epochs_entered.notify_one();
+                    self.epochs_release.notified().await;
+                }
+                self.inner.epochs().await
+            })
+        }
+        fn set_epochs(&self, epochs: HashMap<String, i64>) -> BoxFuture<'_, Result<()>> { self.inner.set_epochs(epochs) }
+        fn pending(&self) -> BoxFuture<'_, Result<HashMap<String, String>>> { self.inner.pending() }
+        fn set_pending(&self, pending: HashMap<String, String>) -> BoxFuture<'_, Result<()>> { self.inner.set_pending(pending) }
+    }
+
+    let inner = MemSecrets::with("pw");
+    let epochs_entered = Arc::new(Notify::new());
+    let epochs_release = Arc::new(Notify::new());
+    let secrets = Arc::new(GatedEpochsSecrets {
+        inner: inner.clone(),
+        pause_next_epochs: AtomicBool::new(false),
+        epochs_entered: epochs_entered.clone(),
+        epochs_release: epochs_release.clone(),
+    });
+    let ring = KeyRing::new(secrets.clone(), "Test sync key");
+    let file = Arc::new(MemKeyFile::default());
+
+    // Warm the handle so the next lookup enters the positive cached shortcut.
+    let _warm = ring.of(Arc::new(KeyFileOf(file.clone(), "account".into())), true).await.unwrap();
+
+    // Pause the warm lookup right on its cached-shortcut `epochs()` read,
+    // then concurrently forget the remote (clearing its epoch floor & bumping forget_gen).
+    secrets.pause_next_epochs.store(true, Ordering::SeqCst);
+    let ring_c = ring.clone();
+    let file_c = file.clone();
+    let mut lookup = Aborting(tokio::spawn(async move {
+        ring_c.of(Arc::new(KeyFileOf(file_c, "account".into())), true).await.map(drop)
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = epochs_entered.notified() => {}
+            done = &mut lookup.0 => panic!("lookup finished before pausing on epochs: {done:?}"),
+        }
+        ring.forget("account").await.unwrap();
+        epochs_release.notify_one();
+        let res = (&mut lookup.0).await.unwrap();
+        assert!(matches!(res, Err(Error::SignedOut)), "expected SignedOut, got {res:?}");
+    })
+    .await
+    .expect("warm lookup forget rendezvous within deadline");
+
+    // Also verify the error branch of `of_inner` converts a failure from a
+    // concurrently forgotten handle into SignedOut.
+    struct GatedReadFile {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl KeyFile for GatedReadFile {
+        fn id(&self) -> String { "account".into() }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(None)
+            })
+        }
+        fn write(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gated = Arc::new(GatedReadFile { started: started.clone(), release: release.clone() });
+    let ring_c = ring.clone();
+    let mut err_lookup = Aborting(tokio::spawn(async move { ring_c.of(gated, false).await.map(drop) }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut err_lookup.0 => panic!("error lookup finished before read: {done:?}"),
+        }
+        ring.forget("account").await.unwrap();
+        release.notify_one();
+        let res = (&mut err_lookup.0).await.unwrap();
+        assert!(matches!(res, Err(Error::SignedOut)), "expected SignedOut on forgotten error lookup, got {res:?}");
+    })
+    .await
+    .expect("error lookup forget rendezvous within deadline");
+}
+
+#[tokio::test]
+async fn unordered_store_take_merge_skips_put_when_epoch_floor_advances_meanwhile() {
+    struct CountingUnorderedFile {
+        inner: Arc<MemKeyFile>,
+        writes: AtomicUsize,
+    }
+    impl KeyFile for CountingUnorderedFile {
+        fn id(&self) -> String { "account".into() }
+        fn orders_writes(&self) -> bool { false }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async { Ok(self.inner.file.lock().unwrap().clone()) })
+        }
+        fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            Box::pin(async move {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                let mut f = self.inner.file.lock().unwrap();
+                if f.as_ref().map(|(_, v)| v.clone()) != if_version {
+                    return Ok(None);
+                }
+                let ver = format!("v{}", VERSIONS.fetch_add(1, Ordering::SeqCst));
+                *f = Some((body, ver.clone()));
+                Ok(Some(ver))
+            })
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let inner = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let sk_str = d.secrets.secret_key.lock().unwrap().clone().unwrap();
+    let kf = Arc::new(CountingUnorderedFile { inner: inner.clone(), writes: AtomicUsize::new(0) });
+    let handle = d.ring.of(kf.clone(), true).await.unwrap();
+    kf.writes.store(0, Ordering::SeqCst);
+
+    // Another device writes a different identity at epoch 0 so `take` enters its unordered merge path.
+    let other = Device::new("pw");
+    *other.secrets.secret_key.lock().unwrap() = Some(sk_str);
+    let other_file = Arc::new(MemKeyFile::default());
+    other.key(&other_file).await.unwrap();
+    let (other_body, _) = other_file.file.lock().unwrap().clone().unwrap();
+    *inner.file.lock().unwrap() = Some((other_body, "v-other".into()));
+
+    let paused = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (p, r) = (paused.clone(), resume.clone());
+    handle.set_before_take_merge(move || {
+        let (p, r) = (p.clone(), r.clone());
+        Box::pin(async move {
+            p.notify_one();
+            r.notified().await;
+        })
+    });
+
+    let h = handle.clone();
+    let mut task = Aborting(tokio::spawn(async move { h.check(true, true).await }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = paused.notified() => {}
+            done = &mut task.0 => panic!("check finished before take merge pause: {done:?}"),
+        }
+        // Advance the local epoch floor above the file's epoch (0 -> 1).
+        d.secrets.epochs.lock().unwrap().insert("account".into(), 1);
+        resume.notify_one();
+        let res = (&mut task.0).await.unwrap();
+        assert!(matches!(res, Err(Error::Untrusted(_))), "expected Untrusted after floor advance, got {res:?}");
+    })
+    .await
+    .expect("take merge floor check within deadline");
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 0, "stale-epoch merge PUT must not be sent");
+
+    // Equal-epoch merge (`epoch == floor == 0`) still succeeds and writes the merged file.
+    d.secrets.epochs.lock().unwrap().insert("account".into(), 0);
+    handle.check(true, true).await.unwrap();
+    assert_eq!(kf.writes.load(Ordering::SeqCst), 1, "equal-epoch merge PUT should proceed");
+}
+
+#[tokio::test]
+async fn failed_forget_blocks_reopen_probes_and_scans_until_cleanup_succeeds() {
+    let file = Arc::new(MemKeyFile::default());
+    let d = Device::new("pw");
+    let old_key = d.key(&file).await.unwrap();
+    let sealed_by_old = old_key.seal(b"secret").unwrap();
+    assert!(d.secrets.kept.lock().unwrap().contains_key("account"));
+    assert_eq!(d.secrets.epochs.lock().unwrap().get("account"), Some(&0));
+
+    // Durable cleanup fails during forget(): handle is removed in memory, but
+    // `pending_forget` remains armed.
+    d.secrets.fail_set_kept.store(true, Ordering::SeqCst);
+    d.secrets.fail_set_epochs.store(true, Ordering::SeqCst);
+    assert!(matches!(d.ring.forget("account").await, Err(Error::Host(_))));
+    assert!(d.secrets.kept.lock().unwrap().contains_key("account"));
+    assert!(d.secrets.epochs.lock().unwrap().contains_key("account"));
+
+    // Reopening and probing the forgotten remote must retry cleanup and fail
+    // while durable cleanup is still failing.
+    let fresh_file = Arc::new(MemKeyFile::default());
+    assert!(matches!(
+        d.ring.of(Arc::new(KeyFileOf(fresh_file.clone(), "account".into())), true).await,
+        Err(Error::Host(_))
+    ));
+    assert!(fresh_file.file.lock().unwrap().is_none(), "must not write a key file using stale forgotten state");
+    assert!(matches!(
+        d.ring.sealed_with_secret_key(Arc::new(KeyFileOf(file.clone(), "account".into()))).await,
+        Err(Error::Host(_))
+    ));
+
+    // Ring-wide scans must skip IDs in `pending_forget`.
+    d.ring.password_changed(Some("pw".into())).await.unwrap();
+    assert!(
+        !d.secrets.pending.lock().unwrap().contains_key("account"),
+        "password_changed must skip remotes with pending_forget"
+    );
+    assert!(
+        matches!(d.ring.open_kept(&sealed_by_old).await, Err(Error::Unreadable(_))),
+        "open_kept must skip remotes with pending_forget"
+    );
+
+    // Once durable storage recovers, the next lookup finishes cleanup first
+    // and creates a fresh key with none of the forgotten identities.
+    d.secrets.fail_set_kept.store(false, Ordering::SeqCst);
+    d.secrets.fail_set_epochs.store(false, Ordering::SeqCst);
+    let new_key = d.ring.of(Arc::new(KeyFileOf(fresh_file.clone(), "account".into())), true).await.unwrap();
+    assert!(
+        matches!(new_key.open(&sealed_by_old), Err(Error::Unreadable(_))),
+        "fresh key must not inherit forgotten kept identities"
+    );
+    assert!(
+        matches!(d.ring.open_kept(&sealed_by_old).await, Err(Error::Unreadable(_))),
+        "old forgotten identity must be gone from kept storage"
+    );
+}
+
+#[tokio::test]
+async fn open_kept_skips_identities_loaded_during_incomplete_first_lookup() {
+    struct GatedReadKeyFile {
+        inner: KeyFileOf,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl KeyFile for GatedReadKeyFile {
+        fn id(&self) -> String { self.inner.id() }
+        fn read(&self) -> BoxFuture<'_, Result<Option<Versioned>>> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.inner.read().await
+            })
+        }
+        fn write(&self, body: Vec<u8>, if_version: Option<String>) -> BoxFuture<'_, Result<Option<String>>> {
+            self.inner.write(body, if_version)
+        }
+        fn can_create(&self) -> BoxFuture<'_, Result<bool>> { self.inner.can_create() }
+    }
+
+    let file = Arc::new(MemKeyFile::default());
+    let a = Device::new("good");
+    let ka = a.key(&file).await.unwrap();
+    let sealed = ka.seal(b"secret-payload").unwrap();
+    let kept_id = a.secrets.kept.lock().unwrap().get("account").cloned().unwrap();
+
+    // Device b has synced keychain identities for "account" but has never opened
+    // the remote (no epoch entry) and holds the wrong password.
+    let b = Device::new("bad");
+    *b.secrets.secret_key.lock().unwrap() = a.secrets.secret_key.lock().unwrap().clone();
+    b.secrets.kept.lock().unwrap().insert("account".into(), kept_id);
+
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gated = Arc::new(GatedReadKeyFile {
+        inner: KeyFileOf(file.clone(), "account".into()),
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let ring_b = b.ring.clone();
+    let mut lookup = Aborting(tokio::spawn(async move { ring_b.of(gated, false).await.map(drop) }));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started.notified() => {}
+            done = &mut lookup.0 => panic!("lookup finished before read pause: {done:?}"),
+        }
+        // `check_locked` has already loaded `kept("account")` into the in-flight
+        // handle's memory, but the first lookup has not completed or verified
+        // the password yet, so `open_kept` must not leak those identities.
+        assert!(
+            matches!(b.ring.open_kept(&sealed).await, Err(Error::Unreadable(_))),
+            "open_kept must skip handles still in_first_lookup"
+        );
+        release.notify_one();
+        let res = (&mut lookup.0).await.unwrap();
+        assert!(matches!(res, Err(Error::PasswordMismatch(_))), "expected PasswordMismatch, got {res:?}");
+    })
+    .await
+    .expect("first-lookup open_kept guard within deadline");
+
+    assert!(matches!(b.ring.open_kept(&sealed).await, Err(Error::Unreadable(_))));
+
+    // Once the password matches and the first lookup completes, `open_kept` opens it.
+    *b.secrets.password.lock().unwrap() = Some("good".into());
+    b.ring.of(Arc::new(KeyFileOf(file, "account".into())), false).await.unwrap();
+    assert_eq!(b.ring.open_kept(&sealed).await.unwrap(), b"secret-payload");
+}

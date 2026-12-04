@@ -38,7 +38,11 @@ final class LkcLogSync {
 
   static const _debounce = Duration(milliseconds: 500);
 
-  final _queue = SyncSerialQueue();
+  late final _queue = SyncSerialQueue(
+    onResetsDrained: () {
+      if (_wanted) unawaited(_syncFromConfig());
+    },
+  );
   _Opened? _opened;
   Timer? _soon;
 
@@ -107,17 +111,20 @@ final class LkcLogSync {
       if (was != null && was != now) unawaited(SyncKeyring.forget(was));
       reset();
       // Enqueue even if a reset is currently running: the serial queue runs
-      // this coalesced sync right after the reset completes so the new account
+      // this coalesced sync right after all resets drain so the new account
       // never drops its initial sync.
-      unawaited(sync());
+      if (now != null) unawaited(_syncFromConfig());
     });
     // Not only on the event stream connecting: a device whose network keeps
     // it from listening still sends what was edited while sync was off.
     enabled.addListener(() {
-      if (!enabled.value) reset();
+      if (!enabled.value) {
+        reset();
+        return;
+      }
       // Enqueue even while a reset is running so enabling sync takes effect
-      // right after the reset completes rather than being dropped.
-      unawaited(sync());
+      // right after all resets drain rather than being dropped.
+      unawaited(_syncFromConfig());
     });
     unawaited(sync());
   }
@@ -167,6 +174,9 @@ final class LkcLogSync {
 
   /// Reads what other devices sent, then sends what this one has.
   Future<void> sync() => _queue.enqueueCoalesced((token) => _runDirect((s) => s.run(), token));
+
+  Future<void> _syncFromConfig() =>
+      _queue.enqueueCoalesced((token) => _runDirect((s) => s.run(), token), surviveReset: true);
 
   /// Reads what other devices sent, when the log at [seq] has any not read
   /// here (this device's own append is announced too).
@@ -227,12 +237,12 @@ final class LkcLogSync {
     bool force = false,
   }) async {
     (LkcSync, BigInt)? pinnedSession;
-    _Opened? pinned;
     bool sessionStale() => pinnedSession != null && pinnedSession!.$1.sessionIdentity() != pinnedSession!.$2;
     bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
     bool isStillCurrent() => token.isCurrent && allowed() && !sessionStale();
     if (!isStillCurrent()) return false;
-    final SyncLogEngine engine;
+    _Opened pinned;
+    SyncLogEngine engine;
     try {
       final opened = await _ensureOpened(
         token,
@@ -278,12 +288,23 @@ final class LkcLogSync {
           await syncCall(engine.reset);
           _markGroupsReplayed(targetGen);
         } on Object {
-          if (isStillCurrent() && SqliteDb.isOpen) {
-            await syncCall(() => SyncLogEngine.forget(host: _host.call));
-            _opened = null;
-            _markGroupsReplayed(targetGen);
+          if (!isStillCurrent() || !SqliteDb.isOpen) rethrow;
+          await syncCall(() => SyncLogEngine.forget(host: _host.call));
+          _opened = null;
+          _markGroupsReplayed(targetGen);
+          if (!isStillCurrent() || !SqliteDb.isOpen) return false;
+          final reopened = await _ensureOpened(token);
+          if (reopened == null ||
+              reopened.account != pinned.account ||
+              reopened.session != pinned.session ||
+              !isStillCurrent()) {
+            if (reopened != null && _stale(reopened) && identical(_opened, reopened)) {
+              _opened = null;
+            }
+            return false;
           }
-          rethrow;
+          pinned = reopened;
+          engine = reopened.engine;
         }
       }
       if (!isStillCurrent()) return false;
@@ -295,6 +316,7 @@ final class LkcLogSync {
       }
     } catch (e, s) {
       if (isStillCurrent()) {
+        if (e is LkcException && e.reason == 'account_changed') return false;
         lastFailure.value = e;
         if (e is! SyncRefused && !(e is SyncError && e.kind == SyncEngineErrorKind.remote)) {
           Loggers.app.warning('LK Cloud log sync', e, s);

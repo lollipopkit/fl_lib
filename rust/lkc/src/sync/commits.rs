@@ -15,8 +15,11 @@ impl<S: Store> SyncClient<S> {
         }
         let session = self.call_session()?;
         for _ in 0..MAX_AUTH_REBIND_RETRIES {
-            self.same_session(session)?;
-            let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
+            let (cur_session, auth_gen, auth) = self.capture_session_and_auth()?;
+            if cur_session != session {
+                return Err(Error::new(Kind::SignedOut, "session changed during write"));
+            }
+            let Some(auth) = auth else {
                 return Err(Error::new(Kind::SignedOut, "personal signing auth detached before watermark flush"));
             };
             if auth.user_id().await != expected_user {
@@ -85,8 +88,11 @@ impl<S: Store> SyncClient<S> {
         let session = self.call_session()?;
         let digest = *blake3::hash(body).as_bytes();
         for _ in 0..MAX_CACHE_FLUSH_RETRIES {
-            self.same_session(session)?;
-            let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
+            let (cur_session, auth_gen, auth) = self.capture_session_and_auth()?;
+            if cur_session != session {
+                return Err(Error::new(Kind::SignedOut, "session changed during write"));
+            }
+            let Some(auth) = auth else {
                 return Err(Error::new(Kind::SignedOut, "personal signing auth detached before snapshot watermark flush"));
             };
             if auth.user_id().await != expected_user {
@@ -325,8 +331,11 @@ impl<S: Store> SyncClient<S> {
             return Err(Error::new(Kind::Invalid, format!("invalid committed snapshot seq {seq}")));
         }
         for _ in 0..MAX_AUTH_REBIND_RETRIES {
-            self.same_session(session)?;
-            let Some((auth_gen, auth)) = self.personal_auth_with_gen() else {
+            let (cur_session, auth_gen, auth) = self.capture_session_and_auth()?;
+            if cur_session != session {
+                return Err(Error::new(Kind::SignedOut, "session changed during write"));
+            }
+            let Some(auth) = auth else {
                 return Err(Error::new(Kind::SignedOut, "personal signing auth detached before snapshot watermark flush"));
             };
             if auth.user_id().await != expected_user {

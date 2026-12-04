@@ -665,7 +665,11 @@ final class LkcClient {
         }
         if (opened == null) {
           if (!stillValid()) return null;
-          if (SyncKeyring.ready) await _clearExternalCommit(uid, secretKey);
+          // Preserve any unresolved external write intent: `wrongPassphrase`
+          // cannot distinguish a lost-response commit under an unrecorded old
+          // password from another device's seal. Importing a replacement key
+          // must go through `importSecretKey`, which proves the new key opens
+          // the remote two-factor account key before clearing the guard.
           throw _mapTeamError(e, uid);
         }
       }
@@ -781,10 +785,11 @@ final class LkcClient {
             if (!stillValid() || !published.twoFactor()) return null;
             return published.key();
           }
-        } else {
-          await _clearExternalCommit(uid, staged);
-          if (!stillValid()) return null;
         }
+        // When `stagedWrongPassphrase` is true, preserve any durable
+        // `ext-intent:lkc-account-key` guard: `wrongPassphrase` cannot rule out
+        // a lost-response commit of `staged` under an unrecorded old password.
+        // Verified replacement is unlocked explicitly via `importSecretKey`.
       }
       if (!stillValid()) return null;
       // Sealed by the password alone, with one this one replaced: sealed
@@ -1208,28 +1213,97 @@ final class LkcClient {
     }
   }
 
+  /// Imports [key] as this device's sync secret key. When an unresolved
+  /// external account-key write intent protects a different key for the
+  /// signed-in account, probes the account's remote `lkc/identity.age` with
+  /// [key] first and clears that account's external intent only upon positive
+  /// two-factor decryption proof.
+  Future<void> importSecretKey(String key, {required String? replacing}) =>
+      SyncKeyring.storeSecretKeyAfter(
+        key,
+        replacing: replacing,
+        prepare: _verifyAndClearExternalIntentForImport,
+      );
+
+  Future<void> _verifyAndClearExternalIntentForImport(String canonical) async {
+    final intent = await SyncKeyring.externalAccountKeyIntent();
+    if (intent == null || intent.key == canonical) return;
+    final uid = user.value?.id;
+    if (uid == null || !intent.owners.contains(uid)) return;
+    await _ensureSession();
+    final sid = userSessionIdentity;
+    if (sid == null || !isBoundUser(uid)) return;
+    bool stillValid() => isBoundUser(uid) && sessionIdentity == sid;
+
+    final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+    if (!stillValid()) return;
+    final pendingPwd = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+    if (!stillValid()) return;
+    final pwds = <String>[
+      if (pwd != null && pwd.isNotEmpty) pwd,
+      if (pendingPwd != null)
+        for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+          if (c.isNotEmpty && c != pwd) c,
+    ];
+    if (pwds.isEmpty) return;
+
+    final t = await teams();
+    if (!stillValid()) return;
+    var proved = false;
+    for (final candidatePwd in pwds) {
+      if (!stillValid()) return;
+      try {
+        final opened = await t.fetchAccountKey(
+          passphrase: candidatePwd,
+          secretKey: canonical,
+          allowLegacy: false,
+        );
+        if (opened != null && opened.twoFactor()) {
+          proved = true;
+          break;
+        }
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) {
+          throw _mapTeamError(e, uid);
+        }
+      }
+    }
+    if (!proved || !stillValid()) return;
+    if (SyncKeyring.ready) {
+      await _clearExternalCommit(uid, intent.key);
+    } else {
+      await SyncKeyring.clearExternalAccountKeyIntentWithoutKeys(
+        intent.key,
+        account: uid,
+      );
+    }
+  }
+
   /// The signed-in account's teams and its key ([LkcTeams]), on this
   /// session; see [LkcTeamAccount].
   Future<LkcTeams> teams() async {
     final id = user.value?.id;
     if (id == null) throw StateError('LK Cloud: not signed in');
+    final initSession = _session != null ? sessionIdentity : null;
     if (_session != null && !isBoundUser(id)) {
       throw StateError('LK Cloud: not signed in');
     }
+    bool sameIdentity() => isBoundUser(id) && (initSession == null || sessionIdentity == initSession);
     if (_teams case (final cachedId, final job)) {
       if (cachedId == id) {
         // Made under a session since ended (signed in again): made anew.
         final made = await job;
-        if (made.current() && isBoundUser(id)) return made;
+        if (made.current() && sameIdentity()) return made;
         if (identical(_teams?.$2, job)) _teams = null;
-        return teams();
+        if (!sameIdentity()) throw StateError('LK Cloud: not signed in');
+      } else {
+        _teams = null;
       }
-      _teams = null;
     }
     late final Future<LkcTeams> created;
     created = _ensureSession()
         .then((session) {
-          if (!isBoundUser(id)) throw StateError('LK Cloud: not signed in');
+          if (!sameIdentity()) throw StateError('LK Cloud: not signed in');
           return LkcTeams(session: session, userId: id);
         })
         .catchError((Object e, StackTrace s) {

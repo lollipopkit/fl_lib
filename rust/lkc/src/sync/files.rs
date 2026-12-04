@@ -52,10 +52,12 @@ impl<S: Store> SyncClient<S> {
     }
 
     async fn download_bytes_inner(&self, name: &str, verify: DownloadVerify<'_>) -> (Result<Option<(Vec<u8>, String, Option<Signed>)>, Error>, bool) {
-        let (start_gen, auth) = self.personal_auth_snapshot();
+        let (session, start_gen, auth) = match self.capture_session_and_auth() {
+            Ok(captured) => captured,
+            Err(e) => return (Err(e), false),
+        };
         let has_auth = auth.is_some();
         let res = async {
-            let session = self.call_session()?;
             let mut body = Vec::new();
             let mut signed = None;
             let fetched = self
@@ -113,7 +115,9 @@ impl<S: Store> SyncClient<S> {
     /// [from] as [name]'s new version, if [condition] still holds. Answers the
     /// new version.
     pub async fn upload(&self, name: &str, from: &Path, condition: Condition) -> Result<String, Error> {
-        self.upload_bytes(name, read_file(from).await?, condition).await
+        let session = self.call_session()?;
+        let bytes = read_file(from).await?;
+        self.under_session(Some(session), self.upload_bytes(name, bytes, condition)).await
     }
 
     /// [body] as [name]'s new version, if [condition] still holds.
@@ -138,11 +142,13 @@ impl<S: Store> SyncClient<S> {
 
     async fn upload_bytes_inner(&self, name: &str, body: Vec<u8>, condition: Condition, write_once_blob: bool) -> (Result<String, Error>, bool) {
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
-        let (auth_gen, auth) = self.personal_auth_snapshot();
+        let (session, auth_gen, auth) = match self.capture_session_and_auth() {
+            Ok(captured) => captured,
+            Err(e) => return (Err(e), false),
+        };
         let Some(auth) = auth else {
-            let res = async {
-                let session = self.call_session()?;
-                self.upload_signed_bytes(
+            let res = self
+                .upload_signed_bytes(
                     Origin { session, personal: PersonalOrigin::Unsigned(auth_gen) },
                     name,
                     bytes::Bytes::from(body),
@@ -150,15 +156,12 @@ impl<S: Store> SyncClient<S> {
                     None,
                 )
                 .await
-                .map(|(etag, _)| etag)
-            }
-            .await;
+                .map(|(etag, _)| etag);
             return (res, false);
         };
         let res = async {
             // Every attempt, recovery and publication included, goes under the
             // session the write began with.
-            let session = self.call_session()?;
             self.receipts_for(auth_gen, session);
             let body = bytes::Bytes::from(body);
             let mode = if write_once_blob { UploadMode::Blob } else { UploadMode::File };
@@ -335,7 +338,7 @@ impl<S: Store> SyncClient<S> {
 
     /// [upload_bytes], signed by its writer ([sig]): a team's every write is.
     pub async fn upload_signed(&self, name: &str, body: Vec<u8>, condition: Condition, sig: Option<&WriteSig>) -> Result<String, Error> {
-        let session = self.call_session()?;
+        let (session, _, _) = self.capture_session_and_auth()?;
         self.upload_signed_bytes(Origin { session, personal: PersonalOrigin::Any }, name, bytes::Bytes::from(body), condition, sig)
             .await
             .map(|(etag, _)| etag)
@@ -535,11 +538,8 @@ impl<S: Store> SyncClient<S> {
     /// when there was no such file.
     pub async fn delete(&self, name: &str, if_match: Option<&str>) -> Result<bool, Error> {
         let path = self.file_path(name)?;
-        let start_session = self.call_session()?;
-        let (start_gen, start_personal_attached) = {
-            let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-            (slot.generation, self.team.is_none() && slot.auth.is_some())
-        };
+        let (start_session, start_gen, auth) = self.capture_session_and_auth()?;
+        let start_personal_attached = auth.is_some();
         #[cfg(test)]
         if let Some(notify) = self.before_file_lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             notify.notify_one();
@@ -605,8 +605,7 @@ impl<S: Store> SyncClient<S> {
             }
             _ => Ok(()),
         };
-        let start_session = self.call_session()?;
-        let (start_gen, auth) = self.personal_auth_snapshot();
+        let (start_session, start_gen, auth) = self.capture_session_and_auth()?;
         let Some(auth) = auth else {
             // Unsigned as it began: put in place only while the same session
             // holds and no signing came since, so it never replaces what a
@@ -704,28 +703,34 @@ impl<S: Store> SyncClient<S> {
     /// place while that is still so (as [Self::publish_verified]).
     pub(super) fn publish_unsigned(&self, start_session: u64, start_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        if self.session.identity() != Some(start_session) {
-            return Err(Error::new(Kind::SignedOut, "session changed during download"));
-        }
-        if slot.generation != start_gen || (self.team.is_none() && slot.auth.is_some()) {
-            return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
-        }
-        std::fs::rename(staged.path(), to).map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
+        let res = self
+            .session
+            .with_identity(start_session, || {
+                if slot.generation != start_gen || (self.team.is_none() && slot.auth.is_some()) {
+                    return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
+                }
+                std::fs::rename(staged.path(), to).map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))
+            })
+            .unwrap_or_else(|| Err(Error::new(Kind::SignedOut, "session changed during download")));
         drop(slot);
+        res?;
         staged.disarm();
         Ok(())
     }
 
     pub(super) fn publish_verified(&self, start_session: u64, auth_gen: u64, mut staged: PartGuard, to: &Path) -> Result<(), Error> {
         let slot = self.personal.lock().unwrap_or_else(|e| e.into_inner());
-        if self.session.identity() != Some(start_session) {
-            return Err(Error::new(Kind::SignedOut, "session changed during download"));
-        }
-        if slot.generation != auth_gen || slot.auth.is_none() {
-            return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
-        }
-        std::fs::rename(staged.path(), to).map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))?;
+        let res = self
+            .session
+            .with_identity(start_session, || {
+                if slot.generation != auth_gen || slot.auth.is_none() || slot.session != Some(start_session) {
+                    return Err(Error::new(Kind::SignedOut, "personal signing auth changed during download"));
+                }
+                std::fs::rename(staged.path(), to).map_err(|e| Error::new(Kind::Invalid, format!("{}: {e}", to.display())))
+            })
+            .unwrap_or_else(|| Err(Error::new(Kind::SignedOut, "session changed during download")));
         drop(slot);
+        res?;
         staged.disarm();
         Ok(())
     }
@@ -822,7 +827,6 @@ impl<S: Store> SyncClient<S> {
 /// [`PartGuard`] only after creation succeeds.
 async fn create_part(to: &Path) -> Result<(tokio::fs::File, PartGuard), Error> {
     let dir = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let base = to.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     for _ in 0..16 {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|e| Error::new(Kind::Invalid, format!("random temp name: {e}")))?;
@@ -831,7 +835,7 @@ async fn create_part(to: &Path) -> Result<(tokio::fs::File, PartGuard), Error> {
             use std::fmt::Write as _;
             let _ = write!(suffix, "{b:02x}");
         }
-        let path = dir.join(format!(".{base}.{suffix}.part"));
+        let path = dir.join(format!(".lkc-{suffix}.part"));
         // Its guard is made where the file is: one created after the caller
         // went (cancelled) goes with the answer nobody takes.
         let created = spawn_blocking({

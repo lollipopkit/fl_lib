@@ -762,14 +762,23 @@ async fn a_receipt_kept_under_one_session_is_not_answered_under_the_next() {
     })
     .await;
     let keeper = TestKeeper::new();
-    sync.set_personal(Some(Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()))));
+    let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper.clone()));
+    sync.set_personal(Some(auth.clone()));
     sync.append(KEY, b"b1".to_vec()).await.unwrap();
     keeper.fail.store(true, Ordering::SeqCst);
     let err = sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap_err();
     assert!(matches!(err.committed, Some(Committed::Snapshot { log: Some(ref l), .. }) if l == "7a2b"));
     keeper.fail.store(false, Ordering::SeqCst);
-    // Signed in again: the write is judged anew, not answered from before.
+    // Signed in again without re-binding auth: stale session-bound auth is
+    // refused as SignedOut instead of pairing the old auth with the new session.
     sync.session().sign_in(crate::Tokens::received("a2".into(), Some("r2".into()), crate::now_ms() + 3_600_000)).await.unwrap();
+    assert!(!sync.has_personal_auth());
+    assert_eq!(sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap_err().kind, Kind::SignedOut);
+    assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 1);
+    // Re-attaching the same Arc<PersonalAuth> to the new session clears the
+    // previous session's receipt and judges the write anew.
+    sync.set_personal(Some(auth));
+    assert!(sync.has_personal_auth());
     sync.put_snapshot_bytes("7a2b", 2, b"snap".to_vec()).await.unwrap();
     assert_eq!(fake.requests("/v2/sync/serverbox/snapshot").len(), 2);
 }

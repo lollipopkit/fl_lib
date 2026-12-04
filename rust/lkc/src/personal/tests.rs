@@ -823,11 +823,23 @@ async fn an_unsaved_batch_binding_holds_nothing_once_another_log_is_bound() {
     keeper.fail.store(true, Ordering::SeqCst);
     assert!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.is_err());
     keeper.fail.store(false, Ordering::SeqCst);
-    // The log is made anew: B is bound from seq 4.
+    // The log is made anew: B replaces log-a where signing already began, so B
+    // is bound with floor 1 (rejecting unsigned batches) and A's unsaved binding
+    // is dropped so flushing A never rewinds B.
     let on_b = signed_snapshot(&auth, &key, "log-b", 4, b"b").await;
     auth.verify_snapshot_digest("serverbox", &on_b, &digest(b"b")).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-b"));
     let unsigned = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
-    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.unwrap(), "B's history below its floor stays readable");
+    assert_eq!(
+        auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned], &observer).await.unwrap_err().kind,
+        Kind::Untrusted,
+        "replacement log B made anew after signing began on A must require signatures from seq 1"
+    );
+    let signed_b = signed_batch(&auth, &key, 2, "log-b", b"op").await;
+    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[signed_b], &observer).await.unwrap());
+    *observer.observed.lock().unwrap() = Some("log-a".into());
+    auth.flush_pending_versions("serverbox", &observer).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await.as_deref(), Some("log-b"));
 }
 
 #[tokio::test]
@@ -858,4 +870,192 @@ async fn signed_batch_without_log_id_is_rejected_without_persisting_floor() {
     let err = auth.verify_batches_observed("serverbox", None, &[batch], &Live).await.unwrap_err();
     assert_eq!(err.kind, Kind::Untrusted);
     assert!(keeper.saved.lock().unwrap().is_empty(), "must not persist unscoped signing floor");
+}
+
+#[tokio::test]
+async fn replacing_an_unsaved_first_signed_log_clamps_replacement_floor_to_one() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key.clone());
+    let observer = TestObserver::new(true, &keeper);
+
+    // 1. First signed batch on log A fails keeper save -> pending ("log-a", 5),
+    //    signed_log_ids["serverbox"] remains None.
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert_eq!(auth.record_batch_written("serverbox", "log-a", 5, &observer).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+
+    // Unrelated save must not persist pending log-a.
+    keeper.fail.store(false, Ordering::SeqCst);
+    auth.record_file_version("gptbox", "backup.age", 1).await.unwrap();
+    assert!(!keeper.saved.lock().unwrap().contains("log-a"));
+
+    // 2. Replacement log B verified at seq 10 must persist floor 1 so unsigned
+    //    batches below 10 on B cannot bypass signing once pending A is dropped.
+    let batch_b10 = signed_batch(&auth, &key, 10, "idem-log-b-seq-10", b"op").await;
+    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[batch_b10], &Live).await.unwrap());
+    let saved = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved.signed_log_ids.get("serverbox").map(String::as_str), Some("log-b"));
+    assert_eq!(saved.log_signed_from("serverbox"), Some(1));
+    let unsigned_b2 = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
+    assert_eq!(auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned_b2], &Live).await.unwrap_err().kind, Kind::Untrusted);
+
+    // 3. When saving replacement log B fails in record_batch_written, the
+    //    preserved unsaved_seq is clamped to 1 so a later flush persists floor 1.
+    let (auth2, keeper2) = auth_for(key.clone());
+    let obs2 = TestObserver::new(true, &keeper2);
+    keeper2.fail.store(true, Ordering::SeqCst);
+    assert!(auth2.record_batch_written("serverbox", "log-a", 5, &obs2).await.is_err());
+    assert!(auth2.record_batch_written("serverbox", "log-b", 10, &obs2).await.is_err());
+    keeper2.fail.store(false, Ordering::SeqCst);
+    auth2.flush_pending_versions("serverbox", &obs2).await.unwrap();
+    let saved2 = PersonalVersions::from_json(&keeper2.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved2.signed_log_ids.get("serverbox").map(String::as_str), Some("log-b"));
+    assert_eq!(saved2.log_signed_from("serverbox"), Some(1));
+
+    // 4. A true first signed log (no prior bound log and no pending binding)
+    //    keeps its observed floor 10 so legacy unsigned batches below 10 stay readable.
+    let (auth3, keeper3) = auth_for(key.clone());
+    let batch_first10 = signed_batch(&auth3, &key, 10, "idem-first-seq-10", b"op").await;
+    assert!(auth3.verify_batches_observed("serverbox", Some("log-c"), &[batch_first10], &Live).await.unwrap());
+    let saved3 = PersonalVersions::from_json(&keeper3.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved3.log_signed_from("serverbox"), Some(10));
+    let unsigned_c5 = Batch { seq: 5, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
+    assert!(auth3.verify_batches_observed("serverbox", Some("log-c"), &[unsigned_c5], &Live).await.unwrap());
+}
+
+#[tokio::test]
+async fn verify_batches_recovering_reuses_conclusive_key_refresh_within_page() {
+    let key = AccountKey::generate("u1");
+    let stranger1 = AccountKey::generate("u1");
+    let stranger2 = AccountKey::generate("u1");
+    let (forger1, _) = auth_for(stranger1.clone());
+    let (forger2, _) = auth_for(stranger2.clone());
+
+    // 1. Key source returns current key cleanly (Unchanged): two unknown-key
+    //    batches in the same page reject cleanly without tripping throttle,
+    //    and the trailing valid signed batch still verifies.
+    let source = Arc::new(MemSource { key: Mutex::new(Some(key.clone())), reads: AtomicUsize::new(0) });
+    let keeper = MemKeeper::new();
+    let auth = PersonalAuth::new(key.clone(), PersonalVersions::default(), keeper.clone()).with_key_source(source.clone());
+
+    let b1 = signed_batch(&forger1, &stranger1, 1, "idem-unknown-1", b"bad1").await;
+    let b2 = signed_batch(&forger2, &stranger2, 2, "idem-unknown-2", b"bad2").await;
+    let b3 = signed_batch(&auth, &key, 3, "idem-valid-3", b"good3").await;
+    let (results, bound) = auth
+        .verify_batches_recovering_observed(
+            "serverbox",
+            Some("log-a"),
+            vec![RecoveryBatch::Valid(b1.clone()), RecoveryBatch::Valid(b2.clone()), RecoveryBatch::Valid(b3.clone())],
+            &Live,
+        )
+        .await
+        .unwrap();
+    assert!(bound);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(results[0], RecoveryBatch::Rejected { seq: 1, .. }), "{:?}", results[0]);
+    assert!(matches!(results[1], RecoveryBatch::Rejected { seq: 2, .. }), "{:?}", results[1]);
+    assert!(matches!(&results[2], RecoveryBatch::Valid(b) if b.seq == 3 && b.body == b"good3"), "{:?}", results[2]);
+
+    // 2. Key source returns a rotated key cleanly (Rotated): first batch loads
+    //    the rotation, two subsequent unknown-key batches reject without
+    //    re-reading, and a later rotated batch verifies.
+    let rotated = key.rotated();
+    let (rot_writer, _) = auth_for(rotated.clone());
+    let rot_source = Arc::new(MemSource { key: Mutex::new(Some(rotated.clone())), reads: AtomicUsize::new(0) });
+    let rot_auth = PersonalAuth::new(key.clone(), PersonalVersions::default(), MemKeeper::new()).with_key_source(rot_source.clone());
+    let r1 = signed_batch(&rot_writer, &rotated, 1, "idem-rot-1", b"rot1").await;
+    let r4 = signed_batch(&rot_writer, &rotated, 4, "idem-rot-4", b"rot4").await;
+    let (rot_results, rot_bound) = rot_auth
+        .verify_batches_recovering_observed(
+            "serverbox",
+            Some("log-rot"),
+            vec![
+                RecoveryBatch::Valid(r1),
+                RecoveryBatch::Valid(b1.clone()),
+                RecoveryBatch::Valid(b2.clone()),
+                RecoveryBatch::Valid(r4),
+            ],
+            &Live,
+        )
+        .await
+        .unwrap();
+    assert!(rot_bound);
+    assert_eq!(rot_source.reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(&rot_results[0], RecoveryBatch::Valid(b) if b.seq == 1));
+    assert!(matches!(rot_results[1], RecoveryBatch::Rejected { seq: 1, .. }));
+    assert!(matches!(rot_results[2], RecoveryBatch::Rejected { seq: 2, .. }));
+    assert!(matches!(&rot_results[3], RecoveryBatch::Valid(b) if b.seq == 4));
+
+    // 3. Unreadable key source (`None`) still aborts the page with retryable Unreachable.
+    let failing_source = Arc::new(MemSource { key: Mutex::new(None), reads: AtomicUsize::new(0) });
+    let fail_auth = PersonalAuth::new(key.clone(), PersonalVersions::default(), MemKeeper::new()).with_key_source(failing_source.clone());
+    let err = fail_auth
+        .verify_batches_recovering_observed(
+            "serverbox",
+            Some("log-a"),
+            vec![RecoveryBatch::Valid(b1), RecoveryBatch::Valid(b3)],
+            &Live,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, Kind::Unreachable);
+    assert_eq!(failing_source.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn discarded_unsaved_binding_still_clamps_later_replacement_log_floor_to_one() {
+    let key = AccountKey::generate("u1");
+    let (auth, keeper) = auth_for(key.clone());
+    let obs_a = TestObserver::new(true, &keeper);
+
+    // 1. First signed batch on log A fails keeper save -> unsaved_bindings["serverbox"] = ("log-a", 5).
+    keeper.fail.store(true, Ordering::SeqCst);
+    assert_eq!(auth.record_batch_written("serverbox", "log-a", 5, &obs_a).await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+
+    // 2. Empty recovery page observes no log -> flush_pending_versions discards log A's
+    //    pending binding without persisting log A.
+    keeper.fail.store(false, Ordering::SeqCst);
+    let empty_obs = TestObserver::new(false, &keeper);
+    auth.flush_pending_versions("serverbox", &empty_obs).await.unwrap();
+    assert_eq!(auth.signed_log_id("serverbox").await, None);
+    assert!(keeper.saved.lock().unwrap().is_empty(), "log A must not be persisted");
+
+    // Unsigned batches on any replacement log are still rejected via checked().
+    let unsigned_b2 = Batch { seq: 2, body: b"op".to_vec(), epoch: None, idempotency_key: None, signed: None };
+    assert_eq!(
+        auth.verify_batches_observed("serverbox", Some("log-b"), std::slice::from_ref(&unsigned_b2), &Live)
+            .await
+            .unwrap_err()
+            .kind,
+        Kind::Untrusted
+    );
+
+    // 3. Replacement log B first observed at seq 10 must be clamped to floor 1 (not 10).
+    let batch_b10 = signed_batch(&auth, &key, 10, "idem-b-10", b"op").await;
+    assert!(auth.verify_batches_observed("serverbox", Some("log-b"), &[batch_b10], &Live).await.unwrap());
+    let saved = PersonalVersions::from_json(&keeper.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved.signed_log_ids.get("serverbox").map(String::as_str), Some("log-b"));
+    assert_eq!(saved.log_signed_from("serverbox"), Some(1));
+    assert_eq!(
+        auth.verify_batches_observed("serverbox", Some("log-b"), &[unsigned_b2], &Live).await.unwrap_err().kind,
+        Kind::Untrusted
+    );
+
+    // 4. Failure-preserved unsaved_seq on replacement log B after discarding A's
+    //    pending binding is also clamped to 1.
+    let (auth2, keeper2) = auth_for(key.clone());
+    let obs2_a = TestObserver::new(true, &keeper2);
+    keeper2.fail.store(true, Ordering::SeqCst);
+    assert!(auth2.record_batch_written("serverbox", "log-a", 5, &obs2_a).await.is_err());
+    keeper2.fail.store(false, Ordering::SeqCst);
+    auth2.flush_pending_versions("serverbox", &TestObserver::new(false, &keeper2)).await.unwrap();
+    keeper2.fail.store(true, Ordering::SeqCst);
+    let obs2_b = TestObserver::new(true, &keeper2);
+    assert!(auth2.record_batch_written("serverbox", "log-b", 10, &obs2_b).await.is_err());
+    keeper2.fail.store(false, Ordering::SeqCst);
+    auth2.flush_pending_versions("serverbox", &obs2_b).await.unwrap();
+    let saved2 = PersonalVersions::from_json(&keeper2.saved.lock().unwrap()).unwrap();
+    assert_eq!(saved2.signed_log_ids.get("serverbox").map(String::as_str), Some("log-b"));
+    assert_eq!(saved2.log_signed_from("serverbox"), Some(1));
 }

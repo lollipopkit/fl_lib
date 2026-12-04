@@ -118,10 +118,29 @@ final class IntroPage extends StatefulWidget {
 final class _IntroPageState extends State<IntroPage> {
   final _pageController = PageController();
   final _currentPage = 0.vn;
-  late final _barrier = _BarrierPhysics(
+  var _physicsRev = 0;
+  var _physicsNeedsSync = false;
+  late _BarrierPhysics _barrier = _makeBarrier();
+
+  _BarrierPhysics _makeBarrier() => _BarrierPhysics(
     barrier: () => _firstForwardBarrier(_barrierStartPage),
     movingOn: () => _movingOn,
+    programmaticBack: () => _programmaticBack,
+    onBlocked: () => _physicsNeedsSync = true,
+    rev: _physicsRev,
   );
+
+  void _syncCanDragAfterTransition() {
+    if (!_physicsNeedsSync) return;
+    _physicsNeedsSync = false;
+    if (!mounted) return;
+    // Trigger Scrollable to re-evaluate `shouldAcceptUserOffset` during the
+    // layout phase (`RawGestureDetector` forbids `setCanDrag` outside layout).
+    setState(() {
+      _physicsRev++;
+      _barrier = _makeBarrier();
+    });
+  }
 
   /// Next or [IntroPage.nextOf] is turning the page: past what a swipe may.
   var _movingOn = false;
@@ -247,12 +266,32 @@ final class _IntroPageState extends State<IntroPage> {
     if (pos.pixels <= limit + precisionErrorTolerance) return false;
     // Defer past the current `ScrollPosition.beginActivity` call so
     // `animateToPage` is not overwritten by a pending `IdleScrollActivity`.
-    scheduleMicrotask(() => _snapBackToBarrier(barrier));
+    scheduleMicrotask(_snapBackToBarrier);
     return true;
   }
 
-  Future<void> _snapBackToBarrier(int page) async {
-    if (_snappingBack || _movingOn || _programmaticBack || !mounted || !_pageController.hasClients) return;
+  Future<void> _snapBackToBarrier() async {
+    if (_disposed ||
+        !mounted ||
+        !_pageController.hasClients ||
+        _snappingBack ||
+        _movingOn ||
+        _programmaticBack ||
+        _userDragging) {
+      return;
+    }
+    final pos = _pageController.position;
+    final viewport = pos.viewportDimension;
+    if (viewport <= 0) return;
+    final page = _firstForwardBarrier(_barrierStartPage);
+    if (page == null || pos.pixels <= page * viewport + precisionErrorTolerance) {
+      if (!pos.isScrollingNotifier.value && !_userDragging) {
+        _setScrollState(scrolling: false);
+        _settledPage = _currentPage.value;
+        _clearGateListeners();
+      }
+      return;
+    }
     final myGen = ++_snapGen;
     _setScrollState(scrolling: true, snappingBack: true);
     try {
@@ -587,6 +626,9 @@ final class _IntroPageState extends State<IntroPage> {
       final bool ok;
       try {
         ok = await before();
+      } catch (e, s) {
+        Loggers.app.warning('IntroPage onBeforeNext failed', e, s);
+        return;
       } finally {
         if (_activeHookToken == hookToken) _activeHookToken = null;
       }
@@ -606,7 +648,7 @@ final class _IntroPageState extends State<IntroPage> {
   }
 
   Future<void> _advanceBypass() async {
-    if (_advancing || !mounted) return;
+    if (_advancing || _activeHookToken != null || !mounted) return;
     _advancing = true;
     try {
       if (hasNext) {
@@ -689,6 +731,7 @@ final class _IntroPageState extends State<IntroPage> {
     } finally {
       _programmaticBack = false;
       _advancing = false;
+      _syncCanDragAfterTransition();
       final stillActive =
           _userDragging || (mounted && _pageController.hasClients && _pageController.position.isScrollingNotifier.value);
       if (!stillActive) {
@@ -715,6 +758,7 @@ final class _IntroPageState extends State<IntroPage> {
       );
     } finally {
       _movingOn = false;
+      _syncCanDragAfterTransition();
       final stillActive =
           _userDragging || (mounted && _pageController.hasClients && _pageController.position.isScrollingNotifier.value);
       if (!stillActive) {
@@ -740,14 +784,45 @@ final class _IntroPageState extends State<IntroPage> {
 /// instance reads both live: a [Scrollable] keeps the physics it made its
 /// position with while their type stays.
 final class _BarrierPhysics extends PageScrollPhysics {
-  const _BarrierPhysics({required this.barrier, required this.movingOn, super.parent});
+  const _BarrierPhysics({
+    required this.barrier,
+    required this.movingOn,
+    required this.programmaticBack,
+    required this.onBlocked,
+    required this.rev,
+    super.parent,
+  });
 
   final int? Function() barrier;
   final bool Function() movingOn;
+  final bool Function() programmaticBack;
+  final VoidCallback onBlocked;
+  final int rev;
 
   @override
-  _BarrierPhysics applyTo(ScrollPhysics? ancestor) =>
-      _BarrierPhysics(barrier: barrier, movingOn: movingOn, parent: buildParent(ancestor));
+  _BarrierPhysics applyTo(ScrollPhysics? ancestor) => _BarrierPhysics(
+    barrier: barrier,
+    movingOn: movingOn,
+    programmaticBack: programmaticBack,
+    onBlocked: onBlocked,
+    rev: rev,
+    parent: buildParent(ancestor),
+  );
+
+  @override
+  bool shouldUpdate(covariant _BarrierPhysics old) {
+    if (rev != old.rev) return true;
+    return super.shouldUpdate(old);
+  }
+
+  @override
+  bool shouldAcceptUserOffset(ScrollMetrics position) {
+    if (movingOn() || programmaticBack()) {
+      onBlocked();
+      return false;
+    }
+    return super.shouldAcceptUserOffset(position);
+  }
 
   @override
   double applyBoundaryConditions(ScrollMetrics position, double value) {

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::session::{Session, Store};
-use crate::sync::{Batch, Error, Kind, Signed, Snapshot, WriteSig};
+use crate::sync::{Batch, Error, Kind, RecoveryBatch, Signed, Snapshot, WriteSig};
 use crate::team::crypto::{self, KEY_LEN};
 use crate::team::identity::AccountKey;
 use crate::team::{TeamClient, TeamError};
@@ -238,19 +238,53 @@ struct VersionState {
     /// apart from [data] (what was accepted) until it is saved while its log
     /// is still the one observed ([PersonalAuth::flush_pending_versions]).
     unsaved_bindings: BTreeMap<String, (String, i64)>,
+    /// Apps where signing has already begun on some log before
+    /// `data.signed_log_ids` durably persisted any log id. Stores `Some(first)`
+    /// while only one log has been seen (so retrying that same first log keeps
+    /// its real floor) and `None` once multiple logs were seen. Kept even if
+    /// `unsaved_bindings` is later discarded as obsolete, and removed only
+    /// once `data.signed_log_ids` durably holds an entry for the app.
+    signing_started: BTreeMap<String, Option<String>>,
 }
 
 impl VersionState {
+    fn note_signing_started(&mut self, app: &str, log: &str) {
+        if self.data.signed_log_ids.contains_key(app) {
+            return;
+        }
+        match self.signing_started.get_mut(app) {
+            None => {
+                self.signing_started.insert(app.to_string(), Some(log.to_string()));
+            }
+            Some(Some(first)) if first.as_str() == log => {}
+            Some(entry) => {
+                *entry = None;
+            }
+        }
+    }
+
+    pub(super) fn signing_started_on_other_log(&self, app: &str, log: &str) -> bool {
+        if self.data.signed_log_ids.contains_key(app) {
+            return false;
+        }
+        self.unsaved_bindings.get(app).is_some_and(|(u, _)| u != log)
+            || self.signing_started.get(app).is_some_and(|first| first.as_deref() != Some(log))
+    }
+
     /// What an unsigned answer of [app] on [log] is checked against:
     /// [Self::data] with [app]'s batch binding not saved yet, which is not
     /// accepted by it. Left out once another log is bound, unless the answer
     /// is of its log: superseded, it holds nothing.
     fn checked(&self, app: &str, log: Option<&str>) -> PersonalVersions {
         let mut v = self.data.clone();
-        if let Some((pending, seq)) = self.unsaved_bindings.get(app)
-            && (log == Some(pending.as_str()) || self.data.signed_log_ids.get(app).is_none_or(|bound| bound == pending))
+        if let Some((pending, seq)) = self.unsaved_bindings.get(app) {
+            if log == Some(pending.as_str()) || self.data.signed_log_ids.get(app).is_none_or(|bound| bound == pending) {
+                v.mark_log_signed_at(app, Some(pending), *seq);
+            }
+        } else if !self.data.signed_log_ids.contains_key(app)
+            && self.signing_started.get(app).is_some_and(|first| first.as_deref() != log)
         {
-            v.mark_log_signed_at(app, Some(pending), *seq);
+            v.mark_log_signed_at(app, None, 1);
         }
         v
     }
@@ -278,6 +312,7 @@ impl PersonalAuth {
                 seen_signed_blobs: BTreeSet::new(),
                 recorded_log_ids: BTreeMap::new(),
                 unsaved_bindings: BTreeMap::new(),
+                signing_started: BTreeMap::new(),
             }),
             keeper,
             published: AsyncMutex::new(false),
@@ -360,6 +395,7 @@ impl PersonalAuth {
         let mut held = self.versions.lock().await;
         Self::flush(&self.keeper, &mut held).await?;
         let Some((log, seq)) = held.unsaved_bindings.get(app).cloned() else { return Ok(()) };
+        held.note_signing_started(app, &log);
         if !observer.confirm(&log)? {
             held.unsaved_bindings.remove(app);
             return Ok(());
@@ -382,6 +418,7 @@ impl PersonalAuth {
             keeper.save(held.data.to_json()).await.map_err(not_saved)?;
             held.dirty = false;
         }
+        held.signing_started.retain(|app, _| !held.data.signed_log_ids.contains_key(app));
         Ok(())
     }
 
@@ -536,6 +573,9 @@ impl PersonalAuth {
     pub async fn record_batch_written(&self, app: &str, log: &str, seq: i64, observer: &impl LogObserver) -> Result<bool, Error> {
         let mut held = self.versions.lock().await;
         if !observer.commit(log)? {
+            if !held.data.signed_log_ids.contains_key(app) {
+                held.note_signing_started(app, log);
+            }
             return Ok(false);
         }
         let mut bound = held.data.clone();
@@ -552,7 +592,19 @@ impl PersonalAuth {
         if let Some(l) = log {
             held.recorded_log_ids.insert(app.to_string(), l.to_string());
         }
-        Self::record_committed_held(&self.keeper, &mut held, |v| v.saw_snapshot(app, log, seq)).await
+        let clamp_replacement_floor = log.is_some_and(|l| held.signing_started_on_other_log(app, l));
+        Self::record_committed_held(&self.keeper, &mut held, |v| {
+            v.saw_snapshot(app, log, seq);
+            if clamp_replacement_floor {
+                v.mark_log_signed_at(app, log, 1);
+            }
+        })
+        .await?;
+        if held.data.signed_log_ids.contains_key(app) {
+            held.unsaved_bindings.remove(app);
+            held.signing_started.remove(app);
+        }
+        Ok(())
     }
 
     /// Records a headerless snapshot acknowledgement (`Sync-Log` absent) for a
@@ -632,6 +684,9 @@ impl PersonalAuth {
     /// observation arriving while its binding is saved.
     pub async fn record_snapshot_if_log_compatible(&self, app: &str, log: Option<&str>, seq: i64, observer: &impl LogObserver) -> Result<bool, Error> {
         let mut held = self.versions.lock().await;
+        if let Some(l) = log {
+            held.note_signing_started(app, l);
+        }
         // A log observed live since takes the place of the one bound, as in
         // [Self::verify_snapshot_digest_observed].
         // (An observer that orders by the request's place decides by that alone.)
@@ -645,10 +700,25 @@ impl PersonalAuth {
     /// The account's id when [s] is signed by a signing key it has had; the
     /// account key is read again once for one it does not know.
     async fn verify_own_key(&self, s: &Signed, what: &str) -> Result<String, Error> {
+        let mut refreshed_conclusively = false;
+        self.verify_own_key_reusing_refresh(s, what, &mut refreshed_conclusively).await
+    }
+
+    /// Like [`Self::verify_own_key`], reusing a conclusive key refresh already
+    /// performed within the same recovery page so subsequent unknown-key
+    /// batches are rejected as [`Kind::Untrusted`] instead of tripping the
+    /// refresh throttle into [`Kind::Unreachable`].
+    async fn verify_own_key_reusing_refresh(&self, s: &Signed, what: &str, refreshed_conclusively: &mut bool) -> Result<String, Error> {
         if let Some(owner) = self.own_signer(s, what).await? {
             return Ok(owner);
         }
+        if *refreshed_conclusively {
+            return Err(untrusted(format!("{what}: signing key not in account key history")));
+        }
         let refresh = self.refresh_key().await;
+        if matches!(refresh, Refresh::Rotated | Refresh::Unchanged) {
+            *refreshed_conclusively = true;
+        }
         if let Some(owner) = self.own_signer(s, what).await? {
             return Ok(owner);
         }
@@ -785,25 +855,44 @@ impl PersonalAuth {
         log: &str,
         mut bound: PersonalVersions,
         observer: &impl LogObserver,
-        unsaved_seq: Option<i64>,
+        mut unsaved_seq: Option<i64>,
     ) -> Result<bool, Error> {
         // One kept unsaved on this log goes with it; on another, it is
-        // superseded once this one is confirmed.
+        // superseded once this one is confirmed — if no prior log id was
+        // persisted yet, signing already began on that earlier unsaved log, so
+        // the replacement log starts signed from seq 1.
         let unsaved = held.unsaved_bindings.get(app).cloned();
-        if let Some((l, seq)) = &unsaved
-            && l == log
-        {
-            bound.mark_log_signed_at(app, Some(log), *seq);
+        match &unsaved {
+            Some((l, seq)) if l == log => {
+                bound.mark_log_signed_at(app, Some(log), *seq);
+            }
+            Some(_) => {
+                if !held.data.signed_log_ids.contains_key(app) {
+                    bound.mark_log_signed_at(app, Some(log), 1);
+                    if unsaved_seq.is_some() {
+                        unsaved_seq = Some(1);
+                    }
+                }
+            }
+            None => {
+                if held.signing_started_on_other_log(app, log) {
+                    bound.mark_log_signed_at(app, Some(log), 1);
+                    if unsaved_seq.is_some() {
+                        unsaved_seq = Some(1);
+                    }
+                }
+            }
         }
         let keep_unsaved = |held: &mut VersionState| {
-            if let Some(seq) = unsaved_seq
-                && matches!(observer.confirm(log), Ok(true))
-            {
-                let seq = match held.unsaved_bindings.get(app) {
-                    Some((l, s)) if l == log => seq.min(*s),
-                    _ => seq,
-                };
-                held.unsaved_bindings.insert(app.to_string(), (log.to_string(), seq));
+            if let Some(seq) = unsaved_seq {
+                held.note_signing_started(app, log);
+                if matches!(observer.confirm(log), Ok(true)) {
+                    let seq = match held.unsaved_bindings.get(app) {
+                        Some((l, s)) if l == log => seq.min(*s),
+                        _ => seq,
+                    };
+                    held.unsaved_bindings.insert(app.to_string(), (log.to_string(), seq));
+                }
             }
         };
         if bound != held.data || held.dirty {
@@ -817,10 +906,16 @@ impl PersonalAuth {
             match observer.confirm(log) {
                 Ok(true) => {}
                 Ok(false) => {
+                    if unsaved_seq.is_some() {
+                        held.note_signing_started(app, log);
+                    }
                     Self::flush(keeper, held).await?;
                     return Ok(false);
                 }
                 Err(e) => {
+                    if unsaved_seq.is_some() {
+                        held.note_signing_started(app, log);
+                    }
                     let _ = Self::flush(keeper, held).await;
                     return Err(e);
                 }
@@ -836,18 +931,30 @@ impl PersonalAuth {
                     held.dirty = false;
                 }
                 Ok(false) => {
+                    if unsaved_seq.is_some() {
+                        held.note_signing_started(app, log);
+                    }
                     Self::flush(keeper, held).await?;
                     return Ok(false);
                 }
                 Err(e) => {
+                    if unsaved_seq.is_some() {
+                        held.note_signing_started(app, log);
+                    }
                     let _ = Self::flush(keeper, held).await;
                     return Err(e);
                 }
             }
         } else if !observer.confirm(log)? {
+            if unsaved_seq.is_some() {
+                held.note_signing_started(app, log);
+            }
             return Ok(false);
         }
         held.unsaved_bindings.remove(app);
+        if held.data.signed_log_ids.contains_key(app) {
+            held.signing_started.remove(app);
+        }
         held.recorded_log_ids.insert(app.to_string(), log.to_string());
         Ok(true)
     }

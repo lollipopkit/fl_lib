@@ -9,13 +9,12 @@ impl<S: Store> SyncClient<S> {
         const MAX_CACHE_FLUSH_RETRIES: usize = 4;
         // Refused before anything is flushed, published or signed for it.
         appendable(key, body.len())?;
-        let (auth_gen, auth) = self.personal_auth_snapshot();
+        let (session, auth_gen, auth) = self.capture_session_and_auth()?;
         let Some(auth) = auth else {
-            let bound = Some((self.call_session()?, auth_gen, false));
+            let bound = Some((session, auth_gen, false));
             return self.append_signed_bytes(bound, key, bytes::Bytes::from(body), None).await;
         };
         // Each attempt, retries too, goes under the session and auth it began with.
-        let session = self.call_session()?;
         self.receipts_for(auth_gen, session);
         let bound = Some((session, auth_gen, true));
         let body = bytes::Bytes::from(body);
@@ -187,8 +186,8 @@ impl<S: Store> SyncClient<S> {
 
     /// [append], signed by its writer ([sig], no version).
     pub async fn append_signed(&self, key: &str, body: Vec<u8>, sig: Option<&WriteSig>) -> Result<Appended, Error> {
-        let (auth_gen, _) = self.personal_auth_snapshot();
-        let bound = Some((self.call_session()?, auth_gen, false));
+        let (session, auth_gen, _) = self.capture_session_and_auth()?;
+        let bound = Some((session, auth_gen, false));
         self.append_signed_bytes(bound, key, bytes::Bytes::from(body), sig).await
     }
 
@@ -223,8 +222,12 @@ impl<S: Store> SyncClient<S> {
         self.read_log_checked(after, log, limit).await.map(|(read, _)| read)
     }
 
-    /// Like [`Self::read_log`], also answering whether personal auth verified
-    /// this read's batch signatures.
+    /// Like [`Self::read_log`], also answering whether personal auth was
+    /// attached and checked this page (not that every batch signature was
+    /// verified: the flag is also `true` for pages containing accepted unsigned
+    /// legacy batches below the signing floor, and `false` for 410 compaction
+    /// hints; callers must inspect each [`Batch::signed`], as `LkcLog::read`
+    /// does).
     pub async fn read_log_checked(&self, after: i64, log: Option<&str>, limit: Option<u32>) -> Result<(LogRead, bool), Error> {
         let mut query = format!("after={after}");
         if let Some(log) = log {
@@ -236,9 +239,8 @@ impl<S: Store> SyncClient<S> {
         if let Some(limit) = limit {
             query.push_str(&format!("&limit={limit}"));
         }
-        let (generation, auth) = self.personal_auth_snapshot();
         // Sent, and answered, under the session and auth it began with.
-        let session = self.call_session()?;
+        let (session, generation, auth) = self.capture_session_and_auth()?;
         if auth.is_some() {
             self.receipts_for(generation, session);
         }
@@ -310,6 +312,114 @@ impl<S: Store> SyncClient<S> {
             self.ensure_unsigned_unchanged(session, generation)?;
         }
         Ok((LogRead::Page { log: page.log, batches, head: page.head, snapshot_seq: page.snapshot_seq, more: page.more }, auth.is_some()))
+    }
+
+    /// Recovery-mode variant of [`Self::read_log_checked`]: keeps wire sequence
+    /// continuity strict (`seq == expected`), classifies per-batch decoding,
+    /// digest, or signature failures as [`RecoveryBatch::Rejected`], and
+    /// updates personal signing watermarks only from verified signed batches.
+    pub async fn read_log_recovering(&self, after: i64, log: Option<&str>, limit: Option<u32>) -> Result<(RecoveryLogRead, bool), Error> {
+        let mut query = format!("after={after}");
+        if let Some(log) = log {
+            if !valid_log_id(log) {
+                return Err(Error::new(Kind::Invalid, "not a log id"));
+            }
+            query.push_str(&format!("&log={log}"));
+        }
+        if let Some(limit) = limit {
+            query.push_str(&format!("&limit={limit}"));
+        }
+        let (session, generation, auth) = self.capture_session_and_auth()?;
+        if auth.is_some() {
+            self.receipts_for(generation, session);
+        }
+        let ticket = auth.as_ref().map_or(0, |_| self.observation_ticket(generation));
+        let bound = Some((session, generation, auth.is_some()));
+        let response = self.send_for(bound, Method::GET, &format!("{}/log?{query}", self.app_path()?), |r| r).await?;
+        if response.status() == StatusCode::GONE {
+            let compacted_log = header_non_empty(&response, "sync-log");
+            if compacted_log.as_deref().is_some_and(|l| !valid_log_id(l)) {
+                return Err(Error::new(Kind::Invalid, "a 410 with a malformed Sync-Log"));
+            }
+            let snapshot_seq = header_non_empty(&response, "sync-snapshot-seq")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|seq| *seq >= 0)
+                .ok_or_else(|| Error::new(Kind::Invalid, "a 410 without a valid Sync-Snapshot-Seq"))?;
+            if auth.is_some() {
+                self.ensure_personal_gen(generation)?;
+                self.same_session(session)?;
+            } else {
+                self.ensure_unsigned_unchanged(session, generation)?;
+            }
+            return Ok((RecoveryLogRead::Compacted { log: compacted_log, snapshot_seq }, false));
+        }
+        let mut page: WirePage = self.json_within(response, MAX_LOG_PAGE).await?;
+        page.log = answered_log(page.log)?;
+        let mut batches = Vec::with_capacity(page.batches.len());
+        for b in page.batches {
+            let expected = i64::try_from(batches.len())
+                .ok()
+                .and_then(|n| after.checked_add(1)?.checked_add(n))
+                .ok_or_else(|| Error::new(Kind::Invalid, "batch sequence overflow"))?;
+            if b.seq != expected {
+                return Err(Error::new(Kind::Invalid, format!("batch {} where {expected} was due", b.seq)));
+            }
+            let body = match BASE64.decode(&b.body) {
+                Ok(body) => body,
+                Err(e) => {
+                    batches.push(RecoveryBatch::Rejected { seq: b.seq, reason: format!("batch {}: {e}", b.seq) });
+                    continue;
+                }
+            };
+            if blake3::hash(&body).to_hex().as_str() != b.digest {
+                batches.push(RecoveryBatch::Rejected { seq: b.seq, reason: format!("batch {}: digest mismatch", b.seq) });
+                continue;
+            }
+            batches.push(RecoveryBatch::Valid(Batch {
+                seq: b.seq,
+                body,
+                epoch: b.epoch,
+                idempotency_key: b.idempotency_key,
+                signed: b.signed,
+            }));
+        }
+        let batches = if let Some(auth) = &auth {
+            self.ensure_personal_gen(generation)?;
+            self.same_session(session)?;
+            let (classified, bound_ok) = auth
+                .verify_batches_recovering_observed(&self.app, page.log.as_deref(), batches, &self.observer_at_for(generation, ticket, session))
+                .await?;
+            self.ensure_personal_gen(generation)?;
+            self.same_session(session)?;
+            let has_accepted = classified.is_empty() || classified.iter().any(|b| matches!(b, RecoveryBatch::Valid(_)));
+            if has_accepted {
+                if !bound_ok || !auth.ordered_observation(|| self.retain_log_commits_for(generation, session, page.log.as_deref(), ticket)).await? {
+                    return Err(superseded_log());
+                }
+                let _ = auth.flush_pending_versions(&self.app, &self.observer_for(generation, session)).await;
+                self.ensure_personal_gen(generation)?;
+                self.same_session(session)?;
+                if !auth.ordered_observation(|| self.retain_log_commits_for(generation, session, page.log.as_deref(), ticket)).await? {
+                    return Err(superseded_log());
+                }
+            } else if !bound_ok {
+                return Err(superseded_log());
+            }
+            classified
+        } else {
+            self.ensure_unsigned_unchanged(session, generation)?;
+            batches
+        };
+        Ok((
+            RecoveryLogRead::Page {
+                log: page.log,
+                batches,
+                head: page.head,
+                snapshot_seq: page.snapshot_seq,
+                more: page.more,
+            },
+            auth.is_some(),
+        ))
     }
 }
 

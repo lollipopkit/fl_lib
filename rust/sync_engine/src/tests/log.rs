@@ -791,11 +791,18 @@ async fn compact_supersedes_full_multi_page_unreadable_log() {
         "local cursor must not advance when superseding snapshot fails"
     );
 
-    // Retry succeeds and lands the superseding snapshot covering the final page (seq 4).
+    // Retry succeeds, unlocks the full log with a snapshot at seq 4, publishes
+    // local edits (`keep`) as batch 5 so existing readers don't miss them, and
+    // lands a fresh snapshot covering seq 5.
     fresh_log.compact().await.unwrap();
     let (snap_seq, _) = log.lock().snapshot.clone().expect("superseding snapshot written");
-    assert_eq!(snap_seq, 4, "snapshot must cover the final page's head");
-    assert_eq!(fresh.host.lock().state.get("log.cursor").map(String::as_str), Some("4"));
+    assert_eq!(snap_seq, 5, "snapshot must cover the unlocked log plus published local edits");
+    assert_eq!(fresh.host.lock().state.get("log.cursor").map(String::as_str), Some("5"));
+
+    // An existing reader at seq 4 pulling BEFORE `drop_covered()` receives
+    // `keep` from batch 5 rather than missing it.
+    old_log.sync().await.unwrap();
+    assert_eq!(old_device.host.value("k", "keep"), Some(json!("v5")));
 
     // Joining device reads the superseding snapshot cleanly: the rejected
     // unbound blob batch (`big`) is NOT accepted, while valid batches committed
@@ -1914,4 +1921,651 @@ async fn superseding_review_hardening_key_fp_flush_alternating_log_and_local_edi
     let reader7 = Device::new("pw");
     reader7.log(&log7, &file7).await.sync().await.unwrap();
     assert_eq!(reader7.host.value("future_col", "p1"), Some(json!("passed-v2")));
+}
+
+#[tokio::test]
+async fn superseding_compact_publishes_local_edits_for_existing_readers_before_drop_covered() {
+    struct SignedStrictWrapper {
+        inner: Arc<MemLog>,
+    }
+    impl BlobStore for SignedStrictWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SignedStrictWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    // Existing legacy device writes seq 1 (unbound unsigned blob + inline edit)
+    // and sits at cursor = 1.
+    let existing_reader = Device::new("pw");
+    existing_reader.host.edit("k", "big", Some(json!({ "blob": "x".repeat(70 << 10) })));
+    existing_reader.host.edit("k", "seed", Some(json!("from-seq-1")));
+    let existing_log = existing_reader.log(&log, &file).await;
+    existing_log.sync().await.unwrap();
+    assert_eq!(existing_reader.host.lock().state.get("log.cursor").map(String::as_str), Some("1"));
+
+    // Signing compactor hits Untrusted on seq 1's unbound blob, runs compact()
+    // with its own local unsent edit (`compactor_edit`).
+    let compactor = Device::new("pw");
+    compactor.host.edit("k", "compactor_edit", Some(json!("visible-to-seq1-reader")));
+    let compactor_log = LogSync::new(
+        compactor.host.clone(),
+        Arc::new(SignedStrictWrapper { inner: log.clone() }),
+        compactor.key(&file).await.unwrap(),
+    );
+    compactor_log.compact().await.unwrap();
+
+    // BEFORE `drop_covered()`, the existing reader at seq 1 pulls batch 2 and
+    // MUST receive `compactor_edit` (not an empty batch that hides edits only
+    // in the snapshot).
+    existing_log.pull().await.unwrap();
+    assert_eq!(
+        existing_reader.host.value("k", "compactor_edit"),
+        Some(json!("visible-to-seq1-reader")),
+        "existing reader pulling before drop_covered() must receive compactor's edits via real batch"
+    );
+}
+
+#[tokio::test]
+async fn rejected_snapshot_does_not_forge_verified_coverage_head_without_batch_confirmation() {
+    use crate::log::{RecoveryPage, SnapshotRecovery};
+
+    struct ForgedRejectedSnapshotTransport {
+        snapshot_seq: i64,
+    }
+    impl BlobStore for ForgedRejectedSnapshotTransport {
+        async fn put_blob(&self, _: String, _: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        async fn get_blob(&self, _: String) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        async fn blobs(&self, _: String) -> Result<Vec<Listed>> {
+            Ok(Vec::new())
+        }
+        async fn delete_blob(&self, _: String) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl LogTransport for ForgedRejectedSnapshotTransport {
+        async fn append(&self, _: String, _: Vec<u8>) -> Result<Appended> {
+            // Appends seq 2, while the forged rejected snapshot claims seq 10
+            // and subsequent read_recovering returns no batches.
+            Ok(Appended { log: "log-1".into(), seq: 2, compact: false })
+        }
+        async fn read(&self, _: i64, _: Option<String>) -> Result<Page> {
+            Err(Error::Untrusted("forged snapshot".into()))
+        }
+        async fn read_recovering(&self, after: i64, _: Option<String>) -> Result<RecoveryPage> {
+            if after == 0 {
+                Ok(RecoveryPage::Compacted { log: Some("log-1".into()) })
+            } else {
+                Ok(RecoveryPage::Batches { log: Some("log-1".into()), batches: vec![], more: false })
+            }
+        }
+        async fn put_snapshot(&self, _: String, _: i64, _: Vec<u8>) -> Result<bool> {
+            panic!("must never land snapshot when rejected snapshot head is unconfirmed");
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            Err(Error::Untrusted("forged snapshot".into()))
+        }
+        async fn snapshot_recovering(&self) -> Result<SnapshotRecovery> {
+            Ok(SnapshotRecovery::Rejected {
+                log: "log-1".into(),
+                seq: self.snapshot_seq,
+                reason: "server stripped signature".into(),
+            })
+        }
+    }
+
+    let file = Arc::new(MemKeyFile::default());
+    let dev = Device::new("pw");
+    let sync = LogSync::new(
+        dev.host.clone(),
+        Arc::new(ForgedRejectedSnapshotTransport { snapshot_seq: 10 }),
+        dev.key(&file).await.unwrap(),
+    );
+    let err = sync.compact().await.unwrap_err();
+    assert!(matches!(err, Error::Untrusted(_)), "unconfirmed rejected snapshot must fail Untrusted, got {err:?}");
+    assert_eq!(dev.host.lock().state.get("log.cursor"), None);
+}
+
+#[tokio::test]
+async fn post_unlock_push_with_concurrent_gap_pulls_and_updates_snapshot() {
+    struct GapOnPostUnlockWrapper {
+        inner: Arc<MemLog>,
+        peer_batch: Mutex<Option<Vec<u8>>>,
+        unlocked: AtomicBool,
+    }
+    impl BlobStore for GapOnPostUnlockWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for GapOnPostUnlockWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.append_with_blobs(key, body, Vec::new()).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            // After the unlock snapshot lands, inject a concurrent peer batch at H+1
+            // right before our post-unlock push so our batch lands at H+2 (leaving CURSOR == H).
+            let peer_body = if self.unlocked.load(Ordering::SeqCst) {
+                self.peer_batch.lock().unwrap().take()
+            } else {
+                None
+            };
+            if let Some(peer_body) = peer_body {
+                let _ = self.inner.append("peer-concurrent-gap".into(), peer_body).await?;
+            }
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            let ok = self.inner.put_snapshot(log, seq, body).await?;
+            if ok {
+                self.unlocked.store(true, Ordering::SeqCst);
+            }
+            Ok(ok)
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    // Full after 2 live batches so superseding push hits LogFull at H = 2, and
+    // once snapshot@2 unlocks the log, both peer@3 (H+1) and compactor@4 (H+2)
+    // fit without triggering compaction inside `append_pending`.
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().full_after = Some(2);
+    let legacy = Device::new("pw");
+    legacy.host.edit("k", "big", Some(json!({ "blob": "g".repeat(70 << 10) })));
+    let legacy_log = legacy.log(&log, &file).await;
+    legacy_log.sync().await.unwrap();
+    legacy.host.edit("k", "seed2", Some(json!("at-seq-2")));
+    legacy_log.sync().await.unwrap();
+    assert_eq!(log.lock().batches.len(), 2);
+
+    let key = legacy.key(&file).await.unwrap();
+    let peer_h = Hlc { ms: now_ms() as u64 + 1000, counter: 0, device: 777 };
+    let peer_op = Op { c: "k".into(), id: "peer_edit".into(), h: peer_h, d: Some(json!("from-peer-gap")) };
+    let peer_body = key.seal(&crate::engine::encode(&[peer_op], Default::default()).unwrap()).unwrap();
+
+    let compactor = Device::new("pw");
+    compactor.host.edit("k", "local", Some(json!("r1")));
+    let wrapper = Arc::new(GapOnPostUnlockWrapper {
+        inner: log.clone(),
+        peer_batch: Mutex::new(Some(peer_body)),
+        unlocked: AtomicBool::new(false),
+    });
+    let compactor_log = LogSync::new(compactor.host.clone(), wrapper, compactor.key(&file).await.unwrap());
+    compactor_log.compact().await.unwrap();
+
+    // H was 2, peer landed at 3 (H+1), compactor's batch landed at 4 (H+2).
+    // finish_after_confirmed_target must have pulled 3..4 and written snapshot@4.
+    assert_eq!(log.lock().batches.len(), 4);
+    assert_eq!(log.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(4));
+    assert_eq!(compactor.host.value("k", "peer_edit"), Some(json!("from-peer-gap")));
+    assert_eq!(compactor.host.lock().state.get("log.cursor").map(String::as_str), Some("4"));
+
+    log.drop_covered();
+    let reader = Device::new("pw");
+    reader.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(reader.host.value("k", "peer_edit"), Some(json!("from-peer-gap")));
+    assert_eq!(reader.host.value("k", "local"), Some(json!("r1")));
+}
+
+#[tokio::test]
+async fn reused_unconfirmed_target_with_new_local_edit_publishes_edit_as_batch() {
+    struct FailFirstSnapshotWrapper {
+        inner: Arc<MemLog>,
+        fail_snapshot_once: AtomicBool,
+    }
+    impl BlobStore for FailFirstSnapshotWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for FailFirstSnapshotWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            if self.fail_snapshot_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient snapshot put failure".into()));
+            }
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    // 1. With a new local edit R2 before retrying an unconfirmed target, R2
+    //    must be published as a real batch (not hidden only in the snapshot).
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let existing = Device::new("pw");
+    existing.host.edit("k", "big", Some(json!({ "blob": "u".repeat(70 << 10) })));
+    let existing_log = existing.log(&log, &file).await;
+    existing_log.sync().await.unwrap();
+
+    let compactor = Device::new("pw");
+    compactor.host.edit("k", "r1", Some(json!("v1")));
+    let wrapper = Arc::new(FailFirstSnapshotWrapper {
+        inner: log.clone(),
+        fail_snapshot_once: AtomicBool::new(true),
+    });
+    let compactor_log = LogSync::new(compactor.host.clone(), wrapper, compactor.key(&file).await.unwrap());
+    assert!(matches!(compactor_log.compact().await, Err(Error::Remote(_))));
+    assert_eq!(log.lock().batches.len(), 2);
+
+    compactor.host.edit("k", "r2", Some(json!("v2")));
+    compactor_log.compact().await.unwrap();
+    assert_eq!(log.lock().batches.len(), 3, "R2 must be published as batch 3");
+    assert_eq!(log.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(3));
+
+    existing_log.pull().await.unwrap();
+    assert_eq!(existing.host.value("k", "r1"), Some(json!("v1")));
+    assert_eq!(existing.host.value("k", "r2"), Some(json!("v2")));
+
+    // 2. Without any new local edit before retry, reusing the unconfirmed
+    //    target produces 0 extra appends.
+    let (log2, file2) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let existing2 = Device::new("pw");
+    existing2.host.edit("k", "big", Some(json!({ "blob": "u".repeat(70 << 10) })));
+    existing2.log(&log2, &file2).await.sync().await.unwrap();
+
+    let compactor2 = Device::new("pw");
+    compactor2.host.edit("k", "r1", Some(json!("v1")));
+    let wrapper2 = Arc::new(FailFirstSnapshotWrapper {
+        inner: log2.clone(),
+        fail_snapshot_once: AtomicBool::new(true),
+    });
+    let compactor_log2 = LogSync::new(compactor2.host.clone(), wrapper2, compactor2.key(&file2).await.unwrap());
+    assert!(matches!(compactor_log2.compact().await, Err(Error::Remote(_))));
+    assert_eq!(log2.lock().batches.len(), 2);
+
+    compactor_log2.compact().await.unwrap();
+    assert_eq!(log2.lock().batches.len(), 2, "no extra append when no new local edit occurred");
+    assert_eq!(log2.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(2));
+}
+
+#[tokio::test]
+async fn rotate_retry_with_needs_post_unlock_push_publishes_pending_batch() {
+    struct FailFirstPostUnlockAppendWrapper {
+        inner: Arc<MemLog>,
+        unlocked: AtomicBool,
+        fail_post_unlock_once: AtomicBool,
+    }
+    impl BlobStore for FailFirstPostUnlockAppendWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for FailFirstPostUnlockAppendWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.append_with_blobs(key, body, Vec::new()).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            if self.unlocked.load(Ordering::SeqCst) && self.fail_post_unlock_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient post-unlock append failure".into()));
+            }
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            let ok = self.inner.put_snapshot(log, seq, body).await?;
+            if ok {
+                self.unlocked.store(true, Ordering::SeqCst);
+            }
+            Ok(ok)
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().full_after = Some(1);
+    let existing = Device::new("pw");
+    existing.host.edit("k", "big", Some(json!({ "blob": "r".repeat(70 << 10) })));
+    let existing_log = existing.log(&log, &file).await;
+    existing_log.sync().await.unwrap();
+    assert_eq!(existing.host.lock().state.get("log.cursor").map(String::as_str), Some("1"));
+
+    let rotator = Device::new("pw");
+    rotator.host.edit("k", "rot_edit", Some(json!("must-be-batch")));
+    let key = rotator.key(&file).await.unwrap();
+    let wrapper = Arc::new(FailFirstPostUnlockAppendWrapper {
+        inner: log.clone(),
+        unlocked: AtomicBool::new(false),
+        fail_post_unlock_once: AtomicBool::new(true),
+    });
+    let rotator_log = LogSync::new(rotator.host.clone(), wrapper, key.clone());
+
+    // Attempt 1 rotates to K2, unlocks the full log with snapshot@1, persists
+    // CURSOR=1, then fails during finish_after_confirmed_target's push().
+    let key_ref = key.clone();
+    assert!(matches!(
+        rotator_log.rotate(async move { key_ref.rotate().await }).await,
+        Err(Error::Remote(_))
+    ));
+    assert_eq!(rotator.host.lock().state.get("log.cursor").map(String::as_str), Some("1"));
+    assert_eq!(log.lock().batches.len(), 1);
+
+    // Attempt 2 (`new_rotation == false`, `superseded == None`) must run
+    // `finish_after_confirmed_target` to publish `rot_edit` as batch 2 instead
+    // of dropping it and appending an empty batch.
+    rotator_log.rotate(async { Ok(()) }).await.unwrap();
+    assert_eq!(log.lock().batches.len(), 2, "must publish pending batch without extra empty batch");
+    assert_eq!(log.lock().snapshot.as_ref().map(|(seq, _)| *seq), Some(2));
+
+    // Existing reader (refreshing to K2 before drop_covered) pulls batch 2 and receives rot_edit.
+    let reader_k2 = existing.log(&log, &file).await;
+    reader_k2.pull().await.unwrap();
+    assert_eq!(existing.host.value("k", "rot_edit"), Some(json!("must-be-batch")));
+}
+
+#[tokio::test]
+async fn recreated_remote_log_triggers_full_superseding_join() {
+    struct SignedStrictWrapper {
+        inner: Arc<MemLog>,
+    }
+    impl BlobStore for SignedStrictWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SignedStrictWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.inner.append(key, body).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    // Compactor joins log-1 cleanly with `old_local`, persisting LOG=log-1 and JOINED=log-1.
+    let compactor = Device::new("pw");
+    compactor.host.edit("k", "old_local", Some(json!("must-rejoin-log-2")));
+    compactor.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(compactor.host.lock().state.get("log.log").map(String::as_str), Some("log-1"));
+    assert_eq!(compactor.host.lock().state.get("log.joined").map(String::as_str), Some("log-1"));
+
+    // Remote log is recreated as log-2, where a legacy device writes an unbound
+    // unsigned blob at seq 1.
+    {
+        let mut s = log.lock();
+        s.log = "log-2".into();
+        s.batches.clear();
+        s.dropped = 0;
+        s.snapshot = None;
+    }
+    let reader = Device::new("pw");
+    reader.host.edit("k", "big", Some(json!({ "blob": "b".repeat(70 << 10) })));
+    let reader_log = reader.log(&log, &file).await;
+    reader_log.sync().await.unwrap();
+    assert_eq!(reader.host.lock().state.get("log.log").map(String::as_str), Some("log-2"));
+    assert_eq!(reader.host.lock().state.get("log.cursor").map(String::as_str), Some("1"));
+
+    // Compactor hits Untrusted on log-2@1, recovers covered_through = ("log-2", 1),
+    // and must prioritize covered_through over persisted LOG/JOINED ("log-1") so
+    // it runs a full superseding join and publishes `old_local` as batch 2.
+    let compactor_strict = LogSync::new(
+        compactor.host.clone(),
+        Arc::new(SignedStrictWrapper { inner: log.clone() }),
+        compactor.key(&file).await.unwrap(),
+    );
+    compactor_strict.compact().await.unwrap();
+    assert_eq!(compactor.host.lock().state.get("log.log").map(String::as_str), Some("log-2"));
+    assert_eq!(compactor.host.lock().state.get("log.joined").map(String::as_str), Some("log-2"));
+
+    // Existing reader on log-2@1 pulling before drop_covered() receives `old_local`.
+    reader_log.pull().await.unwrap();
+    assert_eq!(reader.host.value("k", "old_local"), Some(json!("must-rejoin-log-2")));
+}
+
+#[tokio::test]
+async fn replaying_empty_superseding_append_publishes_new_local_edit() {
+    struct SignedStrictWrapper {
+        inner: Arc<MemLog>,
+        fail_first_append_without_commit: AtomicBool,
+    }
+    impl BlobStore for SignedStrictWrapper {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.inner.put_blob(name, body).await
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            self.inner.get_blob(name).await
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            let Some(body) = self.inner.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            match retained {
+                None => Err(Error::Untrusted(format!("{name}: server stripped signature"))),
+                Some(b) if !b.holds(&body) => Err(Error::Untrusted(format!("{name}: mismatch"))),
+                Some(_) => Ok(Some((body, false))),
+            }
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            self.inner.blobs(prefix).await
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.inner.delete_blob(name).await
+        }
+    }
+    impl LogTransport for SignedStrictWrapper {
+        async fn append(&self, key: String, body: Vec<u8>) -> Result<Appended> {
+            self.append_with_blobs(key, body, Vec::new()).await
+        }
+        async fn append_with_blobs(&self, key: String, body: Vec<u8>, blobs: Vec<String>) -> Result<Appended> {
+            if self.fail_first_append_without_commit.swap(false, Ordering::SeqCst) {
+                return Err(Error::Remote("transient append error before commit".into()));
+            }
+            self.inner.append_with_blobs(key, body, blobs).await
+        }
+        async fn read(&self, after: i64, log: Option<String>) -> Result<Page> {
+            self.inner.read(after, log).await
+        }
+        async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
+            self.inner.put_snapshot(log, seq, body).await
+        }
+        async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
+            self.inner.snapshot().await
+        }
+    }
+
+    // 1. Replay succeeds (`Ok(appended)`): must fall through and publish a new
+    //    local edit added before retry instead of early-returning.
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let existing = Device::new("pw");
+    existing.host.edit("k", "big", Some(json!({ "blob": "m".repeat(70 << 10) })));
+    let existing_log = existing.log(&log, &file).await;
+    existing_log.sync().await.unwrap();
+
+    let compactor = Device::new("pw");
+    let wrapper = Arc::new(SignedStrictWrapper {
+        inner: log.clone(),
+        fail_first_append_without_commit: AtomicBool::new(false),
+    });
+    let compactor_log = LogSync::new(compactor.host.clone(), wrapper, compactor.key(&file).await.unwrap());
+    log.lose_answer.store(true, Ordering::SeqCst);
+    assert!(matches!(compactor_log.compact().await, Err(Error::Remote(_))));
+
+    compactor.host.edit("k", "late_edit", Some(json!("after-empty-pending")));
+    compactor_log.compact().await.unwrap();
+    existing_log.pull().await.unwrap();
+    assert_eq!(existing.host.value("k", "late_edit"), Some(json!("after-empty-pending")));
+
+    // 2. Replay hits `Error::LogFull`: must detect the new local edit and set
+    //    `had_unsent_records = true` so post-unlock push publishes it as a batch.
+    let (log2, file2) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let existing2 = Device::new("pw");
+    existing2.host.edit("k", "big", Some(json!({ "blob": "n".repeat(70 << 10) })));
+    let existing_log2 = existing2.log(&log2, &file2).await;
+    existing_log2.sync().await.unwrap();
+
+    let compactor2 = Device::new("pw");
+    let wrapper2 = Arc::new(SignedStrictWrapper {
+        inner: log2.clone(),
+        fail_first_append_without_commit: AtomicBool::new(true),
+    });
+    let compactor_log2 = LogSync::new(compactor2.host.clone(), wrapper2, compactor2.key(&file2).await.unwrap());
+    assert!(matches!(compactor_log2.compact().await, Err(Error::Remote(_))));
+
+    compactor2.host.edit("k", "late_full", Some(json!("published-after-unlock")));
+    log2.lock().full_after = Some(1);
+    compactor_log2.compact().await.unwrap();
+    existing_log2.pull().await.unwrap();
+    assert_eq!(existing2.host.value("k", "late_full"), Some(json!("published-after-unlock")));
 }

@@ -14,7 +14,7 @@ tokio::task_local! {
 pub(super) struct SentUnder(pub(super) u64);
 
 impl<S: Store> SyncClient<S> {
-    fn effective_pin(&self) -> Result<Option<u64>, Error> {
+    pub(super) fn effective_pin(&self) -> Result<Option<u64>, Error> {
         let task_pin = PINNED_SESSION.try_with(|s| *s).ok().flatten();
         match (self.pinned_session, task_pin) {
             (Some(client_pin), Some(p)) if client_pin != p => Err(Error::new(Kind::SignedOut, "session changed during request")),

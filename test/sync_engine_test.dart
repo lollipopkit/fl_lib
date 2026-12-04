@@ -361,10 +361,29 @@ void main() {
     final releaseWrite = Completer<void>();
     final inner = FilesKeyFile(folder, 'folder');
     final slowFile = _BlockingKeyFile(inner, writeStarted, releaseWrite);
+    addTearDown(() {
+      if (!releaseWrite.isCompleted) releaseWrite.complete();
+      SyncKeyring.debugOnStoreSecretKeyEnter = null;
+    });
 
     // Start ofFiles which generates staged key A and writes remotely.
     final opening = SyncKeyring.ofFiles(slowFile);
-    await writeStarted.future;
+    final openingExitedEarly = Completer<Object>();
+    unawaited(
+      opening.then(
+        (_) {
+          if (!openingExitedEarly.isCompleted) openingExitedEarly.complete('resolved before write started');
+        },
+        onError: (Object e, StackTrace _) {
+          if (!openingExitedEarly.isCompleted) openingExitedEarly.complete(e);
+        },
+      ),
+    );
+    final openEarly = await Future.any<Object?>([
+      writeStarted.future.then((_) => null),
+      openingExitedEarly.future,
+    ]).timeout(const Duration(seconds: 5));
+    expect(openEarly, isNull, reason: 'ofFiles exited before write started: $openEarly');
 
     // Concurrently attempt to import conflicting secret key B while write is in flight.
     // Wait until the import has entered SyncKeyring (or detect early exit) before releasing.
@@ -372,10 +391,6 @@ void main() {
     SyncKeyring.debugOnStoreSecretKeyEnter = () {
       if (!importEntered.isCompleted) importEntered.complete();
     };
-    addTearDown(() {
-      if (!releaseWrite.isCompleted) releaseWrite.complete();
-      SyncKeyring.debugOnStoreSecretKeyEnter = null;
-    });
     final keyB = SyncKeyring.generateSecretKey();
     final importFuture = _storeOverHeld(keyB);
     final importExitedEarly = Completer<Object>();

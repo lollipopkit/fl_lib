@@ -131,10 +131,27 @@ abstract final class SyncKeyring {
   /// they exist: that one checks and writes with none between.
   static Future<void> _slotLock = Future.value();
 
-  /// An import made before the keys exist, until it is in: every call to the
-  /// keys waits for it ([_said]), so none made meanwhile reads a slot before
-  /// it is written.
-  static Future<void>? _importing;
+  /// An import or pre-init slot mutation made before the keys exist, until it
+  /// is in: every call to the keys waits for it ([_said]), so none made
+  /// meanwhile reads a slot before it is written.
+  static int _importingCount = 0;
+  static Completer<void>? _importingDone;
+  static Future<void>? get _importing => _importingDone?.future;
+
+  static Future<T> _withImportingBarrier<T>(Future<T> Function() f) async {
+    _importingCount++;
+    _importingDone ??= Completer<void>();
+    try {
+      return await f();
+    } finally {
+      _importingCount--;
+      if (_importingCount == 0) {
+        final done = _importingDone;
+        _importingDone = null;
+        done?.complete();
+      }
+    }
+  }
 
   static Future<T> _withSlotLock<T>(Future<T> Function() f) {
     final run = _slotLock.then((_) => f());
@@ -160,25 +177,133 @@ abstract final class SyncKeyring {
       throw ArgumentError('Invalid sync secret key', 'key');
     }
     final shown = replacing == null || replacing.trim().isEmpty ? null : (normalizeSecretKey(replacing) ?? replacing.trim());
+    return withSecretKeyLock(() => _storeSecretKeyUnlocked(canonical, shown));
+  }
+
+  /// Like [storeSecretKey], running [prepare] under [withSecretKeyLock] after
+  /// validating [key] and checking [replacing] against the currently held key,
+  /// before persisting [key].
+  static Future<void> storeSecretKeyAfter(
+    String key, {
+    required String? replacing,
+    required Future<void> Function(String canonical) prepare,
+  }) async {
+    final canonical = normalizeSecretKey(key);
+    if (canonical == null) {
+      throw ArgumentError('Invalid sync secret key', 'key');
+    }
+    final shown = replacing == null || replacing.trim().isEmpty ? null : (normalizeSecretKey(replacing) ?? replacing.trim());
     return withSecretKeyLock(() async {
-      debugOnStoreSecretKeyEnter?.call();
+      _checkHeld(await _heldSecretKey(), canonical, shown);
+      await prepare(canonical);
+      await _storeSecretKeyUnlocked(canonical, shown);
+    });
+  }
+
+  static Future<void> _storeSecretKeyUnlocked(String canonical, String? shown) async {
+    debugOnStoreSecretKeyEnter?.call();
+    if (ready) {
+      // Checked as it is written, under the lock of every write of the slots.
+      await _said(() => _ring.storeSecretKey(key: canonical, replacing: shown));
+      return;
+    }
+    // No keys here yet ([init] not called): checked against the slots as
+    // they are when written, none of the keys' reads or writes between
+    // (an [init] meanwhile makes them, and they wait).
+    var delegateToRing = false;
+    await _withImportingBarrier(() => _withSlotLock(() async {
       if (ready) {
-        // Checked as it is written, under the lock of every write of the slots.
-        await _said(() => _ring.storeSecretKey(key: canonical, replacing: shown));
+        delegateToRing = true;
         return;
       }
-      // No keys here yet ([init] not called): checked against the slots as
-      // they are when written, none of the keys' reads or writes between
-      // (an [init] meanwhile makes them, and they wait).
-      final done = Completer<void>();
-      _importing = done.future;
-      try {
-        await _withSlotLock(() => _importWithoutKeys(canonical, shown));
-      } finally {
-        _importing = null;
-        done.complete();
+      await _importWithoutKeys(canonical, shown);
+    }));
+    if (delegateToRing) {
+      await _said(() => _ring.storeSecretKey(key: canonical, replacing: shown));
+    }
+  }
+
+  /// Returns the persisted external account-key write intent, if any.
+  static Future<({String key, Set<String> owners, bool unowned})?> externalAccountKeyIntent() async {
+    final pending = _decoded(await _pendingProp.storage.read(key: _pendingProp.key));
+    final raw = pending['ext-intent:lkc-account-key'];
+    if (raw is! String) return null;
+    final decoded = _decoded(raw);
+    final pwd = decoded['pwd'];
+    if (pwd is! String || pwd.isEmpty) return null;
+    final key = normalizeSecretKey(pwd);
+    if (key == null) return null;
+    final rawOwners = decoded['owners'];
+    final hasOwnersField = rawOwners is List;
+    final owners = <String>{
+      if (hasOwnersField)
+        for (final o in rawOwners)
+          if (o is String && o.isNotEmpty) o,
+    };
+    final hasUnownedField = decoded['unowned'] is bool;
+    final unowned = decoded['unowned'] == true || (!hasOwnersField && !hasUnownedField);
+    if (owners.isEmpty && !unowned) return null;
+    return (key: key, owners: owners, unowned: unowned);
+  }
+
+  /// Optional test hook awaited inside [clearExternalAccountKeyIntentWithoutKeys]
+  /// once it has read the pending slot.
+  @visibleForTesting
+  static Future<void> Function()? debugDuringClearExternalIntent;
+
+  /// Clears verified external account-key intent entries for [account] directly
+  /// from durable storage when [ready] is false (before [SyncKeys] is
+  /// initialized), delegating to [_ring] if initialized meanwhile.
+  static Future<void> clearExternalAccountKeyIntentWithoutKeys(
+    String candidate, {
+    required String account,
+  }) async {
+    final canonical = normalizeSecretKey(candidate);
+    if (canonical == null || account.isEmpty) return;
+    if (ready) {
+      await clearExternalSecretKeyCommit(canonical, account: account);
+      return;
+    }
+    var delegateToRing = false;
+    await _withImportingBarrier(() => _withSlotLock(() async {
+      if (ready) {
+        delegateToRing = true;
+        return;
       }
-    });
+      final pending = Map<String, Object?>.of(_decoded(await _pendingProp.storage.read(key: _pendingProp.key)));
+      await debugDuringClearExternalIntent?.call();
+      final raw = pending['ext-intent:lkc-account-key'];
+      if (raw is! String) return;
+      final decoded = _decoded(raw);
+      final pwd = decoded['pwd'];
+      if (pwd is! String || normalizeSecretKey(pwd) != canonical) return;
+      final rawOwners = decoded['owners'];
+      final owners = <String>{
+        if (rawOwners is List)
+          for (final o in rawOwners)
+            if (o is String && o.isNotEmpty) o,
+      };
+      if (!owners.remove(account)) return;
+      final unowned = decoded['unowned'] == true;
+      if (owners.isEmpty && !unowned) {
+        pending.remove('ext-intent:lkc-account-key');
+      } else {
+        final sortedOwners = owners.toList()..sort();
+        pending['ext-intent:lkc-account-key'] = jsonEncode({
+          'epoch': 0,
+          'pwd': canonical,
+          'owners': sortedOwners,
+          'unowned': unowned,
+        });
+      }
+      await _pendingProp.storage.write(
+        key: _pendingProp.key,
+        value: pending.isEmpty ? null : jsonEncode(pending),
+      );
+    }));
+    if (delegateToRing) {
+      await clearExternalSecretKeyCommit(canonical, account: account);
+    }
   }
 
   /// [current], held now, is [canonical] or the one [shown]: else another
@@ -540,10 +665,12 @@ abstract final class SyncKeyring {
     debugOnExternalStage = null;
     debugOnStoreSecretKeyEnter = null;
     debugDuringImport = null;
+    debugDuringClearExternalIntent = null;
     _accountKeySealedFor = null;
     _lastLkcAccount = (false, null);
     _secretKeyLock = Future.value();
     _slotLock = Future.value();
-    _importing = null;
+    _importingCount = 0;
+    _importingDone = null;
   }
 }

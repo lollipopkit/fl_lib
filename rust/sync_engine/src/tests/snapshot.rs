@@ -72,13 +72,15 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
                     k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
                 })
                 .unwrap_or(0);
-            while buf.len() < header_end + content_len {
+            let Some(body_end) = header_end.checked_add(content_len) else { continue };
+            while buf.len() < body_end {
                 let n = match stream.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 buf.extend_from_slice(&tmp[..n]);
             }
+            let Some(req_body) = buf.get(header_end..body_end).map(<[u8]>::to_vec) else { continue };
 
             let req_sig = head_str
                 .lines()
@@ -86,8 +88,6 @@ async fn snapshot_persist_failure_retries_without_resending_and_sweeps_blobs() {
                     let (k, v) = l.split_once(':')?;
                     k.eq_ignore_ascii_case("x-signature").then(|| v.trim().to_string())
                 });
-            // Cut short: the connection goes, the listener takes a retry.
-            let Some(req_body) = buf.get(header_end..header_end + content_len).map(<[u8]>::to_vec) else { continue };
 
             let (status, extra_headers, body_bytes): (&str, String, Vec<u8>) = match (method, path) {
                 ("GET", "/v2/keys") => (
@@ -305,13 +305,15 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
                     k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
                 })
                 .unwrap_or(0);
-            while buf.len() < header_end + content_len {
+            let Some(body_end) = header_end.checked_add(content_len) else { continue };
+            while buf.len() < body_end {
                 let n = match stream.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 buf.extend_from_slice(&tmp[..n]);
             }
+            let Some(req_body) = buf.get(header_end..body_end) else { continue };
 
             let after: i64 = query.split('&').find_map(|kv| kv.strip_prefix("after=")?.parse().ok()).unwrap_or(0);
             let (status, extra_headers, body_bytes): (&str, String, Vec<u8>) = match (method, path) {
@@ -384,7 +386,7 @@ async fn snapshot_recovery_defers_sweep_when_new_batches_follow_pending_seq() {
                     } else {
                         last_snap_srv.store(req_seq, Ordering::SeqCst);
                         if req_seq == 2 {
-                            *seq2_snap_body_srv.lock().unwrap() = Some(buf[header_end..header_end + content_len].to_vec());
+                            *seq2_snap_body_srv.lock().unwrap() = Some(req_body.to_vec());
                         }
                         let n = snap_puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
                         ("204 No Content", format!("ETag: \"snap-e{n}\"\r\nSync-Log: 6f1c\r\n"), Vec::new())
@@ -602,6 +604,119 @@ async fn engine_blob_hardening_unbound_legacy_lying_listing_and_local_refresh() 
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Untrusted(_)));
+}
+
+#[tokio::test]
+async fn sender_refresh_local_op_recovers_mid_send_edit_during_blob_collision() {
+    use crate::engine::{Core, Naming};
+
+    type MockBlobEntry = (Vec<u8>, bool, bool);
+    type OnGetHook = Box<dyn FnMut(&str) + Send>;
+    struct HookedSignedBlobs {
+        blobs: Mutex<BTreeMap<String, MockBlobEntry>>,
+        gets: Mutex<Vec<String>>,
+        on_get: Mutex<Option<OnGetHook>>,
+    }
+    impl BlobStore for HookedSignedBlobs {
+        fn signs_blobs(&self) -> bool {
+            true
+        }
+        async fn put_blob(&self, name: String, body: Vec<u8>) -> Result<()> {
+            self.blobs.lock().unwrap().entry(name).or_insert((body, true, true));
+            Ok(())
+        }
+        async fn put_blob_signed(&self, name: String, body: Vec<u8>) -> Result<bool> {
+            let mut map = self.blobs.lock().unwrap();
+            if map.contains_key(&name) {
+                return Ok(false);
+            }
+            map.insert(name, (body, true, true));
+            Ok(true)
+        }
+        async fn get_blob(&self, name: String) -> Result<Option<Vec<u8>>> {
+            Ok(self.blobs.lock().unwrap().get(&name).map(|(b, _, _)| b.clone()))
+        }
+        async fn get_blob_verified(&self, name: String, retained: Option<crate::RetainedBinding<'_>>) -> Result<Option<(Vec<u8>, bool)>> {
+            self.gets.lock().unwrap().push(name.clone());
+            if let Some(hook) = self.on_get.lock().unwrap().as_mut() {
+                hook(&name);
+            }
+            let found = self.blobs.lock().unwrap().get(&name).map(|(b, actual, _)| (b.clone(), *actual));
+            if let Some((body, false)) = &found
+                && retained.is_some_and(|r| !r.holds(body))
+            {
+                return Err(Error::Untrusted(format!("{name}: {}", crate::RETAINED_MISMATCH)));
+            }
+            Ok(found)
+        }
+        async fn blobs(&self, prefix: String) -> Result<Vec<Listed>> {
+            Ok(self
+                .blobs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, (_, _, listed))| Listed { name: k.clone(), at: Some(1), signed: *listed })
+                .collect())
+        }
+        async fn delete_blob(&self, name: String) -> Result<()> {
+            self.blobs.lock().unwrap().remove(&name);
+            Ok(())
+        }
+    }
+
+    let d = Device::new("pw");
+    let kf = Arc::new(MemKeyFile::default());
+    let seal = d.key(&kf).await.unwrap();
+    let big_val = json!({ "payload": "x".repeat(70 << 10) });
+    d.host.edit("servers", "r1", Some(big_val));
+    let all = d.host.all().await.unwrap();
+    let h1 = all[0].h;
+    let old_blob_name = format!("op-{}.age", seal.name_of(h1.to_string().as_bytes()));
+    let wrong_sealed = seal
+        .seal(&crate::engine::gzip(&serde_json::to_vec(&Some(json!({ "payload": "y".repeat(70 << 10) }))).unwrap()).unwrap())
+        .unwrap();
+
+    let updated_val = json!({ "payload": "z".repeat(70 << 10) });
+    let hooked = Arc::new(AtomicBool::new(false));
+    let host_for_hook = d.host.clone();
+    let hooked_flag = hooked.clone();
+    let old_blob_for_hook = old_blob_name.clone();
+    let updated_for_hook = updated_val.clone();
+
+    let mut initial = BTreeMap::new();
+    initial.insert(old_blob_name.clone(), (wrong_sealed, false, false));
+    let blobs = Arc::new(HookedSignedBlobs {
+        blobs: Mutex::new(initial),
+        gets: Mutex::new(Vec::new()),
+        on_get: Mutex::new(Some(Box::new(move |name: &str| {
+            // Mutate `r1` ONLY after `ops_of_prepared` already passed its
+            // initial read & stamp check and entered `Sender::send`.
+            if name == old_blob_for_hook && !hooked_flag.swap(true, Ordering::SeqCst) {
+                host_for_hook.edit("servers", "r3", Some(json!({ "small": 1 })));
+                host_for_hook.edit("servers", "r1", Some(updated_for_hook.clone()));
+            }
+        }))),
+    });
+    let core = Core::new(d.host.clone(), blobs.clone(), seal.clone(), "log.", Naming::Keyed);
+
+    let (prepared, complete, bindings) = core.ops_of_prepared(&all).await.unwrap();
+    assert!(hooked.load(Ordering::SeqCst), "get_blob_verified hook must have triggered mid-send");
+    assert!(blobs.gets.lock().unwrap().contains(&old_blob_name), "must probe colliding old blob before refreshing");
+    assert!(complete);
+    assert_eq!(prepared.len(), 1);
+    let new_h = d.host.all().await.unwrap().into_iter().find(|r| r.id == "r1").unwrap().h;
+    let h_r3 = d.host.all().await.unwrap().into_iter().find(|r| r.id == "r3").unwrap().h;
+    assert!(new_h > h_r3 && h_r3 > h1);
+    assert_eq!(prepared[0].op.h, new_h, "Sender::refresh_local_op must emit the updated stamp");
+    assert_eq!(prepared[0].snapshot_h, h1, "push cursor stamp must stay anchored to original snapshot_h");
+    let new_blob_name = format!("op-{}.age", seal.name_of(new_h.to_string().as_bytes()));
+    assert_eq!(crate::engine::blob_of(&prepared[0].op.d), Some(new_blob_name.as_str()));
+    assert!(d.host.lock().state.contains_key(&format!("log.signed_blob.{new_blob_name}")));
+    assert!(bindings.legacy_blobs.is_empty());
+    let stored_bytes = blobs.blobs.lock().unwrap().get(&new_blob_name).unwrap().0.clone();
+    let decoded: Option<Value> = serde_json::from_slice(&crate::engine::gunzip(&seal.open(&stored_bytes).unwrap()).unwrap()).unwrap();
+    assert_eq!(decoded, Some(updated_val));
 }
 
 // Recovered snapshot: the transport's resolved log binding wins over the one

@@ -61,6 +61,9 @@ abstract final class LkcAccountKeyStore {
     return run;
   }
 
+  /// Fail-closed hidden marker written when the synced keychain copy cannot be
+  /// read during [clearHere]. Stays hidden until explicitly unlocked and
+  /// rewritten on this device (via [put], [putIfNotOlder], or [keep]).
   static const _hiddenUnknown = '1';
 
   static String _fingerprint(String text) => 'sha256:${sha256.convert(utf8.encode(text))}';
@@ -179,28 +182,24 @@ abstract final class LkcAccountKeyStore {
 
   /// The account key kept here goes; one other devices read stays.
   /// Hidden here only while a copy stays there (or may: it could not be
-  /// read), so one another device writes later is read.
+  /// read), so one another device writes later is read. When the synced store
+  /// is unreadable, writes [_hiddenUnknown] (fail-closed) so a subsequent
+  /// explicit unlock on this device is required before trusting cached state.
   static Future<void> clearHere(String uid) => _serial(uid, () async {
-    final stayed = await _prop(uid).removeHere();
-    if (!stayed) {
+    final result = await _prop(uid).removeHereReturningSynced();
+    if (!result.present) {
       await _hidden(uid).write(null, limited: false);
       return;
     }
-    String marker = _hiddenUnknown;
-    try {
-      // Read the synced store directly so a read failure throws and falls back
-      // to `_hiddenUnknown` instead of swallowing errors into the just-deleted
-      // local legacy store and clearing the hidden marker.
-      final prop = _prop(uid);
-      final remaining = await prop.storage.read(key: prop.key);
-      if (remaining == null || remaining.isEmpty) {
-        await _hidden(uid).write(null, limited: false);
-        return;
-      }
-      marker = _fingerprint(remaining);
-    } catch (_) {
-      marker = _hiddenUnknown;
+    final remaining = result.value;
+    if (remaining == null) {
+      await _hidden(uid).write(_hiddenUnknown, limited: false);
+      return;
     }
-    await _hidden(uid).write(marker, limited: false);
+    if (remaining.isEmpty) {
+      await _hidden(uid).write(null, limited: false);
+      return;
+    }
+    await _hidden(uid).write(_fingerprint(remaining), limited: false);
   });
 }

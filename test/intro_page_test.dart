@@ -287,9 +287,10 @@ void main() {
     await tester.pump();
     await tester.tap(find.byType(FilledButton));
     await tester.tap(find.text('skip'));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(commitCalls, 2);
     expect(find.text('commit-page'), findsOneWidget);
+    expect(find.text('page2'), findsNothing);
 
     pendingCommit.complete(true);
     await tester.pumpAndSettle();
@@ -1063,5 +1064,126 @@ void main() {
     final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
     expect(scrollable.position.pixels, closeTo(0.0, 0.5));
     expect(find.text('page-0'), findsOneWidget);
+  });
+
+  testWidgets('large forward wheel delta during Next animation cannot bypass closed gate and drag recovers after resize', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate1 = false.vn;
+    addTearDown(gate1.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [
+              Center(child: Text('page-0')),
+              Center(child: Text('page-1')),
+              Center(child: Text('page-2')),
+              Center(child: Text('page-3')),
+            ],
+            canProceed: (page) => page == 1 ? gate1 : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Tap Next from unlocked page-0 toward gated page-1, then mid-animation
+    // send a huge forward horizontal wheel delta and resize the window.
+    await tester.tap(find.byType(FilledButton));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final center = tester.getCenter(find.byType(PageView));
+    final pointer = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(pointer.hover(center));
+    await tester.sendEventToBinding(pointer.scroll(const Offset(2400, 0)));
+
+    tester.view.physicalSize = const Size(420, 600);
+    await tester.pumpAndSettle();
+
+    expect(find.text('page-1'), findsOneWidget);
+    expect(find.text('page-2'), findsNothing);
+    expect(find.text('page-3'), findsNothing);
+
+    // Dragging back after the mid-animation resize must still work.
+    await tester.drag(find.byType(PageView), const Offset(300, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('page-0'), findsOneWidget);
+  });
+
+  testWidgets('throwing onBeforeNext stays on page and allows retry', (tester) async {
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            onBeforeNext: (page) => page == 0
+                ? () async {
+                    calls++;
+                    if (calls == 1) throw StateError('commit failed');
+                    return true;
+                  }
+                : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(calls, 1);
+    expect(find.text('page-0'), findsOneWidget);
+
+    await tester.tap(find.byType(FilledButton));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(find.text('page-1'), findsOneWidget);
+  });
+
+  testWidgets('reopening page 0 gate in the same turn cancels scheduled snap-back', (tester) async {
+    tester.view.physicalSize = const Size(400, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final gate0 = true.vn;
+    addTearDown(gate0.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        home: IntroPage(
+          args: IntroPageArgs(
+            pages: const [Center(child: Text('page-0')), Center(child: Text('page-1'))],
+            canProceed: (page) => page == 0 ? gate0 : null,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Fling forward past midpoint, close page 0's gate (scheduling snap-back
+    // microtask), then immediately reopen it in the same turn before microtasks run.
+    await tester.fling(find.byType(PageView), const Offset(-260, 0), 1500);
+    await tester.pump(const Duration(milliseconds: 20));
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    expect(scrollable.position.pixels, greaterThan(0.0));
+    gate0.value = false;
+    gate0.value = true;
+    await tester.pumpAndSettle();
+
+    expect(find.text('page-1'), findsOneWidget);
+    expect(scrollable.position.pixels, closeTo(400.0, 0.5));
+    expect(tester.widget<FilledButton>(find.byType(FilledButton)).onPressed, isNotNull);
   });
 }

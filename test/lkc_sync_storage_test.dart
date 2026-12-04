@@ -204,6 +204,9 @@ void main() {
       baseUrl: homebase.base,
       cache: LkcMemoryCache(),
     );
+    await unloadedClient.sync('test');
+    expect(unloadedClient.signedIn, isTrue);
+    expect(unloadedClient.user.value, isNull);
     final unloadedStorage = LkcRemoteStorage(unloadedClient, 'test');
     await expectLater(
       unloadedStorage.list(),
@@ -798,8 +801,9 @@ void main() {
 
     // 3. If u1's remote `lkc/identity.age` was meanwhile sealed by another device with
     //    `conflictingKey`, u1 enters `_accountKeyWith` (since `staged` is already in `syncSecretKey`),
-    //    receives `wrongPassphrase`, clears u1's unresolved external intent, and unblocks importing
-    //    `conflictingKey`!
+    //    receives `wrongPassphrase`, and preserves u1's external write intent so raw
+    //    `storeSecretKey` still rejects `conflictingKey`. Explicit `importSecretKey`
+    //    proves `conflictingKey` opens u1's remote two-factor key and unlocks replacement.
     currentUid = 'u1';
     final u1OtherDeviceClient = clientFor('u1');
     await SecureStoreProps.syncSecretKey.write(conflictingKey, limited: false);
@@ -809,7 +813,9 @@ void main() {
 
     final c1AfterRestart = clientFor('u1');
     await expectLater(c1AfterRestart.ensurePersonalAuth('test'), throwsA(isA<SyncPasswordMismatch>()));
-    await _storeOverHeld(conflictingKey);
+    await expectLater(_storeOverHeld(conflictingKey), throwsA(anything));
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), staged);
+    await c1AfterRestart.importSecretKey(conflictingKey, replacing: staged);
     expect(await SecureStoreProps.syncSecretKey.read(limited: false), conflictingKey);
     expect(await c1AfterRestart.ensurePersonalAuth('test'), isTrue);
   });
@@ -967,11 +973,14 @@ void main() {
     final older = LkcAccountKey.fromText(text: initialCachedKey!);
     final reading = Completer<void>();
     final releaseKeep = Completer<void>();
+    addTearDown(() {
+      if (!releaseKeep.isCompleted) releaseKeep.complete();
+    });
     final stale = LkcAccountKeyStore.keep('u1', older, stillValid: () => true, afterRead: () {
       reading.complete();
       return releaseKeep.future;
     });
-    await reading.future;
+    await _reach('keep at afterRead', reading.future, stale);
     var rotatedKept = false;
     final newer = LkcAccountKeyStore.keep('u1', rotatedKey, stillValid: () => true).then((k) => rotatedKept = true);
     await pumpEventQueue();
@@ -1150,6 +1159,373 @@ void main() {
 
     final after = LkcAccountKeyStore.creationsMark(uid);
     expect(LkcAccountKeyStore.creationsSince(uid, after), isFalse);
+  });
+
+  test('wrongPassphrase preserves external intent when staged committed under an unrecorded old password', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() => SecureProp.legacyApart = null);
+    final homebase = await _SignedHomebase.start('u1');
+    final tokenJson = jsonEncode({
+      'access': 'a1',
+      'refresh': 'r1',
+      'expires_at': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+    });
+    final staged = SyncKeyring.generateSecretKey();
+    final otherKey = SyncKeyring.generateSecretKey();
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': tokenJson,
+      'bakPwd': 'unrecordedOldPw',
+      'syncSecretKey': staged,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    LkcClient clientFor() => LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: homebase.base.resolve('/auth/v1/')),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    )..user.value = LkcUser(id: 'u1', name: 'u1', group: 'user', createdAt: now, updatedAt: now);
+
+    // Seed remote `lkc/identity.age` sealed with `(unrecordedOldPw, staged)`.
+    expect(await clientFor().ensurePersonalAuth('test'), isTrue);
+
+    // Simulate a lost-response restart where `ext-intent:lkc-account-key` still
+    // protects `staged` for `u1`, and the device now has a different `bakPwd`
+    // without `unrecordedOldPw` in `lkcAccountKeyPendingPwd.u1`.
+    final pendingJson = jsonEncode({
+      'ext-intent:lkc-account-key': jsonEncode({
+        'epoch': 0,
+        'pwd': staged,
+        'owners': ['u1'],
+        'unowned': false,
+      }),
+    });
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': tokenJson,
+      'bakPwd': 'newPw',
+      'syncSecretKey': staged,
+      'syncKeyPending': pendingJson,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+
+    final c1 = clientFor();
+    await expectLater(c1.ensurePersonalAuth('test'), throwsA(isA<SyncPasswordMismatch>()));
+    await expectLater(_storeOverHeld(otherKey), throwsA(anything));
+    await expectLater(c1.importSecretKey(otherKey, replacing: staged), throwsA(anything));
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), staged);
+    expect(await SyncKeyring.externalAccountKeyIntent(), isNotNull);
+  });
+
+  test('teams() throws StateError instead of returning replacement account when account switches mid-call', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() => SecureProp.legacyApart = null);
+    final homebase = await _SignedHomebase.start('u1');
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': jsonEncode({
+        'access': 'a1',
+        'refresh': 'r1',
+        'expires_at': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      }),
+    });
+    SecureProp.resetRateLimits();
+
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    final userA = LkcUser(id: 'uA', name: 'uA', group: 'user', createdAt: now, updatedAt: now);
+    final userB = LkcUser(id: 'uB', name: 'uB', group: 'user', createdAt: now, updatedAt: now);
+
+    // 1. Account switches while awaiting a cached `teams()` future for uA.
+    final client = LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: homebase.base.resolve('/auth/v1/')),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    )..user.value = userA;
+    await client.teams();
+
+    final callForA = client.teams();
+    client.user.value = userB;
+    await expectLater(callForA, throwsA(isA<StateError>()));
+    // Account B can still obtain its own LkcTeams cleanly afterward.
+    final teamsB = await client.teams();
+    expect(teamsB.current(), isTrue);
+
+    // 2. Account switches while initial `_ensureSession()` is in flight.
+    final freshClient = LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: homebase.base.resolve('/auth/v1/')),
+      baseUrl: homebase.base,
+      cache: LkcMemoryCache(),
+    )..user.value = userA;
+    final initialForA = freshClient.teams();
+    freshClient.user.value = userB;
+    await expectLater(initialForA, throwsA(isA<StateError>()));
+  });
+
+  test('unowned and legacy external intents stay isolated from arbitrary accounts; multi-owner clears per account', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() => SecureProp.legacyApart = null);
+
+    // Per-account in-memory homebase so u1 and u2 have distinct remote keys.
+    final files = <String, (String, List<int>)>{};
+    final userKeys = <String, Map<String, dynamic>>{};
+    var currentUid = 'u1';
+    var version = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((r) async {
+      final res = r.response;
+      final body = await r.fold<List<int>>([], (a, b) => a..addAll(b));
+      if (r.uri.path == '/v2/keys') {
+        res.headers.contentType = ContentType.json;
+        if (r.method == 'GET') {
+          res.write(jsonEncode({'data': userKeys[currentUid] ?? {'next_seq': 1}}));
+        } else if (r.method == 'PUT') {
+          final parsed = jsonDecode(utf8.decode(body)) as Map<String, dynamic>;
+          userKeys[currentUid] = {
+            'recipient': parsed['recipient'],
+            'signing_key': parsed['signing_key'],
+            'prev_signing_key': parsed['signing_key'],
+            'next_seq': (parsed['seq'] as int) + 1,
+          };
+          res.write(jsonEncode({'data': null}));
+        }
+        await res.close();
+        return;
+      }
+      if (r.uri.pathSegments.length == 4 && r.uri.pathSegments[0] == 'v2' && r.uri.pathSegments[1] == 'sync') {
+        final key = '$currentUid:${r.uri.pathSegments[2]}/${r.uri.pathSegments[3]}';
+        final entry = files[key];
+        switch (r.method) {
+          case 'GET':
+            if (entry == null) {
+              res.statusCode = 404;
+            } else {
+              res.headers.set('ETag', '"${entry.$1}"');
+              res.add(entry.$2);
+            }
+          case 'PUT':
+            final etag = 'e${++version}';
+            files[key] = (etag, body);
+            res
+              ..statusCode = 204
+              ..headers.set('ETag', '"$etag"');
+          default:
+            res.statusCode = 404;
+        }
+        await res.close();
+        return;
+      }
+      res.statusCode = 404;
+      await res.close();
+    });
+
+    final base = Uri.parse('http://127.0.0.1:${server.port}');
+    final tokenJson = jsonEncode({
+      'access': 'a1',
+      'refresh': 'r1',
+      'expires_at': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+    });
+    final keyA = SyncKeyring.generateSecretKey();
+    final keyB = SyncKeyring.generateSecretKey();
+    final now = DateTime.fromMillisecondsSinceEpoch(0);
+    LkcClient clientFor(String uid) => LkcClient(
+      oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://auth/callback', issuer: base.resolve('/auth/v1/')),
+      baseUrl: base,
+      cache: LkcMemoryCache(),
+    )..user.value = LkcUser(id: uid, name: uid, group: 'user', createdAt: now, updatedAt: now);
+
+    // Seed both u1 and u2 remote 2FA account keys sealed under (pw, keyB).
+    FlutterSecureStorage.setMockInitialValues({'lkcToken': tokenJson, 'bakPwd': 'pw', 'syncSecretKey': keyB});
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+    currentUid = 'u1';
+    expect(await clientFor('u1').ensurePersonalAuth('test'), isTrue);
+    currentUid = 'u2';
+    expect(await clientFor('u2').ensurePersonalAuth('test'), isTrue);
+
+    // (a1) Explicit unowned intent: u2 proving keyB opens u2's remote MUST NOT clear unowned: true.
+    for (final ringReady in [true, false]) {
+      final unownedPending = jsonEncode({
+        'ext-intent:lkc-account-key': jsonEncode({'epoch': 0, 'pwd': keyA, 'owners': <String>[], 'unowned': true}),
+      });
+      FlutterSecureStorage.setMockInitialValues({
+        'lkcToken': tokenJson,
+        'bakPwd': 'pw',
+        'syncSecretKey': keyA,
+        'syncKeyPending': unownedPending,
+      });
+      SecureProp.resetRateLimits();
+      SyncKeyring.resetForTest();
+      if (ringReady) SyncKeyring.init(label: 'Test sync key');
+
+      currentUid = 'u2';
+      await expectLater(clientFor('u2').importSecretKey(keyB, replacing: keyA), throwsA(anything));
+      expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyA);
+      final after = await SyncKeyring.externalAccountKeyIntent();
+      expect(after, isNotNull);
+      expect(after!.key, keyA);
+      expect(after.owners, isEmpty);
+      expect(after.unowned, isTrue);
+    }
+
+    // (a2) Legacy intent format `{"epoch":0,"pwd":"<keyA>"}` (omits owners/unowned):
+    //      externalAccountKeyIntent parses as unowned: true, owners: empty (NOT null),
+    //      and u2 cannot clear it.
+    final legacyPending = jsonEncode({
+      'ext-intent:lkc-account-key': jsonEncode({'epoch': 0, 'pwd': keyA}),
+    });
+    FlutterSecureStorage.setMockInitialValues({
+      'lkcToken': tokenJson,
+      'bakPwd': 'pw',
+      'syncSecretKey': keyA,
+      'syncKeyPending': legacyPending,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    final parsedLegacy = await SyncKeyring.externalAccountKeyIntent();
+    expect(parsedLegacy, isNotNull);
+    expect(parsedLegacy!.key, keyA);
+    expect(parsedLegacy.owners, isEmpty);
+    expect(parsedLegacy.unowned, isTrue);
+
+    currentUid = 'u2';
+    await expectLater(clientFor('u2').importSecretKey(keyB, replacing: keyA), throwsA(anything));
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyA);
+    final afterLegacy = await SyncKeyring.externalAccountKeyIntent();
+    expect(afterLegacy, isNotNull);
+    expect(afterLegacy!.key, keyA);
+    expect(afterLegacy.owners, isEmpty);
+    expect(afterLegacy.unowned, isTrue);
+
+    // (b) Multi-owner ['u1', 'u2']: u1 clears only u1 while keeping u2 protected;
+    //     once u2 also proves keyB, the intent clears and import succeeds.
+    for (final ringReady in [true, false]) {
+      final multiPending = jsonEncode({
+        'ext-intent:lkc-account-key': jsonEncode({
+          'epoch': 0,
+          'pwd': keyA,
+          'owners': ['u1', 'u2'],
+          'unowned': false,
+        }),
+      });
+      FlutterSecureStorage.setMockInitialValues({
+        'lkcToken': tokenJson,
+        'bakPwd': 'pw',
+        'syncSecretKey': keyA,
+        'syncKeyPending': multiPending,
+      });
+      SecureProp.resetRateLimits();
+      SyncKeyring.resetForTest();
+      if (ringReady) SyncKeyring.init(label: 'Test sync key');
+
+      currentUid = 'u1';
+      await expectLater(clientFor('u1').importSecretKey(keyB, replacing: keyA), throwsA(anything));
+      expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyA);
+      final remaining = await SyncKeyring.externalAccountKeyIntent();
+      expect(remaining, isNotNull);
+      expect(remaining!.key, keyA);
+      expect(remaining.owners, {'u2'});
+      expect(remaining.unowned, isFalse);
+
+      currentUid = 'u2';
+      await clientFor('u2').importSecretKey(keyB, replacing: keyA);
+      expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+      expect(await SyncKeyring.externalAccountKeyIntent(), isNull);
+    }
+  });
+
+  test('clearExternalAccountKeyIntentWithoutKeys coordinates with concurrent SyncKeyring.init and delegates when ready', () async {
+    SecureProp.legacyApart = false;
+    addTearDown(() {
+      SecureProp.legacyApart = null;
+      SyncKeyring.debugDuringClearExternalIntent = null;
+      SyncKeyring.debugDuringImport = null;
+    });
+    final keyA = SyncKeyring.generateSecretKey();
+    final keyB = SyncKeyring.generateSecretKey();
+    final pendingJson = jsonEncode({
+      'ext-intent:lkc-account-key': jsonEncode({
+        'epoch': 0,
+        'pwd': keyA,
+        'owners': ['u1'],
+        'unowned': false,
+      }),
+    });
+
+    // 1. Concurrent SyncKeyring.init() + _said call during pre-init clear must
+    //    wait behind the _importing barrier until storage mutation completes.
+    FlutterSecureStorage.setMockInitialValues({
+      'bakPwd': 'pw',
+      'syncSecretKey': keyA,
+      'syncKeyPending': pendingJson,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    Future<void>? concurrentStore;
+    var storeCompleted = false;
+    SyncKeyring.debugDuringClearExternalIntent = () async {
+      SyncKeyring.init(label: 'Test sync key');
+      concurrentStore = SyncKeyring.storeSecretKey(keyB, replacing: keyA).whenComplete(() {
+        storeCompleted = true;
+      });
+      await pumpEventQueue();
+      expect(storeCompleted, isFalse, reason: '_said must wait for pre-init intent clear to finish');
+    };
+    await SyncKeyring.clearExternalAccountKeyIntentWithoutKeys(keyA, account: 'u1');
+    SyncKeyring.debugDuringClearExternalIntent = null;
+    await concurrentStore;
+    expect(storeCompleted, isTrue);
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+    expect(await SyncKeyring.externalAccountKeyIntent(), isNull);
+
+    // 2. When SyncKeyring is already initialized (and Rust has hydrated
+    //    recovered_external_commit), clearExternalAccountKeyIntentWithoutKeys
+    //    delegates to _ring without deadlocking or leaving stale Rust state.
+    FlutterSecureStorage.setMockInitialValues({
+      'bakPwd': 'pw',
+      'syncSecretKey': keyA,
+      'syncKeyPending': pendingJson,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'Test sync key');
+    // Force Rust to hydrate recovered_external_commit for keyA/u1 in memory.
+    await SyncKeyring.clearExternalSecretKeyCommit(keyA, account: 'other-user');
+    final hydrated = await SyncKeyring.externalAccountKeyIntent();
+    expect(hydrated, isNotNull);
+    expect(hydrated!.key, keyA);
+    expect(hydrated.owners, {'u1'});
+    expect(hydrated.unowned, isFalse);
+
+    await SyncKeyring.clearExternalAccountKeyIntentWithoutKeys(keyA, account: 'u1');
+    expect(await SyncKeyring.externalAccountKeyIntent(), isNull);
+    await SyncKeyring.storeSecretKey(keyB, replacing: keyA);
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
+
+    // 3. When SyncKeyring.init() runs while clearExternalAccountKeyIntentWithoutKeys
+    //    is queued behind another pre-init _slotLock holder, the inner `if (ready)`
+    //    recheck delegates cleanly to _ring without deadlocking.
+    FlutterSecureStorage.setMockInitialValues({
+      'bakPwd': 'pw',
+      'syncSecretKey': keyA,
+      'syncKeyPending': pendingJson,
+    });
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    Future<void>? queuedClear;
+    SyncKeyring.debugDuringImport = () async {
+      queuedClear = SyncKeyring.clearExternalAccountKeyIntentWithoutKeys(keyA, account: 'u1');
+      SyncKeyring.init(label: 'Test sync key');
+    };
+    await SyncKeyring.storeSecretKey(keyA, replacing: keyA);
+    SyncKeyring.debugDuringImport = null;
+    await queuedClear;
+    expect(await SyncKeyring.externalAccountKeyIntent(), isNull);
+    await SyncKeyring.storeSecretKey(keyB, replacing: keyA);
+    expect(await SecureStoreProps.syncSecretKey.read(limited: false), keyB);
   });
 }
 

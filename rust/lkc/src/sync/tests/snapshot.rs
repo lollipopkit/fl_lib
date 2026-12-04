@@ -1093,3 +1093,40 @@ async fn a_headerless_snapshot_ack_merges_into_pending_binding_and_preserves_low
     assert_eq!(saved["signed_log_from"]["serverbox"], 5, "lower floor from headerless snapshot must be preserved");
     assert!(saved["signed_snapshots"].as_array().unwrap().iter().any(|a| a == "serverbox"));
 }
+
+#[tokio::test]
+async fn reconcile_snapshot_commit_rejects_unsigned_matching_snapshot_and_keeps_receipt() {
+    let key = AccountKey::generate("u1");
+    let pub_key = key.signing_public();
+    let recipient = key.recipient();
+    let (_fake, sync) = homebase(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v2/keys") => Response::json(200, json!({ "data": { "recipient": recipient, "signing_key": pub_key, "next_seq": 2, "prev_signing_key": pub_key } })),
+        // Conflicting Sync-Log on PUT caches an `Unknown` receipt without persisting `signed_snapshots`.
+        ("PUT", "/v2/sync/serverbox/snapshot") => written("s-1").header("Sync-Log", "7a2b"),
+        // Reconciliation GET returns the same snapshot ETag/seq/digest UNSIGNED (stripped signature).
+        ("GET", "/v2/sync/serverbox/snapshot") => Response::status(200)
+            .header("ETag", "\"s-1\"")
+            .header("Sync-Log", "8c3d")
+            .header("Sync-Seq", "2")
+            .body(b"snap".to_vec()),
+        _ => Response::status(404),
+    })
+    .await;
+    let keeper = TestKeeper::new();
+    let auth = Arc::new(PersonalAuth::new(key, PersonalVersions::default(), keeper));
+    sync.set_personal(Some(auth));
+
+    let first_err = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err();
+    assert_eq!(first_err.kind, Kind::Invalid);
+    assert_eq!(sync.pending_commits.lock().unwrap().snapshots.len(), 1);
+
+    // Retry reconciles the `Unknown` receipt against `/snapshot`: must reject
+    // the unsigned matching snapshot as `Untrusted` and preserve the receipt.
+    let retry_err = sync.put_snapshot_bytes("8c3d", 2, b"snap".to_vec()).await.unwrap_err();
+    assert_eq!(retry_err.kind, Kind::Untrusted);
+    assert_eq!(
+        sync.pending_commits.lock().unwrap().snapshots.len(),
+        1,
+        "Unknown receipt must not be cleared when server strips signature"
+    );
+}

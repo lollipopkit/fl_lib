@@ -195,6 +195,100 @@ impl PersonalAuth {
         }
     }
 
+    /// Recovery-mode variant of [`Self::verify_batches_observed`]: classifies
+    /// each batch independently as [`RecoveryBatch::Valid`] or
+    /// [`RecoveryBatch::Rejected`], updating signing watermarks only from
+    /// cryptographically verified signed batches and propagating transient or
+    /// persistence errors as `Err`.
+    pub async fn verify_batches_recovering_observed(
+        &self,
+        app: &str,
+        log: Option<&str>,
+        batches: Vec<RecoveryBatch>,
+        observer: &impl LogObserver,
+    ) -> Result<(Vec<RecoveryBatch>, bool), Error> {
+        let mut first_signed: Option<i64> = None;
+        let mut refreshed_conclusively = false;
+        let mut checked_batches = Vec::with_capacity(batches.len());
+        for item in batches {
+            let batch = match item {
+                RecoveryBatch::Rejected { seq, reason } => {
+                    checked_batches.push(RecoveryBatch::Rejected { seq, reason });
+                    continue;
+                }
+                RecoveryBatch::Valid(b) => b,
+            };
+            let what = format!("{app}/log batch {}", batch.seq);
+            let Some(s) = batch.signed.as_ref() else {
+                checked_batches.push(RecoveryBatch::Valid(batch));
+                continue;
+            };
+            if log.is_none() {
+                checked_batches.push(RecoveryBatch::Rejected {
+                    seq: batch.seq,
+                    reason: format!("{app}/log: signed batch missing log id"),
+                });
+                continue;
+            }
+            let Some(idem) = batch.idempotency_key.as_deref() else {
+                checked_batches.push(RecoveryBatch::Rejected {
+                    seq: batch.seq,
+                    reason: format!("{what}: missing idempotency key"),
+                });
+                continue;
+            };
+            let owner = match self.verify_own_key_reusing_refresh(s, &what, &mut refreshed_conclusively).await {
+                Ok(owner) => owner,
+                Err(e) if e.kind == Kind::Untrusted => {
+                    checked_batches.push(RecoveryBatch::Rejected { seq: batch.seq, reason: e.detail });
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let msg = crypto::sync_batch_message(&owner, app, 0, &digest(&batch.body), idem);
+            if let Err(e) = verify_sig(s, &msg, &what) {
+                checked_batches.push(RecoveryBatch::Rejected { seq: batch.seq, reason: e.detail });
+                continue;
+            }
+            first_signed = Some(first_signed.map_or(batch.seq, |f| f.min(batch.seq)));
+            checked_batches.push(RecoveryBatch::Valid(batch));
+        }
+        let mut held = self.versions.lock().await;
+        let mut marked = held.data.clone();
+        let mut checked = held.checked(app, log);
+        if let Some(seq) = first_signed {
+            marked.mark_log_signed_at(app, log, seq);
+            checked.mark_log_signed_at(app, log, seq);
+        }
+        let moving = log.filter(|_| first_signed.is_some());
+        if let Some(l) = moving
+            && !observer.commit(l)?
+        {
+            Self::flush(&self.keeper, &mut held).await?;
+            return Ok((checked_batches, false));
+        }
+        let bound_ok = match moving {
+            Some(l) => Self::save_binding_ordered(&self.keeper, &mut held, app, l, marked, observer, None).await?,
+            None => Self::save_bound(&self.keeper, &mut held, marked).await.map(|_| true)?,
+        };
+        if !bound_ok {
+            return Ok((checked_batches, false));
+        }
+        let results = checked_batches
+            .into_iter()
+            .map(|item| match item {
+                RecoveryBatch::Valid(batch) if batch.signed.is_none() && checked.log_requires_signature(app, log, batch.seq) => {
+                    RecoveryBatch::Rejected {
+                        seq: batch.seq,
+                        reason: format!("{app}/log batch {}: server stripped signature", batch.seq),
+                    }
+                }
+                other => other,
+            })
+            .collect();
+        Ok((results, true))
+    }
+
     /// Verifies a signed snapshot's cryptographic signature without advancing
     /// persisted state; rejects unsigned snapshots.
     pub async fn verify_snapshot_signature_only(&self, app: &str, snapshot: &Snapshot, body_digest: &[u8; KEY_LEN]) -> Result<(), Error> {
@@ -262,12 +356,20 @@ impl PersonalAuth {
         let msg = crypto::sync_snapshot_message(&owner, app, 0, &snapshot.log, snapshot.seq, body_digest);
         verify_sig(s, &msg, &what)?;
         let mut held = self.versions.lock().await;
+        let clamp_replacement_floor = held.signing_started_on_other_log(app, &snapshot.log);
         let mut next = held.data.clone();
         next.saw_snapshot(app, Some(&snapshot.log), snapshot.seq);
+        if clamp_replacement_floor {
+            next.mark_log_signed_at(app, Some(&snapshot.log), 1);
+        }
         if next != held.data || held.dirty {
             self.keeper.save(next.to_json()).await.map_err(not_saved)?;
             held.data = next;
             held.dirty = false;
+        }
+        if held.data.signed_log_ids.contains_key(app) {
+            held.unsaved_bindings.remove(app);
+            held.signing_started.remove(app);
         }
         held.recorded_log_ids.insert(app.to_string(), snapshot.log.clone());
         Ok(())

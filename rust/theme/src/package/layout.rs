@@ -19,7 +19,7 @@ pub fn install_files(assets: Assets) -> Result<Package> {
     if assets.iter().any(|(path, bytes)| is_directory_entry(path) && !bytes.is_empty()) {
         return fail("Invalid theme assets");
     }
-    let mut paths: Vec<&String> = assets.keys().collect();
+    let mut paths: Vec<&String> = assets.keys().filter(|path| !is_directory_entry(path)).collect();
     paths.sort();
     let mut digest = Sha256::new();
     for path in paths {

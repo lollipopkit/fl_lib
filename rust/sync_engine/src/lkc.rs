@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use fl_lkc::Store;
-use fl_lkc::sync::{Committed, Condition, Error as LkcError, Kind, LogRead, SyncClient};
+use fl_lkc::sync::{
+    Committed, Condition, Error as LkcError, Kind, LogRead, RecoveryBatch as LkcRecoveryBatch, RecoveryLogRead, RecoverySnapshot, SyncClient,
+};
 
 use crate::key::{BoxFuture, KeyFile, Versioned};
-use crate::log::{Appended, LogTransport, Page, SnapshotBody};
+use crate::log::{Appended, LogTransport, Page, RecoveryBatch, RecoveryPage, SnapshotBody, SnapshotRecovery};
 use crate::{BlobStore, Error, Listed, Result, RetainedBinding};
 
 /// The key file's name beside the log.
@@ -138,6 +140,31 @@ impl<S: Store> LogTransport for LkcLog<S> {
         })
     }
 
+    async fn read_recovering(&self, after: i64, log: Option<String>) -> Result<RecoveryPage> {
+        let (read, verified) = self
+            .on(self.client.read_log_recovering(after, log.as_deref(), None))
+            .await
+            .map_err(remote)?;
+        Ok(match read {
+            RecoveryLogRead::Compacted { log, .. } => RecoveryPage::Compacted { log },
+            RecoveryLogRead::Page { log, batches, more, .. } => RecoveryPage::Batches {
+                log,
+                batches: batches
+                    .into_iter()
+                    .map(|b| match b {
+                        LkcRecoveryBatch::Valid(b) => RecoveryBatch::Valid {
+                            seq: b.seq,
+                            body: b.body,
+                            signed: verified && b.signed.is_some(),
+                        },
+                        LkcRecoveryBatch::Rejected { seq, reason } => RecoveryBatch::Rejected { seq, reason },
+                    })
+                    .collect(),
+                more,
+            },
+        })
+    }
+
     async fn put_snapshot(&self, log: String, seq: i64, body: Vec<u8>) -> Result<bool> {
         match self.on(self.client.put_snapshot_bytes(&log, seq, body)).await {
             Ok(_) => Ok(true),
@@ -170,6 +197,19 @@ impl<S: Store> LogTransport for LkcLog<S> {
     async fn snapshot(&self) -> Result<Option<SnapshotBody>> {
         let (found, verified) = self.on(self.client.download_snapshot_bytes_checked()).await.map_err(remote)?;
         Ok(found.map(|(s, body)| SnapshotBody { log: s.log, seq: s.seq, body, signed: verified && s.signed.is_some() }))
+    }
+
+    async fn snapshot_recovering(&self) -> Result<SnapshotRecovery> {
+        match self.on(self.client.download_snapshot_bytes_recovering()).await.map_err(remote)? {
+            RecoverySnapshot::Missing => Ok(SnapshotRecovery::Missing),
+            RecoverySnapshot::Verified { snapshot, body, checked } => Ok(SnapshotRecovery::Verified(SnapshotBody {
+                log: snapshot.log,
+                seq: snapshot.seq,
+                body,
+                signed: checked && snapshot.signed.is_some(),
+            })),
+            RecoverySnapshot::Rejected { log, seq, reason } => Ok(SnapshotRecovery::Rejected { log, seq, reason }),
+        }
     }
 
     // TODO: implement `delete_blob_if_log_unchanged` once homebase supports an

@@ -721,3 +721,38 @@ async fn a_late_refusal_of_an_unpinned_read_ends_only_its_own_session() {
     assert_eq!(list.await.unwrap().unwrap_err().kind, Kind::SignedOut);
     assert_eq!(sync.session().identity(), signed_in, "the session signed in since stays");
 }
+
+#[tokio::test]
+async fn set_personal_for_respects_pinned_session_and_allows_signed_out_teardown() {
+    let (_fake, sync) = homebase(|_| Response::status(404)).await;
+    let s1 = sync.session().identity().unwrap();
+    let auth1 = Arc::new(PersonalAuth::new(AccountKey::generate("u1"), PersonalVersions::default(), TestKeeper::new()));
+    let auth2 = Arc::new(PersonalAuth::new(AccountKey::generate("u2"), PersonalVersions::default(), TestKeeper::new()));
+
+    // Wrong pin cannot attach auth while s1 is active.
+    sync.set_personal_for(Some(s1 + 999), Some(auth1.clone()));
+    assert!(!sync.has_personal_auth());
+
+    // Matching pin attaches auth1 under s1.
+    sync.set_personal_for(Some(s1), Some(auth1.clone()));
+    assert!(sync.has_personal_auth());
+
+    // Switching to s2 invalidates s1's auth; stale s1 pin cannot attach or
+    // clear s2's auth.
+    sync.session().sign_in(crate::Tokens::stored("tok-2".into(), Some("ref-2".into()), now_ms() + 3_600_000)).await.unwrap();
+    let s2 = sync.session().identity().unwrap();
+    assert_ne!(s1, s2);
+    assert!(!sync.has_personal_auth());
+
+    sync.set_personal_for(Some(s2), Some(auth2.clone()));
+    assert!(sync.has_personal_auth());
+    sync.set_personal_for(Some(s1), Some(auth1.clone()));
+    sync.set_personal_for(Some(s1), None);
+    assert!(sync.has_personal_auth(), "stale pinned handle must not detach or replace s2's auth");
+
+    // Signed out: pinned clear is allowed for teardown.
+    sync.session().forget("test sign out".into()).await;
+    assert_eq!(sync.session().identity(), None);
+    sync.set_personal_for(Some(s2), None);
+    assert!(sync.personal.lock().unwrap().auth.is_none());
+}

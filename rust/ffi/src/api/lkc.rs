@@ -374,13 +374,13 @@ impl LkcSync {
     /// Attaches personal-space signing and rollback protection.
     #[frb(sync)]
     pub fn set_personal_auth(&self, auth: &LkcPersonalAuth) {
-        self.client.set_personal(Some(auth.0.clone()));
+        self.client.set_personal_for(self.pinned, Some(auth.0.clone()));
     }
 
     /// Detaches personal-space signing and rollback protection.
     #[frb(sync)]
     pub fn clear_personal_auth(&self) {
-        self.client.set_personal(None);
+        self.client.set_personal_for(self.pinned, None);
     }
 
     /// The client, for the sync engine on it.
