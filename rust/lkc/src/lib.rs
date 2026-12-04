@@ -251,7 +251,11 @@ impl Client {
                 .map_err(|e| Error::new(Failure::Unreachable, format!("TLS setup: {e}")))?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            Ok(reqwest::Client::builder()
+            let builder = reqwest::Client::builder();
+            // Services on this machine are reached directly: a system proxy
+            // would answer for them itself (a 503 for a port it cannot reach).
+            let builder = if loopback { builder.no_proxy() } else { builder };
+            Ok(builder
                 .tls_backend_preconfigured(tls)
                 // Every endpoint is the service's own; a redirect would carry
                 // a code or a token somewhere it did not name. The store's
