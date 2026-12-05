@@ -20,7 +20,7 @@ webpki-roots = "1"
 url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Teams' keys: age wraps and seals, Ed25519 signatures.
-age = { version = "0.12", default-features = false, features = ["armor"] }
+age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 # age embeds its translations with rust-embed, which otherwise records each
 # file's mtime (the registry's unpack time): a reproducible build needs it fixed.
 rust-embed = { version = "8.13", default-features = false, features = ["deterministic-timestamps"] }

@@ -11,7 +11,7 @@ fl_lkc = { path = "../lkc" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 flate2 = "1"
-age = { version = "0.12", default-features = false, features = ["armor"] }
+age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 getrandom = "0.3"
 tokio = { version = "1.53", default-features = false, features = ["sync", "time"] }
 
