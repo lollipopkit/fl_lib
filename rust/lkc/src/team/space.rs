@@ -69,7 +69,13 @@ fn digest(body: &[u8]) -> [u8; KEY_LEN] {
 impl<S: Store, K: Keeper> TeamSpace<S, K> {
     pub(crate) fn new(teams: Arc<Teams<S, K>>, team: &str, app: &str, ring: Arc<Keyring>) -> Result<Self, TeamError> {
         let canonical = canonical(team)?;
-        let sync = Arc::new(SyncClient::for_team(teams.client().session().clone(), &canonical, app, ring.epoch()));
+        let sync = Arc::new(SyncClient::for_team(
+            teams.client().session().clone(),
+            teams.client().identity(),
+            &canonical,
+            app,
+            ring.epoch(),
+        ));
         Ok(Self {
             teams,
             owner: format!("team:{canonical}"),
@@ -347,11 +353,11 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
         Ok(plain)
     }
 
-    /// [plain] sealed and signed as the log's snapshot up to [seq].
-    pub async fn put_snapshot(&self, seq: i64, plain: &[u8]) -> Result<String, TeamError> {
+    /// [plain] sealed and signed as [log]'s snapshot up to [seq].
+    pub async fn put_snapshot(&self, log: &str, seq: i64, plain: &[u8]) -> Result<String, TeamError> {
         self.sealed(
             plain,
-            |epoch, sealed| WriteSig { signature: self.sign(&crypto::sync_snapshot_message(&self.owner, &self.app, epoch, seq, &digest(sealed))), version: None },
+            |epoch, sealed| WriteSig { signature: self.sign(&crypto::sync_snapshot_message(&self.owner, &self.app, epoch, log, seq, &digest(sealed))), version: None },
             |sealed, sig| async move { self.sync.put_snapshot_signed(seq, sealed, Some(&sig)).await },
         )
         .await
@@ -362,7 +368,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
         let Some((s, sealed)) = self.sync.download_snapshot_bytes().await? else { return Ok(None) };
         let body = digest(&sealed);
         let epoch = self
-            .check_signed(s.signed.as_ref(), "the snapshot", None, true, |e| crypto::sync_snapshot_message(&self.owner, &self.app, e, s.seq, &body))
+            .check_signed(s.signed.as_ref(), "the snapshot", None, true, |e| crypto::sync_snapshot_message(&self.owner, &self.app, e, &s.log, s.seq, &body))
             .await?;
         let plain = self.open(&sealed, Some(epoch)).await?;
         Ok(Some((s, plain)))
@@ -385,7 +391,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
     /// at its own seq (homebase takes that once, from a newer epoch).
     pub(crate) async fn reseal_snapshot(&self) -> Result<(), TeamError> {
         let Some((s, plain)) = self.snapshot().await? else { return Ok(()) };
-        self.put_snapshot(s.seq, &plain).await.map(|_| ())
+        self.put_snapshot(&s.log, s.seq, &plain).await.map(|_| ())
     }
 
     /// [sealed] (of [epoch]) opened; with a keyring read again when it may

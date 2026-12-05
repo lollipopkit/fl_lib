@@ -3,7 +3,7 @@
 # fl_pi_llm, so an app builds all its Rust with one toolchain. Every target
 # shipped is listed: a missing one silently builds for the host.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 targets = [
   "aarch64-apple-darwin",

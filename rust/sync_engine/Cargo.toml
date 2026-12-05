@@ -9,12 +9,14 @@ description = "The operation-log sync every app on fl_lib runs: LK Cloud's log, 
 fl_sync = { path = "../sync" }
 fl_lkc = { path = "../lkc" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
 flate2 = "1"
 age = { version = "0.11", default-features = false, features = ["armor"] }
+blake3 = "1"
 getrandom = "0.3"
 tokio = { version = "1.53", default-features = false, features = ["sync", "time"] }
+zeroize = "1"
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.53", features = ["full", "test-util"] }
 proptest = "1"

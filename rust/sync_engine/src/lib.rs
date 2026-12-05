@@ -19,7 +19,10 @@ use std::collections::HashSet;
 use std::future::Future;
 
 pub use fl_sync::{Hlc, Op};
+pub use fl_lkc::personal::{RETAINED_MISMATCH, RetainedBinding};
 use serde_json::Value;
+
+use crate::log::Appended;
 
 mod engine;
 pub mod key;
@@ -32,7 +35,7 @@ mod tests;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Error {
     /// The host could not do what was asked; its words.
     Host(String),
@@ -56,11 +59,69 @@ pub enum Error {
     KeyNotHere(String),
     /// No backup password here: nothing is sealed or opened without one.
     PasswordMissing,
+    /// Remote key file exists, but this device has no secret key to open it.
+    SecretKeyMissing,
+    /// A secret key other than the one the person was shown is held here now
+    /// (iCloud Keychain brought it): [0], kept. Never written in [Display].
+    SecretKeyChanged(String),
+    /// Server response failed Ed25519 signature or rollback verification.
+    Untrusted(String),
     /// Signed out, or in as someone the run was not for.
     SignedOut,
     /// What an op names is not there yet (a blob a folder has not brought):
     /// the read stops before it, to be tried again.
     Pending(String),
+    /// A batch could not be appended because a blob it references ([0]) was
+    /// removed from the store before the batch committed; drop and rebuild the
+    /// batch with re-uploaded blobs.
+    BlobMissing(String),
+    /// The remote append already committed ([appended]), but local watermark
+    /// persistence failed ([detail]); the engine advances its local checkpoint
+    /// from [appended] so the mutation is not resent.
+    AppendPersistFailed { appended: Appended, detail: String },
+    /// The remote snapshot already committed at [seq] (on [log], when reported
+    /// by the response), but local watermark persistence failed ([detail]); the
+    /// engine retains the committed snapshot so a retry flushes local
+    /// persistence without resending it, then sweeps covered blobs.
+    SnapshotPersistFailed { log: Option<String>, seq: i64, detail: String },
+    /// The remote key file already committed at [version], but local signing
+    /// watermark persistence failed ([detail]); the key engine reconciles the
+    /// committed write and retries watermark flush without resending the PUT.
+    KeyFilePersistFailed { version: String, sync_version: Option<i64>, detail: String },
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Host(e) => f.debug_tuple("Host").field(e).finish(),
+            Error::Remote(e) => f.debug_tuple("Remote").field(e).finish(),
+            Error::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
+            Error::LogFull => f.write_str("LogFull"),
+            Error::TooNew(v) => f.debug_tuple("TooNew").field(v).finish(),
+            Error::Unreadable(e) => f.debug_tuple("Unreadable").field(e).finish(),
+            Error::PasswordMismatch(id) => f.debug_tuple("PasswordMismatch").field(id).finish(),
+            Error::KeyNotHere(id) => f.debug_tuple("KeyNotHere").field(id).finish(),
+            Error::PasswordMissing => f.write_str("PasswordMissing"),
+            Error::SecretKeyMissing => f.write_str("SecretKeyMissing"),
+            Error::SecretKeyChanged(_) => f.write_str("SecretKeyChanged(<redacted>)"),
+            Error::Untrusted(e) => f.debug_tuple("Untrusted").field(e).finish(),
+            Error::SignedOut => f.write_str("SignedOut"),
+            Error::Pending(e) => f.debug_tuple("Pending").field(e).finish(),
+            Error::BlobMissing(e) => f.debug_tuple("BlobMissing").field(e).finish(),
+            Error::AppendPersistFailed { appended, detail } => {
+                f.debug_struct("AppendPersistFailed").field("appended", appended).field("detail", detail).finish()
+            }
+            Error::SnapshotPersistFailed { log, seq, detail } => {
+                f.debug_struct("SnapshotPersistFailed").field("log", log).field("seq", seq).field("detail", detail).finish()
+            }
+            Error::KeyFilePersistFailed { version, sync_version, detail } => f
+                .debug_struct("KeyFilePersistFailed")
+                .field("version", version)
+                .field("sync_version", sync_version)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -75,8 +136,15 @@ impl std::fmt::Display for Error {
             Error::PasswordMismatch(id) => write!(f, "the backup password does not open the sync key of {id}"),
             Error::KeyNotHere(id) => write!(f, "the sync key of {id} is not here yet"),
             Error::PasswordMissing => f.write_str("no backup password"),
+            Error::SecretKeyMissing => f.write_str("no secret key"),
+            Error::SecretKeyChanged(_) => f.write_str("another secret key is held here now"),
+            Error::Untrusted(e) => write!(f, "untrusted: {e}"),
             Error::SignedOut => f.write_str("signed out"),
             Error::Pending(what) => write!(f, "{what} is not here yet"),
+            Error::BlobMissing(name) => write!(f, "referenced blob {name} is missing"),
+            Error::AppendPersistFailed { detail, .. } => write!(f, "host: {detail}"),
+            Error::SnapshotPersistFailed { detail, .. } => write!(f, "host: {detail}"),
+            Error::KeyFilePersistFailed { detail, .. } => write!(f, "host: {detail}"),
         }
     }
 }
@@ -121,6 +189,9 @@ pub trait Host: Send + Sync + 'static {
     /// and what a device joining a log sends.
     fn all(&self) -> impl Future<Output = Result<Vec<Stamped>>> + Send;
 
+    /// Current stamps of [ids], in order (`None` when a record has no stamp).
+    fn stamps(&self, ids: Vec<(String, String)>) -> impl Future<Output = Result<Vec<Option<Hlc>>>> + Send;
+
     /// The records this device stamped after [after] (`None`: all of them),
     /// the oldest first: what the next send carries.
     fn pending(&self, after: Option<Hlc>) -> impl Future<Output = Result<Vec<Stamped>>> + Send;
@@ -156,12 +227,12 @@ pub trait Host: Send + Sync + 'static {
     /// Removes every state key starting with [prefix] but [keep].
     fn clear_state(&self, prefix: String, keep: Vec<String>) -> impl Future<Output = Result<()>> + Send;
 
-    /// Keeps [ops], of collections not carried here, for [engine]'s
+    /// Keeps [ops], of collections not carried here, for `engine`'s
     /// snapshots (`sync_passed`): each replaces one of its record kept before
     /// only when its stamp is greater.
     fn pass(&self, engine: String, ops: Vec<Op>) -> impl Future<Output = Result<()>> + Send;
 
-    /// What [pass] kept for [engine].
+    /// What [pass] kept for `engine`.
     fn passed(&self, engine: String) -> impl Future<Output = Result<Vec<Op>>> + Send;
 
     fn forget_passed(&self, engine: String) -> impl Future<Output = Result<()>> + Send;
@@ -182,6 +253,12 @@ pub trait Seal: Send + Sync + 'static {
     /// (`fl_sync::blob_name`).
     fn name_of(&self, data: &[u8]) -> String;
 
+    /// Whether [name] matches [Self::name_of] under the current or any kept
+    /// historical identity of this seal.
+    fn matches_name_of(&self, name: &str, data: &[u8]) -> bool {
+        name == self.name_of(data)
+    }
+
     /// Looks again for the account's key, after something did not [open]:
     /// whether a newer one was found (the key was replaced elsewhere).
     fn refresh(&self) -> impl Future<Output = Result<bool>> + Send;
@@ -189,11 +266,45 @@ pub trait Seal: Send + Sync + 'static {
 
 /// Where large records are kept beside the ops (`op-<name>.age`).
 pub trait BlobStore: Send + Sync + 'static {
+    /// Whether this store currently attaches personal/team signatures to newly
+    /// uploaded blobs and containers.
+    fn signs_blobs(&self) -> bool {
+        false
+    }
+
     /// [body] kept as [name]; already there is done.
     fn put_blob(&self, name: String, body: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
 
+    /// Like [Self::put_blob], answering whether the stored blob carries an
+    /// authenticated signature.
+    fn put_blob_signed(&self, name: String, body: Vec<u8>) -> impl Future<Output = Result<bool>> + Send {
+        async move { self.put_blob(name, body).await.map(|_| false) }
+    }
+
     /// The blob [name], `None` when it is gone.
     fn get_blob(&self, name: String) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
+
+    /// Like [Self::get_blob], answering `(bytes, was_signed)`. A store that
+    /// signs ([Self::signs_blobs]) permits an unsigned pre-signing blob only
+    /// when [retained] is given (a reference retained by a batch or snapshot,
+    /// or by this device's own content), the bytes hold it, and the blob was
+    /// never previously signed. This default, for a store that signs nothing,
+    /// reads a blob unbound and checks [retained] only when given.
+    fn get_blob_verified(
+        &self,
+        name: String,
+        retained: Option<RetainedBinding<'_>>,
+    ) -> impl Future<Output = Result<Option<(Vec<u8>, bool)>>> + Send {
+        async move {
+            let Some(body) = self.get_blob(name.clone()).await? else {
+                return Ok(None);
+            };
+            if retained.is_some_and(|b| !b.holds(&body)) {
+                return Err(Error::Untrusted(format!("{name}: {RETAINED_MISMATCH}")));
+            }
+            Ok(Some((body, false)))
+        }
+    }
 
     /// The blobs whose name starts with [prefix], and when each was written
     /// (Unix ms).
@@ -208,6 +319,8 @@ pub struct Listed {
     pub name: String,
     /// When it was written, Unix ms; `None` when the store does not say.
     pub at: Option<i64>,
+    /// Whether the listing reports an attached signature on the entry.
+    pub signed: bool,
 }
 
 pub(crate) fn now_ms() -> i64 {

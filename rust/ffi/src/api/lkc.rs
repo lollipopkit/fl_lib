@@ -6,12 +6,15 @@
 use std::sync::Arc;
 
 use flutter_rust_bridge::{BaseAsyncRuntime, DartFnFuture, frb};
-use fl_lkc::sync::{Condition, Fetched, Kind, LogRead, SyncClient};
+use fl_lkc::personal::{PersonalAuth, PersonalVersions};
+use fl_lkc::sync::{Condition, Error as SyncFailure, Fetched, Kind, LogRead, SyncClient};
 use fl_lkc::{Client, Session, Store, Stored, Tokens};
+use fl_sync_engine::Error as SyncEngineFailure;
 use tokio::sync::watch;
 
+use crate::api::team::LkcAccountKey;
 use crate::frb_generated::{FLUTTER_RUST_BRIDGE_HANDLER, StreamSink};
-use crate::lkc_bridge::DartStore;
+use crate::lkc_bridge::{DartKeySource, DartStore, DartVersionKeeper};
 
 /// Why a session request failed (`fl_lkc::Failure`).
 pub enum LkcFailure {
@@ -147,6 +150,8 @@ pub enum LkcSyncErrorKind {
     SignedOut,
     Unreachable,
     Invalid,
+    /// Server response failed Ed25519 signature or rollback verification.
+    Untrusted,
 }
 
 #[derive(Debug)]
@@ -174,12 +179,13 @@ impl std::fmt::Debug for LkcSyncErrorKind {
             Self::SignedOut => "SignedOut",
             Self::Unreachable => "Unreachable",
             Self::Invalid => "Invalid",
+            Self::Untrusted => "Untrusted",
         })
     }
 }
 
-impl From<fl_lkc::sync::Error> for LkcSyncError {
-    fn from(e: fl_lkc::sync::Error) -> Self {
+impl From<SyncFailure> for LkcSyncError {
+    fn from(e: SyncFailure) -> Self {
         let epoch = match e.kind {
             Kind::StaleEpoch(epoch) => Some(epoch),
             _ => None,
@@ -196,6 +202,7 @@ impl From<fl_lkc::sync::Error> for LkcSyncError {
             Kind::SignedOut => (LkcSyncErrorKind::SignedOut, None),
             Kind::Unreachable => (LkcSyncErrorKind::Unreachable, None),
             Kind::Invalid => (LkcSyncErrorKind::Invalid, None),
+            Kind::Untrusted => (LkcSyncErrorKind::Untrusted, None),
         };
         Self { kind, reason, epoch, detail: e.detail }
     }
@@ -277,19 +284,103 @@ pub struct LkcSnapshot {
     pub seq: i64,
 }
 
+/// Personal-space Ed25519 signer/verifier and monotonic version tracker.
+#[frb(opaque)]
+pub struct LkcPersonalAuth(Arc<PersonalAuth>);
+
+impl LkcPersonalAuth {
+    /// Opens personal signing for [key] starting from the persisted
+    /// [versions] JSON. [fetch_key] reads the account key file again (its
+    /// text, null when it cannot), when another device may have rotated it.
+    #[frb(sync)]
+    pub fn open(
+        key: &LkcAccountKey,
+        versions: String,
+        save: impl Fn(String) -> DartFnFuture<bool> + Send + Sync + 'static,
+        fetch_key: impl Fn() -> DartFnFuture<Option<String>> + Send + Sync + 'static,
+    ) -> Result<LkcPersonalAuth, LkcSyncError> {
+        let parsed = PersonalVersions::from_json(&versions)?;
+        let keeper = Arc::new(DartVersionKeeper { save: Arc::new(save) });
+        let source = Arc::new(DartKeySource { fetch: Arc::new(fetch_key) });
+        Ok(Self(Arc::new(PersonalAuth::new(key.inner().clone(), parsed, keeper).with_key_source(source))))
+    }
+
+    /// Updates the account key (e.g. after rotation here).
+    pub async fn update_key(&self, key: &LkcAccountKey) -> Result<(), LkcSyncError> {
+        Ok(self.0.update_key(key.inner().clone()).await?)
+    }
+
+    /// Whether an unsigned answer for [name] of [app] is refused here; with
+    /// no [name], for the app's files in general.
+    pub async fn requires_signature(&self, app: String, name: Option<String>) -> bool {
+        self.0.requires_signature(&app, name.as_deref()).await
+    }
+
+    /// [requires_signature] as the persisted [versions] JSON says.
+    #[frb(sync)]
+    pub fn versions_require_signature(versions: String, app: String, name: Option<String>) -> Result<bool, LkcSyncError> {
+        Ok(PersonalVersions::from_json(&versions)?.requires_signature(&app, name.as_deref()))
+    }
+}
+
 /// One app's files on homebase, on a session.
 #[frb(opaque)]
 pub struct LkcSync {
     client: Arc<SyncClient<DartStore>>,
-    /// The listening going on, stopped when replaced: one connection at most.
-    listening: std::sync::Mutex<Option<watch::Sender<bool>>>,
+    /// The listening going on, stopped when replaced: one connection at most,
+    /// shared with its [LkcSync::pinned] copies.
+    listening: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
+    /// The session each call through this one goes under ([LkcSync::pinned]).
+    pinned: Option<u64>,
 }
 
 impl LkcSync {
     /// [app]: `serverbox`, `gptbox`, …
     #[frb(sync)]
     pub fn new(session: &LkcSession, app: String) -> LkcSync {
-        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: std::sync::Mutex::new(None) }
+        Self { client: Arc::new(SyncClient::new(session.0.clone(), &app)), listening: Arc::default(), pinned: None }
+    }
+
+    /// The session signed in now, `None` signed out: what [LkcSync::pinned]
+    /// takes.
+    #[frb(sync)]
+    pub fn session_identity(&self) -> Option<u64> {
+        self.client.session().identity()
+    }
+
+    /// This sync, its calls made under session [identity] only: one signed in
+    /// since is refused before anything is sent.
+    #[frb(sync)]
+    pub fn pinned(&self, identity: u64) -> LkcSync {
+        Self { client: self.client.clone(), listening: self.listening.clone(), pinned: Some(identity) }
+    }
+
+    /// Whether this is unpinned, or pinned to the session signed in now.
+    fn current(&self) -> bool {
+        self.pinned.is_none_or(|identity| self.client.session().identity() == Some(identity))
+    }
+
+    async fn run<T>(&self, call: impl Future<Output = Result<T, SyncFailure>>) -> Result<T, SyncFailure> {
+        self.client.under_session(self.pinned, call).await
+    }
+
+    /// The session an engine on this sync goes under: the one it is pinned
+    /// to ([LkcSync::pinned]), else the one signed in now.
+    #[frb(ignore)]
+    pub(crate) fn opening_session(&self) -> Result<u64, SyncEngineFailure> {
+        self.pinned.or_else(|| self.client.session().identity()).ok_or(SyncEngineFailure::SignedOut)
+    }
+
+    /// Attaches personal-space signing and rollback protection.
+    #[frb(sync)]
+    pub fn set_personal_auth(&self, auth: &LkcPersonalAuth) {
+        self.client.set_personal_for(self.pinned, Some(auth.0.clone()));
+    }
+
+    /// Detaches personal-space signing and rollback protection.
+    #[frb(sync)]
+    pub fn clear_personal_auth(&self) {
+        self.client.set_personal_for(self.pinned, None);
     }
 
     /// The client, for the sync engine on it.
@@ -305,33 +396,32 @@ impl LkcSync {
     }
 
     pub async fn head(&self, name: String) -> Result<Option<String>, LkcSyncError> {
-        Ok(self.client.head(&name).await?)
+        Ok(self.run(self.client.head(&name)).await?)
     }
 
     pub async fn download(&self, name: String, to: String, known: Option<String>) -> Result<LkcFetched, LkcSyncError> {
-        let fetched = self.client.download(&name, std::path::Path::new(&to), known.as_deref()).await?;
+        let fetched = self.run(self.client.download(&name, std::path::Path::new(&to), known.as_deref())).await?;
         Ok(fetched_of(fetched, known))
     }
 
     pub async fn download_version(&self, name: String, etag: String, to: String) -> Result<LkcFetched, LkcSyncError> {
-        Ok(fetched_of(self.client.download_version(&name, &etag, std::path::Path::new(&to)).await?, None))
+        Ok(fetched_of(self.run(self.client.download_version(&name, &etag, std::path::Path::new(&to))).await?, None))
     }
 
     /// [from] as [name]'s new version: if it is at [if_match], or, `None`, if
     /// there is none. Answers the new version.
     pub async fn upload(&self, name: String, from: String, if_match: Option<String>) -> Result<String, LkcSyncError> {
         let condition = if_match.map_or(Condition::Absent, Condition::Match);
-        Ok(self.client.upload(&name, std::path::Path::new(&from), condition).await?)
+        Ok(self.run(self.client.upload(&name, std::path::Path::new(&from), condition)).await?)
     }
 
     pub async fn delete(&self, name: String, if_match: Option<String>) -> Result<bool, LkcSyncError> {
-        Ok(self.client.delete(&name, if_match.as_deref()).await?)
+        Ok(self.run(self.client.delete(&name, if_match.as_deref())).await?)
     }
 
     pub async fn list(&self) -> Result<Vec<LkcSyncFile>, LkcSyncError> {
         Ok(self
-            .client
-            .list()
+            .run(self.client.list())
             .await?
             .into_iter()
             .map(|f| LkcSyncFile { name: f.name, etag: f.etag, size: f.size, updated_at: f.updated_at, epoch: f.epoch })
@@ -340,8 +430,7 @@ impl LkcSync {
 
     pub async fn versions(&self, name: String) -> Result<Vec<LkcSyncVersion>, LkcSyncError> {
         Ok(self
-            .client
-            .versions(&name)
+            .run(self.client.versions(&name))
             .await?
             .into_iter()
             .map(|v| LkcSyncVersion { etag: v.etag, size: v.size, written_at: v.written_at, replaced_at: v.replaced_at })
@@ -351,14 +440,14 @@ impl LkcSync {
     /// Appends [body] (an age file, up to 256 KiB) to the log once per [key]
     /// (16 to 64 of `[A-Za-z0-9_-]`).
     pub async fn append(&self, key: String, body: Vec<u8>) -> Result<LkcAppended, LkcSyncError> {
-        let a = self.client.append(&key, body).await?;
+        let a = self.run(self.client.append(&key, body)).await?;
         Ok(LkcAppended { log: a.log, seq: a.seq, live_batches: a.live.batches, live_bytes: a.live.bytes, compact: a.compact })
     }
 
     /// The log's batches after [after] of [log] (needed past 0), up to
     /// [limit] (homebase's default when `None`).
     pub async fn read_log(&self, after: i64, log: Option<String>, limit: Option<u32>) -> Result<LkcLogRead, LkcSyncError> {
-        Ok(match self.client.read_log(after, log.as_deref(), limit).await? {
+        Ok(match self.run(self.client.read_log(after, log.as_deref(), limit)).await? {
             LogRead::Page { log, batches, head, snapshot_seq, more } => LkcLogRead {
                 compacted: false,
                 log,
@@ -373,34 +462,56 @@ impl LkcSync {
         })
     }
 
-    /// [from] as the log's snapshot up to [seq]. Answers its version.
-    pub async fn put_snapshot(&self, seq: i64, from: String) -> Result<String, LkcSyncError> {
-        Ok(self.client.put_snapshot(seq, std::path::Path::new(&from)).await?)
+    /// [from] as [log]'s snapshot up to [seq]. Answers its version.
+    pub async fn put_snapshot(&self, log: String, seq: i64, from: String) -> Result<String, LkcSyncError> {
+        Ok(self.run(self.client.put_snapshot(&log, seq, std::path::Path::new(&from))).await?)
     }
 
     /// The log's snapshot written to [to]; `None` before there is one.
     pub async fn download_snapshot(&self, to: String) -> Result<Option<LkcSnapshot>, LkcSyncError> {
-        Ok(self.client.download_snapshot(std::path::Path::new(&to)).await?.map(|s| LkcSnapshot { log: s.log, seq: s.seq }))
+        Ok(self.run(self.client.download_snapshot(std::path::Path::new(&to))).await?.map(|s| LkcSnapshot { log: s.log, seq: s.seq }))
     }
 
     /// Other devices' writes, until [LkcSync::stop_listening] or another
     /// [LkcSync::listen], which takes the place of this one.
     #[frb(sync)]
     pub fn listen(&self, sink: StreamSink<LkcSyncEvent>) {
+        // A copy pinned to a session over leaves the listening of the one
+        // signed in alone; its stream ends at once.
+        if !self.current() {
+            return;
+        }
         let (stop, stopped) = watch::channel(false);
         if let Some(previous) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).replace(stop) {
             let _ = previous.send(true);
         }
         // On the bridge's runtime by name: a sync call runs on Dart's thread,
         // where no runtime is current for `tokio::spawn`.
-        FLUTTER_RUST_BRIDGE_HANDLER
-            .async_runtime()
-            .spawn(crate::lkc_bridge::forward(self.client.clone(), sink, stopped));
+        // Pinned, every connection is made under that session, and the stream
+        // ends once it is over, idle or not, instead of listening as another.
+        let client = self.client.clone();
+        let pinned = self.pinned;
+        FLUTTER_RUST_BRIDGE_HANDLER.async_runtime().spawn(async move {
+            let forward = client.under_session(pinned, crate::lkc_bridge::forward(client.clone(), sink, stopped));
+            match pinned {
+                Some(identity) => {
+                    let session = client.session().clone();
+                    tokio::select! {
+                        () = forward => {}
+                        () = session.ended(identity) => {}
+                    }
+                }
+                None => forward.await,
+            }
+        });
     }
 
     /// Closes the connection [LkcSync::listen] holds.
     #[frb(sync)]
     pub fn stop_listening(&self) {
+        if !self.current() {
+            return;
+        }
         if let Some(stop) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = stop.send(true);
         }
@@ -409,7 +520,12 @@ impl LkcSync {
 
 impl Drop for LkcSync {
     fn drop(&mut self) {
-        self.stop_listening();
+        // The last of it and its pinned copies.
+        if Arc::strong_count(&self.listening) == 1
+            && let Some(stop) = self.listening.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = stop.send(true);
+        }
     }
 }
 

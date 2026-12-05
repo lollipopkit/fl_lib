@@ -90,7 +90,10 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         if key.user_id() != self.me() {
             return Err(TeamError::Invalid("an account key of another account".into()));
         }
-        let client = TeamClient::new(self.client.session().clone());
+        let client = match self.client.identity() {
+            Some(id) => TeamClient::under(self.client.session().clone(), id),
+            None => TeamClient::new(self.client.session().clone()),
+        };
         Ok(Self { client, key, trust: self.trust.clone(), keeper: self.keeper.clone(), opened: Mutex::new(HashMap::new()), records: Mutex::new(HashMap::new()) })
     }
 

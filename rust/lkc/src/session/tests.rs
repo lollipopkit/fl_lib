@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 
@@ -230,4 +231,32 @@ async fn a_due_token_with_nothing_to_renew_it_signs_out_and_says_why() {
     let session = Session::restore(client(&fake), store.clone(), Some(Stored { refresh: None, ..stored(10) })).await;
     assert_eq!(session.access_token().await.unwrap_err().failure, Failure::Rejected);
     assert_eq!(*store.outs.lock().unwrap(), ["the access token ran out and there is no refresh token"]);
+}
+
+#[tokio::test]
+async fn a_session_is_said_ended_once_another_signs_in_or_it_signs_out() {
+    let fake = idp(|_| granted()).await;
+    let session = Arc::new(Session::restore(client(&fake), Memory::default(), Some(stored(3600))).await);
+    let first = session.identity().unwrap();
+    let ended = tokio::spawn({
+        let session = session.clone();
+        async move { session.ended(first).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!ended.is_finished(), "still the one signed in");
+    session.sign_in(Tokens::stored("b2".into(), Some("s2".into()), now_ms() + 3_600_000)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), ended).await.expect("said ended").unwrap();
+    let second = session.identity().unwrap();
+    let mut ended_second = std::pin::pin!(session.ended(second));
+    assert!(futures_util::poll!(&mut ended_second).is_pending(), "second session is still active");
+    session.forget("gone".into()).await;
+    tokio::time::timeout(Duration::from_secs(5), ended_second).await.expect("signed out");
+}
+
+#[tokio::test]
+async fn sessions_of_two_clients_never_share_an_identity() {
+    let fake = idp(|_| granted()).await;
+    let a = Session::restore(client(&fake), Memory::default(), Some(stored(3600))).await;
+    let b = Session::restore(client(&fake), Memory::default(), Some(stored(3600))).await;
+    assert_ne!(a.identity().unwrap(), b.identity().unwrap());
 }

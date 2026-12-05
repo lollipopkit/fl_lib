@@ -52,9 +52,9 @@ abstract interface class SyncLogStore implements SyncFiles {
   /// The batches after [after] of [log], or [SyncLogPage.compacted].
   Future<SyncLogPage> readLog(int after, String? log);
 
-  /// [body] as the snapshot up to [seq]; false when one at or past it is
-  /// there already.
-  Future<bool> putSnapshot(int seq, Uint8List body);
+  /// [body] as [log]'s snapshot up to [seq]; false, nothing written, when
+  /// one at or past it is there already or [log] is no longer the log.
+  Future<bool> putSnapshot(String log, int seq, Uint8List body);
 
   /// The snapshot, null before there is one.
   Future<({String log, int seq, Uint8List body})?> snapshot();
@@ -144,6 +144,11 @@ final class SyncHost {
         return null;
       }),
       'all' => syncReply(() => _rows(SyncRecorder.all())),
+      'stamps' => syncReply(() {
+        final pairs = [for (final p in (a as List).cast<List<Object?>>()) (p[0] as String, p[1] as String)];
+        final map = SyncRecorder.stampsOf(pairs);
+        return [for (final pair in pairs) map[pair]];
+      }),
       'pending' => syncReply(() => _rows(SyncRecorder.pending(a as String? ?? ''))),
       'read' => syncReply(() => _read(a as List)),
       'apply' => syncReply(() async => [
@@ -201,7 +206,10 @@ final class SyncHost {
         };
       }),
       'log.batch' => syncReply(() => _page[a as int], bytes: (r) => r),
-      'log.putSnapshot' => syncReply(() => _log.putSnapshot(a as int, bytes ?? Uint8List(0))),
+      'log.putSnapshot' => syncReply(() {
+        final args = a as Map<String, dynamic>;
+        return _log.putSnapshot(args['log'] as String, args['seq'] as int, bytes ?? Uint8List(0));
+      }),
       'log.snapshot' => syncReply(() => _log.snapshot(), bytes: (r) => r?.body, json: (r) => r == null ? null : {'log': r.log, 'seq': r.seq}),
       _ => Future.value(SyncReply(json: '', error: 'no such call: $method', errorKind: 'host')),
     };

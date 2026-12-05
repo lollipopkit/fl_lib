@@ -123,6 +123,15 @@ fn files_are_one_installation_by_their_digest() {
     let expected: String = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(p.installation_id, expected);
     assert!(install_files(IndexMap::new()).is_err());
+    // An entry for a directory carries nothing; empty directory markers do not
+    // change the file-based installation id.
+    let mut dir = files.clone();
+    dir.insert("icons/".into(), Vec::new());
+    dir.insert("variants/".into(), Vec::new());
+    let p_with_dirs = install_files(dir.clone()).unwrap();
+    assert_eq!(p_with_dirs.installation_id, p.installation_id);
+    dir.insert("icons/".into(), b"x".to_vec());
+    assert!(install_files(dir).is_err());
 }
 
 #[test]

@@ -8,6 +8,7 @@
 /// round trip and a skipped one costs the user an edit.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
@@ -22,9 +23,20 @@ final class _FakeRemote extends RemoteStorage<String> {
   @override
   String identity;
 
+  var configGen = 0;
+
+  @override
+  Object get configToken => (configGen, identity);
+
+  void Function()? onExists;
+
   String? tag;
   var versionTagCalls = 0;
   var existsCalls = 0;
+
+  /// Syncs asking for the version at once, and the most there were.
+  var _asking = 0;
+  var mostAsking = 0;
   var uploadCalls = 0;
 
   /// Whether there is a backup there to download and merge.
@@ -35,9 +47,21 @@ final class _FakeRemote extends RemoteStorage<String> {
   /// Set by a test that models the same file behind a second configuration.
   var _uploads = 0;
 
+  /// Optional gate to pause [versionTag] so tests can verify listener joins
+  /// wait for the active drain to finish.
+  Completer<void>? blockVersionTag;
+
   @override
   Future<String?> versionTag(String relativePath) async {
     versionTagCalls++;
+    _asking++;
+    if (_asking > mostAsking) mostAsking = _asking;
+    if (blockVersionTag case final gate?) {
+      await gate.future;
+    } else {
+      await Future<void>.delayed(Duration.zero);
+    }
+    _asking--;
     final base = tag;
     return base == null ? null : '$base/$_uploads';
   }
@@ -47,6 +71,7 @@ final class _FakeRemote extends RemoteStorage<String> {
   @override
   Future<bool> exists(String relativePath) async {
     existsCalls++;
+    onExists?.call();
     return hasFile;
   }
 
@@ -175,6 +200,32 @@ void main() {
 
   // `throttleMilli: 0` runs the cycle now instead of behind the debounce.
   Future<void> runSync() => syncer.sync(throttleMilli: 0);
+
+  test('a sync asked for by what the starting one tells its listeners joins it', () async {
+    remote.tag = 'etag-1';
+    final gate = Completer<void>();
+    remote.blockVersionTag = gate;
+    final joined = <Future<void>>[];
+    var joinedDone = false;
+    void listener() {
+      if (joined.isEmpty) {
+        final f = syncer.sync(throttleMilli: 0, rs: remote).then((_) => joinedDone = true);
+        joined.add(f);
+      }
+    }
+    syncer.lastFailure.value = 'before';
+    syncer.lastFailure.addListener(listener);
+    addTearDown(() => syncer.lastFailure.removeListener(listener));
+    final first = syncer.sync(throttleMilli: 0, rs: remote);
+    await pumpEventQueue();
+    expect(joined, hasLength(1));
+    expect(joinedDone, isFalse, reason: 'listener sync waits for active drain');
+    gate.complete();
+    await first;
+    await Future.wait(joined);
+    expect(joinedDone, isTrue);
+    expect(remote.mostAsking, 1, reason: 'one drain at a time');
+  });
 
   test('the first sync has no checkpoint and does the full cycle', () async {
     remote.tag = 'etag-1';
@@ -524,5 +575,21 @@ void main() {
 
       expect(syncer.checkpoint, good);
     });
+  });
+
+  test('aborts cycle on A -> B -> A reconfiguration during exists check', () async {
+    remote.tag = 'etag-1';
+    remote.onExists = () {
+      // Simulate reconfiguring away to another endpoint and back to the same identity.
+      remote.identity = 'two';
+      remote.configGen++;
+      remote.identity = 'one';
+      remote.configGen++;
+    };
+    await runSync();
+
+    expect(remote.existsCalls, 1);
+    expect(remote.uploadCalls, 0);
+    expect(syncer.checkpoint, isNull);
   });
 }

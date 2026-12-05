@@ -9,9 +9,11 @@
 //! (`monitor/src/lkc.rs`).
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::{Client, Error, Failure, Tokens, now_ms};
 
@@ -57,9 +59,17 @@ impl std::fmt::Debug for Stored {
 pub struct Session<S: Store> {
     client: Arc<Client>,
     store: S,
-    tokens: Mutex<Option<Tokens>>,
+    tokens: Mutex<(u64, Option<Tokens>)>,
+    /// Told each time a session begins or ends ([Self::ended]).
+    replaced: watch::Sender<()>,
     /// Held across a refresh, and by everything that replaces the tokens.
     refreshing: tokio::sync::Mutex<()>,
+}
+
+/// A session identity no other has had in this process.
+fn next_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl<S: Store> Session<S> {
@@ -78,7 +88,14 @@ impl<S: Store> Session<S> {
             Some(s) => Some(Tokens::stored(s.access, s.refresh, s.expires_at)),
             None => None,
         };
-        Self { client, store, tokens: Mutex::new(tokens), refreshing: tokio::sync::Mutex::new(()) }
+        let generation = next_identity();
+        Self {
+            client,
+            store,
+            tokens: Mutex::new((generation, tokens)),
+            replaced: watch::Sender::new(()),
+            refreshing: tokio::sync::Mutex::new(()),
+        }
     }
 
     pub fn client(&self) -> &Arc<Client> {
@@ -89,12 +106,56 @@ impl<S: Store> Session<S> {
         self.current().is_some()
     }
 
-    fn current(&self) -> Option<Tokens> {
-        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// The session's identity while signed in, `None` when signed out: unique
+    /// in the process, every [Session]'s included, and new whenever a session
+    /// is signed in or ended; a refresh keeps it.
+    pub fn identity(&self) -> Option<u64> {
+        let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        state.1.as_ref().map(|_| state.0)
     }
 
-    fn set(&self, tokens: Option<Tokens>) {
-        *self.tokens.lock().unwrap_or_else(|e| e.into_inner()) = tokens;
+    /// Runs [f] while holding the session state lock if the active session
+    /// identity is still [expected], preventing concurrent session replacement
+    /// between identity validation and [f]'s synchronous state update.
+    pub(crate) fn with_identity<T>(&self, expected: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        (state.1.is_some() && state.0 == expected).then(f)
+    }
+
+    /// Runs [f] with the current session identity while holding the session
+    /// state lock, preventing concurrent session replacement between checking
+    /// the identity and [f]'s synchronous state update.
+    pub(crate) fn with_current_identity<T>(&self, f: impl FnOnce(Option<u64>) -> T) -> T {
+        let state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        f(state.1.as_ref().map(|_| state.0))
+    }
+
+    fn current(&self) -> Option<Tokens> {
+        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    fn replace_session(&self, tokens: Option<Tokens>) {
+        {
+            let mut state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = next_identity();
+            state.1 = tokens;
+        }
+        self.replaced.send_replace(());
+    }
+
+    /// Once session [identity] is over: signed out, or another signed in.
+    pub async fn ended(&self, identity: u64) {
+        let mut replaced = self.replaced.subscribe();
+        while self.identity() == Some(identity) {
+            if replaced.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn set_refreshed(&self, tokens: Tokens) {
+        let mut state = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = Some(tokens);
     }
 
     /// Tokens a sign-in was granted, saved. A session they replace is let go
@@ -116,7 +177,7 @@ impl<S: Store> Session<S> {
         if previous != tokens.refresh {
             self.revoke(previous).await;
         }
-        self.set(Some(tokens));
+        self.replace_session(Some(tokens));
         Ok(())
     }
 
@@ -131,6 +192,20 @@ impl<S: Store> Session<S> {
     pub async fn access_token(&self) -> Result<String, Error> {
         let (token, ended) = {
             let _guard = self.refreshing.lock().await;
+            self.access_token_held().await
+        };
+        self.tell(ended).await;
+        token
+    }
+
+    /// Like [`Session::access_token`], rejecting with [`Failure::Rejected`] if
+    /// the current session identity is no longer `expected_id`.
+    pub async fn access_token_for(&self, expected_id: u64) -> Result<String, Error> {
+        let (token, ended) = {
+            let _guard = self.refreshing.lock().await;
+            if self.identity() != Some(expected_id) {
+                return Err(Error::new(Failure::Rejected, "session changed"));
+            }
             self.access_token_held().await
         };
         self.tell(ended).await;
@@ -165,7 +240,7 @@ impl<S: Store> Session<S> {
                     return (Err(Error::new(Failure::Rejected, format!("saving a refresh: {e}"))), ended);
                 }
                 let access = fresh.access.clone();
-                self.set(Some(fresh));
+                self.set_refreshed(fresh);
                 (Ok(access), None)
             }
             // Never reached the IdP, or refused without saying the token is
@@ -188,9 +263,19 @@ impl<S: Store> Session<S> {
     /// Signed out here only: homebase refused the token, which says nothing
     /// a revocation could still reach.
     pub async fn forget(&self, why: String) {
+        self.forget_for(None, why).await;
+    }
+
+    /// Ends the session only if `expected_id` still matches (or is `None`), so
+    /// a late refusal from a superseded session cannot sign out its replacement.
+    pub async fn forget_for(&self, expected_id: Option<u64>, why: String) {
         let ended = {
             let _guard = self.refreshing.lock().await;
-            self.drop_session(why).await
+            if expected_id.is_some_and(|id| self.identity() != Some(id)) {
+                None
+            } else {
+                self.drop_session(why).await
+            }
         };
         self.tell(ended).await;
     }
@@ -212,7 +297,7 @@ impl<S: Store> Session<S> {
     /// every request waits on the lock.
     async fn drop_session(&self, why: String) -> Option<String> {
         let was = self.current().is_some();
-        self.set(None);
+        self.replace_session(None);
         let saved = self.store.save(None).await;
         was.then(|| match saved {
             Ok(()) => why,

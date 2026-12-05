@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class RateLimitExceededException implements Exception {
@@ -73,6 +74,18 @@ abstract final class SecureStoreProps {
     'bakPwd',
     storage: SecureStore.synced,
     legacy: SecureStore.storage,
+  );
+
+  /// Client-only 128-bit secret key (`S1-XXXXX-…`) combined with [bakPwd]
+  /// before sealing remote sync keys. Never uploaded to any server.
+  ///
+  /// [SecureProp.strict]: a key iCloud Keychain may hold, unread for now, is
+  /// never taken for none, nor one kept on this device alone in its place.
+  static const syncSecretKey = SecureProp(
+    'syncSecretKey',
+    storage: SecureStore.synced,
+    legacy: SecureStore.storage,
+    strict: true,
   );
 
   /// Password of [HiveStore].
@@ -286,12 +299,26 @@ final class SecureProp {
   /// The key of the property.
   final String key;
 
+  /// Where [storage] is a store apart that fails for now (locked, iCloud
+  /// Keychain unreachable), its failure is said instead of answering from
+  /// [legacy] or writing there: what it holds is not known. Only a build
+  /// never entitled to it ([_unavailable]) keeps the value on this device.
+  final bool strict;
+
   /// Creates a [SecureProp] with the given [key] and optional [storage].
-  const SecureProp(this.key, {this.storage = SecureStore.storage, this.legacy});
+  const SecureProp(this.key, {this.storage = SecureStore.storage, this.legacy, this.strict = false});
+
+  /// [e] says this build is not entitled to [SecureStore.synced]
+  /// (`errSecMissingEntitlement`): it never holds anything for it.
+  static bool _unavailable(Object e) => e is PlatformException && e.details == -34018;
 
   /// Whether [legacy] is a store apart from [storage]; a test sets it.
   @visibleForTesting
   static bool? legacyApart;
+
+  /// Whether [storage] is iCloud Keychain, apart from this device's store:
+  /// [SecureStore.synced], or whatever is given a [legacy] beside it.
+  bool get _inICloud => (legacyApart ?? (isIOS || isMacOS)) && (legacy != null || identical(storage, SecureStore.synced));
 
   FlutterSecureStorage? get _legacy =>
       (legacyApart ?? (isIOS || isMacOS)) ? legacy : null;
@@ -319,7 +346,8 @@ final class SecureProp {
     try {
       final value = await storage.read(key: key);
       if (value != null) return value;
-    } catch (e) {
+    } catch (e, s) {
+      if (strict && !_unavailable(e)) Error.throwWithStackTrace(e, s);
       // Not entitled to iCloud Keychain, say: [write] kept it in [legacy].
       dprint('SecureProp $key not read from its store: $e');
     }
@@ -330,13 +358,36 @@ final class SecureProp {
   /// iOS and macOS, in iCloud Keychain, where removing it removes it from
   /// every device. False with no value, or one kept on this device only.
   Future<bool> inSyncedStore() async {
-    if (_legacy == null) return false;
+    if (!_inICloud) return false;
     try {
       return await storage.read(key: key) != null;
     } catch (_) {
       return false;
     }
   }
+
+  /// Removes what this device alone keeps of it, returning whether a synced copy
+  /// stays in iCloud Keychain (and its value when readable; `value: null` with
+  /// `present: true` when the synced store could not be read).
+  Future<({bool present, String? value})> removeHereReturningSynced() async {
+    if (!_inICloud) {
+      await storage.delete(key: key);
+      return (present: false, value: null);
+    }
+    await _legacy?.delete(key: key);
+    // Not known to be absent there: kept, as far as this device can tell.
+    try {
+      final value = await storage.read(key: key);
+      return (present: value != null, value: value);
+    } catch (_) {
+      return (present: true, value: null);
+    }
+  }
+
+  /// Removes what this device alone keeps of it. A value in [storage] stays
+  /// where that is iCloud Keychain, which removing would take from every
+  /// device: true then, and when it cannot be read whether one is there.
+  Future<bool> removeHere() async => (await removeHereReturningSynced()).present;
 
   /// Whether the value is only in [legacy], a store apart: set by an older
   /// build, or refused by [storage]. [write] moves it.
@@ -372,6 +423,7 @@ final class SecureProp {
       // removes it from every device. Nothing changes, and the caller hears
       // so. With none there (iCloud Keychain off, or a build not entitled to
       // it), on this device only rather than not at all.
+      if (strict && !_unavailable(e)) Error.throwWithStackTrace(e, s);
       String? held;
       try {
         held = await storage.read(key: key);

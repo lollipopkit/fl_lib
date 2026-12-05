@@ -12,6 +12,18 @@ final class SyncPasswordMismatch implements Exception {
   String toString() => 'The backup password does not open the sync key of $id';
 }
 
+/// A secret key other than the one the person was shown came here (from
+/// iCloud Keychain, say) before theirs was stored: [held], kept. Replacing it
+/// is theirs to confirm.
+final class SyncSecretKeyChanged implements Exception {
+  const SyncSecretKeyChanged(this.held);
+
+  final String held;
+
+  @override
+  String toString() => 'Another secret key is held here now';
+}
+
 /// No key file is there yet beside what was synced with one: it may only not
 /// have arrived. Tried again at the next sync.
 final class SyncKeyNotHere implements Exception {
@@ -29,6 +41,24 @@ final class SyncPasswordMissing implements Exception {
 
   @override
   String toString() => 'No backup password';
+}
+
+/// The remote sync key exists, but this device has no client-side secret key.
+final class SyncSecretKeyMissing implements Exception {
+  const SyncSecretKeyMissing();
+
+  @override
+  String toString() => 'No sync secret key';
+}
+
+/// A remote payload or server reply failed authentication or rollback checks.
+final class SyncUntrusted implements Exception {
+  const SyncUntrusted(this.detail);
+
+  final String detail;
+
+  @override
+  String toString() => 'Untrusted sync data: $detail';
 }
 
 /// A batch written by a newer build, in a format this one does not read: the
@@ -70,6 +100,9 @@ Object syncException(SyncEngineError e) => switch (e.kind) {
   SyncEngineErrorKind.passwordMismatch => SyncPasswordMismatch(e.detail),
   SyncEngineErrorKind.keyNotHere => SyncKeyNotHere(e.detail),
   SyncEngineErrorKind.passwordMissing => const SyncPasswordMissing(),
+  SyncEngineErrorKind.secretKeyMissing => const SyncSecretKeyMissing(),
+  SyncEngineErrorKind.secretKeyChanged => SyncSecretKeyChanged(e.detail),
+  SyncEngineErrorKind.untrusted => SyncUntrusted(e.detail),
   SyncEngineErrorKind.tooNew => SyncLogTooNew(e.detail),
   SyncEngineErrorKind.refused => SyncRefused(e.detail),
   _ => SyncError(e.kind, e.detail),

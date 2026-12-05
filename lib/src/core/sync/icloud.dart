@@ -79,6 +79,9 @@ final class ICloud implements RemoteStorage<ICloudFile> {
   @override
   String get identity => containerId;
 
+  @override
+  Object get configToken => identity;
+
   /// Kept on `contentChangeDate` and size, unlike WebDAV and Gist.
   ///
   /// There is no revision token to move to — `ICloudFile` carries no version,

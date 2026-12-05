@@ -286,7 +286,7 @@ const INVITE_ROLE: &str = "member";
 /// What a keyed invite signs: epoch [epoch]'s key [key_id] wrapped by
 /// [signer] to the link's [recipient], for joining as a member (an admin is
 /// made by a signed promotion, never by a link).
-/// [INVITE_ROLE] keeps the bytes invites were signed with when they named one.
+/// `INVITE_ROLE` keeps the bytes invites were signed with when they named one.
 pub fn invite_message(team: &[u8; 16], epoch: i64, key_id: &[u8; KEY_LEN], signer: &str, recipient: &str) -> Vec<u8> {
     let mut m = Message::tagged(TAG_INVITE, team, epoch);
     m.raw(key_id).str(signer).str(INVITE_ROLE).str(recipient);
@@ -333,10 +333,16 @@ pub fn sync_batch_message(owner: &str, app: &str, epoch: i64, digest: &[u8; KEY_
     m.0
 }
 
-/// What a log snapshot signs: [epoch], the [seq] it covers, the body's blake3.
-pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
+/// What a log snapshot signs: [epoch], the [log] it is of, the [seq] it
+/// covers, the body's blake3. The log signed too: a server cannot say it is
+/// another log's.
+///
+/// No release signed a snapshot without its log (LK Cloud sync was not open
+/// yet), so none is read the older way: one that fails this is untrusted,
+/// and a device holding the data writes the log a new snapshot.
+pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, log: &str, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
     let mut m = sync_head(b"lkc sync v1 snapshot\0", owner, app);
-    m.raw(&epoch.to_be_bytes()).raw(&seq.to_be_bytes()).raw(digest);
+    m.raw(&epoch.to_be_bytes()).str(log).raw(&seq.to_be_bytes()).raw(digest);
     m.0
 }
 
@@ -545,14 +551,14 @@ mod tests {
             user_key_message("user-1", 2, recipient, &public(1), &public(2)),
             sync_file_message(owner, "serverbox", "backup.age", 3, 7, &digest),
             sync_batch_message(owner, "serverbox", 3, &digest, "idem-key-0000001"),
-            sync_snapshot_message(owner, "serverbox", 3, 42, &digest),
+            sync_snapshot_message(owner, "serverbox", 3, "0198a4b2-6f1c-7d2e-9a3b-4c5d6e7f8091", 42, &digest),
         ];
         let want = [
             "878033e33d6d720a76f005b948a9df27fc6293d80eeda8e2a0677b98a3d6a6e23db6b01bcce750ffd6492aedb78be184ba71c81c1a27640dd04f283832af7308",
             "e6360160769490209350f800fae850fc3a73d545f4b3ccc2b2af6361987fe1ffb6891b0096aa5fd9867b3d9820a38bb503775ccc3b4e16f7a43ec5fa2243cf0e",
             "a7e11feb9002130f43c207ab15e75c337766c270ce577169278d5d7c8984319b2003c4bbb22c2a456a222745adb2a86dc5732d941f8614456aac8bfdd4652a0e",
             "1c2214faee58d0c43fb6ddc1acecd25f75f3a39a580ca48760fa1444809beeb22edd8afb0380208e2deb4c5449912bf3c8dc7ad5219bbf1707439dd81d0bd00f",
-            "35ec72198642ce7a01e389c07eb05cadd6bb93d253fcf9ff8f2a2e0c81bf954320998ca965cd6c00384d172e3612214c7404cf456df026087d987de4e3d53104",
+            "862a24bbdf0ebe1dfa563d07d4246a7dced741b8752c74e6e9a9f3c6959471ecfc1e7bd21b568c8659a46dc25f9491dc0603619b3c6758b13acba977e48b3401",
         ];
         for (m, want) in messages.iter().zip(want) {
             assert_eq!(hex(&sign(&key(1), m)), want);

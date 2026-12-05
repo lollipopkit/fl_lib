@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:fl_lib/src/core/logger.dart';
+import 'package:fl_lib/src/core/lkc/account_key.dart';
 import 'package:fl_lib/src/core/lkc/auth.dart';
 import 'package:fl_lib/src/core/lkc/model.dart';
 import 'package:fl_lib/src/core/rust.dart';
@@ -11,7 +12,10 @@ import 'package:fl_lib/src/rust/api/lkc.dart';
 import 'package:fl_lib/src/rust/api/team.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
 import 'package:fl_lib/src/core/store/secure.dart';
+import 'package:fl_lib/src/core/sync/log/errors.dart';
+import 'package:fl_lib/src/core/sync/log/keys.dart';
 import 'package:fl_lib/src/core/utils/platform/base.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -158,6 +162,72 @@ final class LkcClient {
       _kCatalog,
       (d) => LkcCatalog.fromJson(_Tagged.of(d)!.data),
     );
+    user.addListener(_onUserChanged);
+  }
+
+  LkcSync? _sessionProbe;
+  BigInt? _userSession;
+  var _signInToken = 0;
+  int? _pendingSignInToken;
+  var _settingUser = false;
+  var _accountSessionGen = 0;
+  String? _lastUserId;
+
+  /// Monotonic counter bumped on sign-in, sign-out, and account changes so
+  /// sync cycles detect `A -> B -> A` reconfigurations.
+  int get accountSessionGen => _accountSessionGen;
+
+  void _onUserChanged() {
+    if (_settingUser) return;
+    final nextId = user.value?.id;
+    if (nextId != _lastUserId) {
+      _lastUserId = nextId;
+      _accountSessionGen++;
+    }
+    _pendingSignInToken = null;
+    _userSession = user.value == null ? null : sessionIdentity;
+  }
+
+  void _setUserForSession(LkcUser? u, BigInt? session, {int? clearSignInToken}) {
+    _settingUser = true;
+    try {
+      final nextId = u?.id;
+      final nextSession = u == null ? null : session;
+      if (nextId != _lastUserId ||
+          (nextSession != null && _userSession != null && nextSession != _userSession)) {
+        _accountSessionGen++;
+      }
+      _lastUserId = nextId;
+      if (clearSignInToken != null && _pendingSignInToken == clearSignInToken) {
+        _pendingSignInToken = null;
+      }
+      _userSession = nextSession;
+      user.value = u;
+    } finally {
+      _settingUser = false;
+    }
+  }
+
+  BigInt? _sessionIdentityOf(LkcSession session) {
+    _sessionProbe ??= LkcSync(session: session, app: '_session');
+    return _sessionProbe!.sessionIdentity();
+  }
+
+  /// The active Rust session identity, or null when signed out or before restore.
+  BigInt? get sessionIdentity {
+    final session = _session;
+    if (session == null) return null;
+    return _sessionIdentityOf(session);
+  }
+
+  /// The session identity the current [user] profile was loaded for, or null
+  /// when signed out or while a sign-in is still loading the new profile.
+  BigInt? get userSessionIdentity => _pendingSignInToken != null ? null : _userSession;
+
+  /// Whether [uid] is bound to the currently active session.
+  bool isBoundUser(String uid) {
+    final cur = sessionIdentity;
+    return cur != null && user.value?.id == uid && userSessionIdentity == cur;
   }
 
   /// Per locale: the rows are worded in it.
@@ -220,7 +290,12 @@ final class LkcClient {
     // Kept by no build that reads it: a homebase token of the hand-off
     // sign-in (TODO: rm once no such build is around), or a half-written one.
     if (saved != null && !session.signedIn()) await _saveSession(null);
-    return _session = session;
+    _session = session;
+    _sessionProbe = LkcSync(session: session, app: '_session');
+    if (_pendingSignInToken == null && _userSession == null && user.value != null && session.signedIn()) {
+      _userSession = _sessionProbe!.sessionIdentity();
+    }
+    return session;
   }
 
   /// Written for [LkcSession], which sends a refresh only once its mark is.
@@ -240,28 +315,1006 @@ final class LkcClient {
   /// that listens must be the one that writes, or every upload comes back as
   /// another device's.
   Future<LkcSync> sync(String app) => _syncs[app] ??= _ensureSession()
-      .then((session) => LkcSync(session: session, app: app))
+      .then((session) {
+        final s = LkcSync(session: session, app: app);
+        if (_personalAuth case (final uid, final auth) when isBoundUser(uid)) {
+          s.setPersonalAuth(auth: auth);
+        }
+        _resolvedSyncs[app] = s;
+        return s;
+      })
       .catchError((Object e, StackTrace s) {
         _syncs.remove(app);
+        _resolvedSyncs.remove(app);
         Error.throwWithStackTrace(e, s);
       });
 
   final _syncs = <String, Future<LkcSync>>{};
+  final _resolvedSyncs = <String, LkcSync>{};
+
+  /// Personal-space Ed25519 signing and rollback protection for the signed-in
+  /// account.
+  (String, LkcPersonalAuth)? _personalAuth;
+  (String, Future<bool>)? _personalAuthPending;
+  var _personalAuthGen = 0;
+  final _passphraseOps = <String, Future<void>>{};
+  final _passphraseFlushes = <String, Future<void>>{};
+  final _versionsOps = <String, Future<void>>{};
+
+  /// Device-local marker set once `lkc/identity.age` has been opened or sealed
+  /// with two-factor `(passphrase, secretKey)`, rejecting later passphrase-only
+  /// downgrades.
+  static SecureProp accountKey2faProp(String uid) => SecureProp('lkcAccountKey2fa.$uid');
+
+  static Future<bool> isAccountKey2fa(String uid) async =>
+      (await accountKey2faProp(uid).read(limited: false)) == '1';
+
+  static Future<void> markAccountKey2fa(String uid) =>
+      accountKey2faProp(uid).write('1', limited: false);
+
+  /// What this device has seen signed (`PersonalVersions`): device-local
+  /// only, never synced remotely or overwritten by server state.
+  static SecureProp _personalVersionsProp(String uid) => SecureProp('lkcPersonalVersions.$uid');
+
+  /// Device-local pending old passphrase when a backup password change could
+  /// not yet re-seal `lkc/identity.age` (e.g. offline).
+  static SecureProp _pendingAccountKeyPwdProp(String uid) => SecureProp('lkcAccountKeyPendingPwd.$uid');
+
+  /// Test hook invoked immediately after reading the cached account key during
+  /// [_refetchAccountKey].
+  @visibleForTesting
+  static FutureOr<void> Function(String uid)? debugOnAccountKeyHeldRead;
+
+  /// Detaches personal-space signing auth (and optionally clears the cached
+  /// account key, e.g. after replacing the client-side secret key).
+  Future<void> resetPersonalAuth({bool clearCachedKey = false}) async {
+    final uid = user.value?.id ?? _personalAuth?.$1;
+    _detachPersonalAuth();
+    if (clearCachedKey && uid != null) {
+      await LkcAccountKeyStore.clearHere(uid);
+      // Again: an open begun meanwhile read the key before it went. Not one
+      // of another account signed in since: that key is not this one.
+      final now = user.value?.id;
+      if (now == null || now == uid) _detachPersonalAuth();
+    }
+  }
+
+  /// Personal auth off every sync, and any open under way stale.
+  void _detachPersonalAuth() {
+    _personalAuthGen++;
+    _personalAuth = null;
+    _personalAuthPending = null;
+    for (final s in _resolvedSyncs.values) {
+      s.clearPersonalAuth();
+    }
+  }
+
+  /// Whether an unsigned answer for [name] of [app] is refused on this device
+  /// for the signed-in account; with no [name], for the app's files in
+  /// general. While personal signing cannot be opened here, only what this
+  /// says is unrefused may be read or written unsigned.
+  Future<bool> personalRequiresSignature(String app, {String? name}) async {
+    final uid = user.value?.id;
+    if (uid == null) return false;
+    if (_personalAuth case (final id, final auth) when id == uid) {
+      return auth.requiresSignature(app: app, name: name);
+    }
+    final raw = await _serializeVersions(uid, () => _personalVersionsProp(uid).read(limited: false));
+    if (raw == null || raw.trim().isEmpty) return false;
+    await FlRust.ensureInitialized();
+    return LkcPersonalAuth.versionsRequireSignature(versions: raw, app: app, name: name);
+  }
+
+  /// Why personal signing cannot be opened here ([ensurePersonalAuth] said
+  /// false): what the person is to do about it.
+  Future<Exception> personalAuthUnavailable() async {
+    if (user.value == null) return const LkcException(code: LkcCode.perm, reason: 'signed_out');
+    final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+    if (pwd == null || pwd.isEmpty) return const SyncPasswordMissing();
+    final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+    if (secretKey == null || secretKey.isEmpty) return const SyncSecretKeyMissing();
+    return const LkcException(
+      code: LkcCode.perm,
+      reason: 'personal_auth_unavailable',
+      message: 'Personal sync signing unavailable',
+    );
+  }
+
+  /// Attaches personal-space Ed25519 signing and verification to [app]'s
+  /// [LkcSync] when credentials are available. Returns false when neither a
+  /// cached account key nor the backup password and a secret key (held, or
+  /// made now where the app allows) open one; [personalAuthUnavailable] says
+  /// why.
+  Future<bool> ensurePersonalAuth(String app) async {
+    final uid = user.value?.id;
+    if (uid == null) return false;
+    await _ensureSession();
+    final sid = userSessionIdentity;
+    if (sid == null || !isBoundUser(uid)) return false;
+    SyncKeyring.syncLkcAccount(uid);
+    if (_personalAuth case (final id, final auth)) {
+      if (id == uid) {
+        final gen = _personalAuthGen;
+        await _flushPendingAccountKeyPassphrase(uid);
+        final s = await sync(app);
+        if (gen == _personalAuthGen &&
+            isBoundUser(uid) &&
+            sessionIdentity == sid &&
+            identical(_personalAuth?.$2, auth)) {
+          s.setPersonalAuth(auth: auth);
+          return true;
+        }
+        return false;
+      }
+      // Signed-in account changed without passing through `_clear`.
+      _detachPersonalAuth();
+    }
+    final pending = _personalAuthPending;
+    final Future<bool> job;
+    if (pending != null && pending.$1 == uid) {
+      job = pending.$2;
+    } else {
+      late final Future<bool> created;
+      created = _openPersonalAuth(uid, app, sid).whenComplete(() {
+        if (identical(_personalAuthPending?.$2, created)) {
+          _personalAuthPending = null;
+        }
+      });
+      _personalAuthPending = (uid, created);
+      job = created;
+    }
+    final ready = await job;
+    if (!ready || !isBoundUser(uid) || sessionIdentity != sid) return false;
+    final current = _personalAuth;
+    if (current == null || current.$1 != uid) return false;
+    final auth = current.$2;
+    final gen = _personalAuthGen;
+    final s = await sync(app);
+    // Re-check after awaiting `sync(app)` in case sign-out/switch occurred.
+    if (gen != _personalAuthGen ||
+        !isBoundUser(uid) ||
+        sessionIdentity != sid ||
+        !identical(_personalAuth?.$2, auth)) {
+      return false;
+    }
+    s.setPersonalAuth(auth: auth);
+    for (final existing in _resolvedSyncs.values) {
+      existing.setPersonalAuth(auth: auth);
+    }
+    return true;
+  }
+
+  Future<bool> _openPersonalAuth(String uid, String app, BigInt sid) async {
+    final gen = _personalAuthGen;
+    bool stillValid() => gen == _personalAuthGen && isBoundUser(uid) && sessionIdentity == sid;
+
+    // Flush any deferred passphrase change on `lkc/identity.age` when online.
+    await _flushPendingAccountKeyPassphrase(uid);
+    if (!stillValid()) return false;
+    final keyChanges = _accountKeyChanges;
+    var key = await LkcAccountKeyStore.held(uid);
+    if (!stillValid()) return false;
+    if (key == null) {
+      // Register creation before reading credentials so a concurrent password
+      // change sees this attempt via `creationsSince` and retains its recovery
+      // record until the key file is settled.
+      key = await LkcAccountKeyStore.creating(uid, () async {
+        final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+        if (!stillValid() || pwd == null || pwd.isEmpty) return null;
+        final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+        if (!stillValid()) return null;
+        return secretKey == null || secretKey.isEmpty
+            ? SyncKeyring.withSecretKeyLock(() => _accountKeyWithNewSecretKey(uid, app, pwd, stillValid))
+            : _accountKeyWith(uid, pwd, secretKey, stillValid);
+      });
+      if (key == null || !stillValid()) return false;
+      key = await LkcAccountKeyStore.keep(uid, key, stillValid: stillValid);
+      if (key == null) return false;
+    }
+    // Verify the open was not invalidated while awaiting storage or network.
+    if (!stillValid()) return false;
+    final versionsProp = _personalVersionsProp(uid);
+    final savedVersions =
+        await _serializeVersions(uid, () => versionsProp.read(limited: false)) ?? '';
+    if (!stillValid()) return false;
+    // A key rotated, reset or opened here since it was read: signed with that
+    // one. Nothing awaited after the last check: one kept later finds this
+    // auth attached ([updatePersonalAuthKey]).
+    var signer = key;
+    for (var seen = keyChanges; seen != _accountKeyChanges;) {
+      seen = _accountKeyChanges;
+      final held = await LkcAccountKeyStore.held(uid);
+      if (!stillValid()) return false;
+      if (held != null) signer = held;
+    }
+    final auth = LkcPersonalAuth.open(
+      key: signer,
+      versions: savedVersions,
+      save: (json) => _serializeVersions(uid, () async {
+        if (!stillValid()) return false;
+        try {
+          final previous = await versionsProp.read(limited: false);
+          if (!stillValid()) return false;
+          await versionsProp.write(json, limited: false);
+          if (!stillValid()) {
+            // Session or auth ended while the write was awaited: revert under
+            // `_serializeVersions(uid)` before any newer session for `uid` can
+            // read or write `versionsProp`.
+            try {
+              await versionsProp.write(previous, limited: false);
+            } catch (revertErr) {
+              Loggers.app.warning('Failed to revert personal sync versions after session change', revertErr);
+            }
+            return false;
+          }
+          return true;
+        } catch (e) {
+          Loggers.app.warning('Personal sync versions not saved', e);
+          return false;
+        }
+      }),
+      fetchKey: () => _refetchAccountKey(uid, stillValid),
+    );
+    _personalAuth = (uid, auth);
+    return true;
+  }
+
+  final List<({String uid, String candidate, String stageId})> _pendingExternalCommits = [];
+
+  @visibleForTesting
+  List<String> get debugPendingExternalStageIds => [for (final e in _pendingExternalCommits) e.stageId];
+
+  Future<void> _settleExternalCommit(String uid, String candidate, {String? currentStageId}) async {
+    final canonical = SyncKeyring.normalizeSecretKey(candidate) ?? candidate;
+    final ids = <String>[
+      for (final entry in _pendingExternalCommits)
+        if (entry.uid == uid && entry.candidate == canonical) entry.stageId,
+      if (currentStageId != null &&
+          !_pendingExternalCommits.any((e) => e.uid == uid && e.candidate == canonical && e.stageId == currentStageId))
+        currentStageId,
+    ];
+    for (final id in ids) {
+      await SyncKeyring.commitSecretKey(canonical, stageId: id, account: uid);
+      _pendingExternalCommits.removeWhere((e) => e.uid == uid && e.candidate == canonical && e.stageId == id);
+    }
+    if (!_pendingExternalCommits.any((e) => e.uid == uid && e.candidate == canonical)) {
+      await SyncKeyring.commitSecretKey(canonical, account: uid);
+    }
+  }
+
+  Future<void> _clearExternalCommit(String uid, String candidate) async {
+    final canonical = SyncKeyring.normalizeSecretKey(candidate) ?? candidate;
+    final ids = <String>[
+      for (final entry in _pendingExternalCommits)
+        if (entry.uid == uid && entry.candidate == canonical) entry.stageId,
+    ];
+    for (final id in ids) {
+      await SyncKeyring.clearExternalSecretKeyCommit(canonical, stageId: id, account: uid);
+      _pendingExternalCommits.removeWhere((e) => e.uid == uid && e.candidate == canonical && e.stageId == id);
+    }
+    if (!_pendingExternalCommits.any((e) => e.uid == uid && e.candidate == canonical)) {
+      await SyncKeyring.clearExternalSecretKeyCommit(canonical, account: uid);
+    }
+  }
+
+  /// Clears only [stageId] for an attempt known not to have committed, leaving
+  /// any earlier unresolved stages for [candidate] tracked for settlement.
+  Future<void> _clearExternalStage(String uid, String candidate, String stageId) async {
+    final canonical = SyncKeyring.normalizeSecretKey(candidate) ?? candidate;
+    await SyncKeyring.clearExternalSecretKeyCommit(canonical, stageId: stageId, account: uid);
+    _pendingExternalCommits.removeWhere((e) => e.uid == uid && e.candidate == canonical && e.stageId == stageId);
+  }
+
+  /// The account key opened (made if no device has) with [secretKey], kept
+  /// as two-factor once its file is.
+  Future<LkcAccountKey?> _accountKeyWith(String uid, String pwd, String secretKey, bool Function() stillValid) async {
+    final upgraded = await isAccountKey2fa(uid);
+    if (!stillValid()) return null;
+    LkcOpenedAccountKey? opened;
+    try {
+      final t = await teams();
+      if (!stillValid()) return null;
+      try {
+        opened = await t.accountKey(passphrase: pwd, secretKey: secretKey, allowLegacy: !upgraded);
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
+        if (!stillValid()) return null;
+        final pendingPwd = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+        if (!stillValid()) return null;
+        if (pendingPwd != null) {
+          final candidates = <String>[
+            for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+              if (c.isNotEmpty && c != pwd) c,
+          ];
+          var matchedPending = false;
+          for (final oldPwd in candidates) {
+            if (oldPwd == pwd || oldPwd.isEmpty) continue;
+            if (!stillValid()) return null;
+            try {
+              final candidateOpen = await t.fetchAccountKey(
+                passphrase: oldPwd,
+                secretKey: secretKey,
+                allowLegacy: !upgraded,
+              );
+              if (candidateOpen != null) {
+                matchedPending = true;
+                if (candidateOpen.twoFactor()) {
+                  await markAccountKey2fa(uid);
+                  if (SyncKeyring.ready) await _settleExternalCommit(uid, secretKey);
+                }
+                break;
+              }
+            } on LkcTeamError catch (oldErr) {
+              if (oldErr.kind != LkcTeamErrorKind.wrongPassphrase) {
+                throw _mapTeamError(oldErr, uid);
+              }
+            }
+          }
+          if (matchedPending) {
+            if (!stillValid()) return null;
+            await _flushPendingAccountKeyPassphrase(uid);
+            if (!stillValid()) return null;
+            final allowLegacyNow = !await isAccountKey2fa(uid);
+            if (!stillValid()) return null;
+            try {
+              opened = await t.accountKey(passphrase: pwd, secretKey: secretKey, allowLegacy: allowLegacyNow);
+            } on LkcTeamError catch (reopenErr) {
+              throw _mapTeamError(reopenErr, uid);
+            }
+          }
+        }
+        if (opened == null) {
+          if (!stillValid()) return null;
+          // Preserve any unresolved external write intent: `wrongPassphrase`
+          // cannot distinguish a lost-response commit under an unrecorded old
+          // password from another device's seal. Importing a replacement key
+          // must go through `importSecretKey`, which proves the new key opens
+          // the remote two-factor account key before clearing the guard.
+          throw _mapTeamError(e, uid);
+        }
+      }
+    } on StateError {
+      if (!stillValid()) return null;
+      rethrow;
+    }
+    if (opened.twoFactor()) {
+      await markAccountKey2fa(uid);
+      if (SyncKeyring.ready) await _settleExternalCommit(uid, secretKey);
+    }
+    if (!stillValid()) return null;
+    SyncKeyring.clearAccountKeySealed(uid);
+    return opened.key();
+  }
+
+  /// No secret key here (under [SyncKeyring.withSecretKeyLock]): the account
+  /// key is the first thing sealed with one, made now where the app allows
+  /// and kept once the account key holds it, so nothing is written unsigned
+  /// before. None is made where the account's files are already sealed with
+  /// one: that one is to be imported ([SyncKeyring.secretKeyMissing]).
+  Future<LkcAccountKey?> _accountKeyWithNewSecretKey(String uid, String app, String pwd, bool Function() stillValid) async {
+    final stored = await SecureStoreProps.syncSecretKey.read(limited: false);
+    if (!stillValid()) return null;
+    if (stored != null && stored.isNotEmpty) return _accountKeyWith(uid, pwd, stored, stillValid);
+    // An app that syncs no keys makes no secret key.
+    if (!SyncKeyring.ready) return null;
+    final s = await sync(app);
+    if (!stillValid() || await SyncKeyring.lkcSealedWithSecretKey(s, uid)) return null;
+    final t = await teams();
+    if (!stillValid()) return null;
+    // The password the file opens with: this one, or one it replaced.
+    var sealPwd = pwd;
+    try {
+      // Read only: there and opened by the password alone, or not there.
+      await t.fetchAccountKey(passphrase: pwd, allowLegacy: true);
+    } on LkcTeamError catch (e) {
+      if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
+      if (!stillValid()) return null;
+      final staged = await SyncKeyring.pendingSecretKey();
+      if (!stillValid()) return null;
+      if (staged != null && staged.isNotEmpty) {
+        LkcOpenedAccountKey? recovered;
+        var stagedWrongPassphrase = false;
+        var matchedPendingPassphrase = false;
+        try {
+          recovered = await t.fetchAccountKey(
+            passphrase: pwd,
+            secretKey: staged,
+            allowLegacy: false,
+          );
+        } on LkcTeamError catch (stagedErr) {
+          if (stagedErr.kind != LkcTeamErrorKind.wrongPassphrase) {
+            throw _mapTeamError(stagedErr, uid);
+          }
+          stagedWrongPassphrase = true;
+        }
+        if (stagedWrongPassphrase) {
+          // A password change recorded while `syncSecretKey` was still pending
+          // could not yet re-seal `lkc/identity.age`: check deferred source
+          // passphrases before treating `staged` as rejected.
+          final pendingPwd = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+          if (!stillValid()) return null;
+          if (pendingPwd != null) {
+            final candidates = <String>[
+              for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+                if (c.isNotEmpty && c != pwd) c,
+            ];
+            for (final oldPwd in candidates) {
+              if (oldPwd == pwd || oldPwd.isEmpty) continue;
+              if (!stillValid()) return null;
+              try {
+                final candidateOpen = await t.fetchAccountKey(
+                  passphrase: oldPwd,
+                  secretKey: staged,
+                  allowLegacy: false,
+                );
+                if (candidateOpen != null && candidateOpen.twoFactor()) {
+                  recovered = candidateOpen;
+                  stagedWrongPassphrase = false;
+                  matchedPendingPassphrase = true;
+                  break;
+                }
+              } on LkcTeamError catch (oldErr) {
+                if (oldErr.kind != LkcTeamErrorKind.wrongPassphrase) {
+                  throw _mapTeamError(oldErr, uid);
+                }
+              }
+            }
+          }
+        }
+        if (!stillValid()) return null;
+        if (!stagedWrongPassphrase) {
+          if (recovered == null) return null;
+          if (recovered.twoFactor()) {
+            await markAccountKey2fa(uid);
+            await _settleExternalCommit(uid, staged);
+            if (matchedPendingPassphrase) {
+              await _flushPendingAccountKeyPassphrase(uid);
+            }
+            if (!stillValid()) return null;
+            SyncKeyring.clearAccountKeySealed(uid);
+            final LkcOpenedAccountKey published;
+            try {
+              published = await t.accountKey(
+                passphrase: pwd,
+                secretKey: staged,
+                allowLegacy: false,
+              );
+            } on LkcTeamError catch (pubErr) {
+              throw _mapTeamError(pubErr, uid);
+            }
+            if (!stillValid() || !published.twoFactor()) return null;
+            return published.key();
+          }
+        }
+        // When `stagedWrongPassphrase` is true, preserve any durable
+        // `ext-intent:lkc-account-key` guard: `wrongPassphrase` cannot rule out
+        // a lost-response commit of `staged` under an unrecorded old password.
+        // Verified replacement is unlocked explicitly via `importSecretKey`.
+      }
+      if (!stillValid()) return null;
+      // Sealed by the password alone, with one this one replaced: sealed
+      // again below, then given this password. Else a secret key seals it.
+      final source = await isAccountKey2fa(uid) ? null : await _legacySource(t, uid, pwd, stillValid);
+      if (!stillValid()) return null;
+      if (source == null) {
+        SyncKeyring.accountKeySealed(uid);
+        return null;
+      }
+      sealPwd = source;
+    }
+    if (!stillValid()) return null;
+    final candidate = await SyncKeyring.secretKeyCandidate();
+    if (candidate == null || !stillValid()) return null;
+    final allowLegacy = !await isAccountKey2fa(uid);
+    if (!stillValid()) return null;
+    final stageId = await SyncKeyring.stageExternalSecretKeyCommit(candidate, account: uid);
+    _pendingExternalCommits.add((uid: uid, candidate: candidate, stageId: stageId));
+    if (!stillValid()) {
+      await _clearExternalStage(uid, candidate, stageId);
+      return null;
+    }
+    final LkcOpenedAccountKey opened;
+    try {
+      opened = await t.accountKey(passphrase: sealPwd, secretKey: candidate, allowLegacy: allowLegacy);
+    } on LkcTeamError catch (e) {
+      // Sealed with another device's meanwhile.
+      if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
+      await _clearExternalStage(uid, candidate, stageId);
+      if (!stillValid()) return null;
+      SyncKeyring.accountKeySealed(uid);
+      return null;
+    }
+    if (!opened.twoFactor()) {
+      await _clearExternalStage(uid, candidate, stageId);
+      return null;
+    }
+    await markAccountKey2fa(uid);
+    await _settleExternalCommit(uid, candidate, currentStageId: stageId);
+    if (!stillValid()) return null;
+    if (sealPwd != pwd) await _flushPendingAccountKeyPassphrase(uid);
+    if (!stillValid()) return null;
+    SyncKeyring.clearAccountKeySealed(uid);
+    return opened.key();
+  }
+
+  /// A password the pending record says [pwd] replaced that opens the
+  /// account's file by itself (read only); null when none does.
+  Future<String?> _legacySource(LkcTeams t, String uid, String pwd, bool Function() stillValid) async {
+    final record = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+    if (record == null) return null;
+    for (final old in {...record.sources, ?record.target, ?record.rawFallback}) {
+      if (old.isEmpty || old == pwd || !stillValid()) continue;
+      try {
+        if (await t.fetchAccountKey(passphrase: old, allowLegacy: true) != null) return old;
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) throw _mapTeamError(e, uid);
+      }
+    }
+    return null;
+  }
+
+  /// The account key file read again (another device may have rotated the
+  /// key) and kept here; null when it cannot be.
+  Future<String?> _refetchAccountKey(String uid, bool Function() stillValid) async {
+    try {
+      final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+      final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+      if (pwd == null || pwd.isEmpty || secretKey == null || secretKey.isEmpty) return null;
+      final upgraded = await isAccountKey2fa(uid);
+      if (!stillValid()) return null;
+      final t = await teams();
+      if (!stillValid()) return null;
+      final opened = await t.fetchAccountKey(passphrase: pwd, secretKey: secretKey, allowLegacy: !upgraded);
+      if (opened == null || !stillValid()) return null;
+      final key = opened.key();
+      if (key.userId() != uid) return null;
+      if (opened.twoFactor()) await markAccountKey2fa(uid);
+      if (!stillValid()) return null;
+      final text = key.toText();
+      // Kept only as the signer takes it: a rotation of the key held, the
+      // check and the write with no other change to it between.
+      final kept = await LkcAccountKeyStore.keep(
+        uid,
+        key,
+        stillValid: stillValid,
+        afterRead: () => debugOnAccountKeyHeldRead?.call(uid),
+      );
+      return kept?.toText() == text && stillValid() ? text : null;
+    } catch (e, s) {
+      Loggers.app.warning('Account key not read again', e, s);
+      return null;
+    }
+  }
+
+  static Exception _mapTeamError(LkcTeamError e, String uid) => switch (e.kind) {
+    LkcTeamErrorKind.wrongPassphrase => SyncPasswordMismatch(uid),
+    LkcTeamErrorKind.untrusted => SyncUntrusted(e.detail),
+    LkcTeamErrorKind.signedOut => const LkcException(code: LkcCode.perm),
+    LkcTeamErrorKind.refused => LkcException(code: LkcCode.perm, reason: e.detail, message: e.detail),
+    _ => LkcException(message: e.detail),
+  };
+
+  /// Updates the active personal-space signing key after an account key
+  /// rotation here.
+  /// Counts [updatePersonalAuthKey]: an open under way takes a key kept
+  /// meanwhile.
+  var _accountKeyChanges = 0;
+
+  /// [key] signs from now on: a rotation of the one held takes its place, a
+  /// key of another chain (a reset) opens personal auth anew with it.
+  Future<void> updatePersonalAuthKey(LkcAccountKey key) async {
+    _accountKeyChanges++;
+    if (_personalAuth case (final uid, final auth) when uid == key.userId()) {
+      try {
+        await auth.updateKey(key: key);
+      } on LkcSyncError catch (e) {
+        if (e.kind != LkcSyncErrorKind.untrusted) rethrow;
+        Loggers.app.info('Personal auth opened anew for another account key: $e');
+        if (identical(_personalAuth?.$2, auth)) {
+          _detachPersonalAuth();
+        }
+      }
+    }
+  }
+
+  Future<T> _serializeVersions<T>(String uid, Future<T> Function() op) {
+    final prev = _versionsOps[uid] ?? Future<void>.value();
+    final run = prev.then((_) => op(), onError: (_) => op());
+    final done = run.then((_) {}, onError: (_) {});
+    late final Future<void> tracked;
+    tracked = done.whenComplete(() {
+      if (identical(_versionsOps[uid], tracked)) {
+        _versionsOps.remove(uid);
+      }
+    });
+    _versionsOps[uid] = tracked;
+    return run;
+  }
+
+  Future<void> _serializePassphrase(String uid, Future<void> Function() op) {
+    final prev = _passphraseOps[uid] ?? Future<void>.value();
+    final run = prev.then((_) => op(), onError: (_) => op());
+    late final Future<void> tracked;
+    tracked = run.whenComplete(() {
+      if (identical(_passphraseOps[uid], tracked)) {
+        _passphraseOps.remove(uid);
+      }
+    });
+    _passphraseOps[uid] = tracked;
+    return tracked;
+  }
+
+  static const _pendingPassphraseVersion = 1;
+  static const _pendingPassphraseKeys = {'v', 'sources', 'from', 'target'};
+
+  /// Reads persisted pending passphrase recovery state (`sources` + `target`),
+  /// tracking any unversioned raw-string fallback separately from structured
+  /// recovery sources so a literal JSON-shaped legacy passphrase cannot
+  /// auto-reseal to a parsed `target` without a current/explicit password.
+  static Future<({List<String> sources, String? target, String? rawFallback})?> _readPendingPassphrase(
+    SecureProp prop,
+  ) async {
+    final raw = await prop.read(limited: false);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final hasMarker = decoded['v'] == _pendingPassphraseVersion;
+        final isKnownLegacyShape =
+            decoded.isNotEmpty &&
+            decoded.keys.every(_pendingPassphraseKeys.contains) &&
+            (decoded['sources'] is List || decoded['from'] is String || decoded['target'] is String);
+        if (hasMarker || isKnownLegacyShape) {
+          final sources = <String>[];
+          final rawSources = decoded['sources'];
+          if (rawSources is List) {
+            for (final item in rawSources) {
+              if (item is String && item.isNotEmpty && !sources.contains(item)) {
+                sources.add(item);
+              }
+            }
+          }
+          final from = decoded['from'];
+          if (from is String && from.isNotEmpty && !sources.contains(from)) {
+            sources.insert(0, from);
+          }
+          final rawTarget = decoded['target'];
+          var target = rawTarget is String && rawTarget.isNotEmpty ? rawTarget : null;
+          String? rawFallback;
+          if (!hasMarker) {
+            // Unversioned JSON matching the legacy shape could be either a
+            // pre-v1 structured record or a literal legacy plain-string
+            // passphrase: track the raw text separately so it is only tried
+            // when a current backup password or explicit target is present.
+            if (!decoded.containsKey('sources') && !decoded.containsKey('from') && target != null) {
+              if (!sources.contains(target)) sources.add(target);
+              target = null;
+            }
+            if (!sources.contains(raw) && target != raw) {
+              rawFallback = raw;
+            }
+          }
+          // A versioned structured record with nothing usable: never take its JSON as a passphrase.
+          if (sources.isEmpty && target == null && rawFallback == null) return null;
+          return (sources: sources, target: target, rawFallback: rawFallback);
+        }
+      }
+    } on FormatException {
+      // TODO: remove with the legacy plain-string record (only the source
+      // passphrase) once every install has written a JSON one.
+    }
+    return (sources: const <String>[], target: null, rawFallback: raw);
+  }
+
+  static Future<void> _writePendingPassphrase(
+    SecureProp prop, {
+    required List<String> sources,
+    String? target,
+  }) => prop.write(
+    jsonEncode({
+      'v': _pendingPassphraseVersion,
+      'sources': sources,
+      if (target != null && target.isNotEmpty) 'target': target,
+    }),
+    limited: false,
+  );
+
+  /// Re-seals `lkc/identity.age` after the backup password changes. Persists
+  /// both the candidate source passphrases and the intended target locally
+  /// before resealing so offline or partially completed multi-step changes
+  /// (`A -> B -> C`) recover cleanly without losing track of `B`.
+  /// Awaited as a queued [changePersonalAuthPassphrase] for an account
+  /// begins.
+  @visibleForTesting
+  static Future<void> Function(String uid)? debugInPassphraseChange;
+
+  Future<void> changePersonalAuthPassphrase({
+    required String old,
+    required String newPassphrase,
+  }) async {
+    if (old.isEmpty || newPassphrase.isEmpty || old == newPassphrase) return;
+    // Ensure a saved session is loaded before checking binding; when already
+    // loaded, validate synchronously so a subsequent account switch still
+    // preserves the queued change for the bound initiating account.
+    if (_session == null) {
+      try {
+        await _ensureSession();
+      } catch (_) {
+        return;
+      }
+    }
+    final uid = user.value?.id;
+    final sid = userSessionIdentity;
+    if (uid == null || sid == null || !isBoundUser(uid)) return;
+    await _serializePassphrase(uid, () async {
+      await debugInPassphraseChange?.call(uid);
+      // Always persist the recovery state for the bound account that initiated
+      // the change so a sign-out or account switch while queued never silently
+      // drops `old -> newPassphrase`. Flush immediately only if that account
+      // and session are still bound and active.
+      final pendingProp = _pendingAccountKeyPwdProp(uid);
+      final existing = await _readPendingPassphrase(pendingProp);
+      final sources = <String>[];
+      if (existing != null) {
+        for (final s in existing.sources) {
+          if (!sources.contains(s)) sources.add(s);
+        }
+        if (existing.target case final prevTarget? when !sources.contains(prevTarget)) {
+          sources.add(prevTarget);
+        }
+        if (existing.rawFallback case final raw? when !sources.contains(raw)) {
+          sources.add(raw);
+        }
+      }
+      if (!sources.contains(old)) sources.add(old);
+      await _writePendingPassphrase(pendingProp, sources: sources, target: newPassphrase);
+      if (signedIn && isBoundUser(uid) && sessionIdentity == sid) {
+        await _flushPendingAccountKeyPassphraseUnlocked(uid, targetPassphrase: newPassphrase);
+      }
+    });
+  }
+
+  Future<void> _flushPendingAccountKeyPassphrase(String uid) async {
+    if (_passphraseFlushes[uid] case final existing?) return existing;
+    // None deferred: every call goes on without queueing behind a change.
+    if (await _pendingAccountKeyPwdProp(uid).read(limited: false) == null) return;
+    if (_passphraseFlushes[uid] case final existing?) return existing;
+    late final Future<void> job;
+    job = _serializePassphrase(uid, () => _flushPendingAccountKeyPassphraseUnlocked(uid)).whenComplete(() {
+      if (identical(_passphraseFlushes[uid], job)) {
+        _passphraseFlushes.remove(uid);
+      }
+    });
+    _passphraseFlushes[uid] = job;
+    return job;
+  }
+
+
+  Future<void> _flushPendingAccountKeyPassphraseUnlocked(String uid, {String? targetPassphrase}) async {
+    if (user.value?.id != uid) return;
+    try {
+      await _ensureSession();
+    } catch (_) {}
+    bool sameAccount() => signedIn && isBoundUser(uid);
+    if (!sameAccount()) return;
+    final pendingProp = _pendingAccountKeyPwdProp(uid);
+    final record = await _readPendingPassphrase(pendingProp);
+    if (record == null) return;
+    if (!sameAccount()) return;
+    final storedPwd = targetPassphrase == null ? await SecureStoreProps.bakPwd.read(limited: false) : null;
+    final explicitNewPwd = targetPassphrase ?? (storedPwd != null && storedPwd.isNotEmpty ? storedPwd : null);
+    final newPwd = explicitNewPwd ?? record.target;
+    final secretKey = await SecureStoreProps.syncSecretKey.read(limited: false);
+    if (!sameAccount()) return;
+    if (newPwd == null || newPwd.isEmpty || secretKey == null || secretKey.isEmpty) return;
+
+    // Structured recovery sources may reseal to either an explicit/current
+    // password or the record's own target. A raw-string fallback from an
+    // unversioned record may only reseal when a current backup password or an
+    // explicitly selected target is present.
+    final structuredCandidates = <String>[
+      for (final c in {...record.sources, ?record.target})
+        if (c.isNotEmpty && c != newPwd) c,
+    ];
+    final rawFallback = record.rawFallback;
+    final useRawFallback = explicitNewPwd != null &&
+        rawFallback != null &&
+        rawFallback.isNotEmpty &&
+        rawFallback != newPwd &&
+        !structuredCandidates.contains(rawFallback);
+    final candidates = <String>[
+      ...structuredCandidates,
+      if (useRawFallback) rawFallback,
+    ];
+    if (candidates.isEmpty) {
+      if (rawFallback == null || explicitNewPwd != null) {
+        await pendingProp.write(null, limited: false);
+      }
+      return;
+    }
+    // Persist intended target alongside source candidates before resealing,
+    // without discarding or promoting an unused raw fallback when no explicit
+    // target is available.
+    if ((rawFallback == null || explicitNewPwd != null) &&
+        (record.target != newPwd || !listEquals(candidates, record.sources))) {
+      await _writePendingPassphrase(pendingProp, sources: candidates, target: newPwd);
+    }
+
+    final upgraded = await isAccountKey2fa(uid);
+    if (!sameAccount()) return;
+    try {
+      final t = await teams();
+      if (!sameAccount()) return;
+      final creations = LkcAccountKeyStore.creationsMark(uid);
+      final hasKey = await t.hasAccountKey();
+      if (!sameAccount()) return;
+      if (!hasKey) {
+        // None made yet: nothing to seal again, unless one was being made here
+        // or made since it was asked (with a password the record may name).
+        if (!LkcAccountKeyStore.creationsSince(uid, creations)) await pendingProp.write(null, limited: false);
+        return;
+      }
+
+      for (final oldPwd in candidates) {
+        if (!sameAccount()) return;
+        if (oldPwd == newPwd) continue;
+        try {
+          await t.changeKeyPassphrase(
+            old: oldPwd,
+            new_: newPwd,
+            secretKey: secretKey,
+            allowLegacy: !upgraded,
+          );
+          if (!sameAccount()) return;
+          await markAccountKey2fa(uid);
+          if (!sameAccount()) return;
+          await pendingProp.write(null, limited: false);
+          return;
+        } on LkcTeamError catch (e) {
+          if (e.kind == LkcTeamErrorKind.wrongPassphrase) {
+            // Retain all recorded candidates: `wrongPassphrase` may reflect a
+            // secret-key mismatch rather than an obsolete source passphrase.
+            continue;
+          }
+          Loggers.app.warning('Deferred LK Cloud account key passphrase change failed', e);
+          return;
+        }
+      }
+
+      // None of the recorded source passphrases opened the remote key with the
+      // current secret key; clear the pending record ONLY when the remote key
+      // is confirmed sealed under `(newPwd, secretKey)` (or no longer exists),
+      // never on an ambiguous `wrongPassphrase` mismatch.
+      if (!sameAccount()) return;
+      try {
+        final creationsBeforeFetch = LkcAccountKeyStore.creationsMark(uid);
+        final fetched = await t.fetchAccountKey(
+          passphrase: newPwd,
+          secretKey: secretKey,
+          allowLegacy: !upgraded,
+        );
+        if (!sameAccount()) return;
+        if (fetched == null) {
+          if (!LkcAccountKeyStore.creationsSince(uid, creationsBeforeFetch)) {
+            await pendingProp.write(null, limited: false);
+          }
+        } else if (fetched.twoFactor()) {
+          await markAccountKey2fa(uid);
+          if (!sameAccount()) return;
+          await pendingProp.write(null, limited: false);
+        }
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) {
+          Loggers.app.warning('Deferred LK Cloud account key passphrase verification failed', e);
+        }
+      }
+    } catch (e, s) {
+      Loggers.app.warning('Deferred LK Cloud account key passphrase change failed', e, s);
+    }
+  }
+
+  /// Imports [key] as this device's sync secret key. When an unresolved
+  /// external account-key write intent protects a different key for the
+  /// signed-in account, probes the account's remote `lkc/identity.age` with
+  /// [key] first and clears that account's external intent only upon positive
+  /// two-factor decryption proof.
+  Future<void> importSecretKey(String key, {required String? replacing}) =>
+      SyncKeyring.storeSecretKeyAfter(
+        key,
+        replacing: replacing,
+        prepare: _verifyAndClearExternalIntentForImport,
+      );
+
+  Future<void> _verifyAndClearExternalIntentForImport(String canonical) async {
+    final intent = await SyncKeyring.externalAccountKeyIntent();
+    if (intent == null || intent.key == canonical) return;
+    final uid = user.value?.id;
+    if (uid == null || !intent.owners.contains(uid)) return;
+    await _ensureSession();
+    final sid = userSessionIdentity;
+    if (sid == null || !isBoundUser(uid)) return;
+    bool stillValid() => isBoundUser(uid) && sessionIdentity == sid;
+
+    final pwd = await SecureStoreProps.bakPwd.read(limited: false);
+    if (!stillValid()) return;
+    final pendingPwd = await _readPendingPassphrase(_pendingAccountKeyPwdProp(uid));
+    if (!stillValid()) return;
+    final pwds = <String>[
+      if (pwd != null && pwd.isNotEmpty) pwd,
+      if (pendingPwd != null)
+        for (final c in {...pendingPwd.sources, ?pendingPwd.target, ?pendingPwd.rawFallback})
+          if (c.isNotEmpty && c != pwd) c,
+    ];
+    if (pwds.isEmpty) return;
+
+    final t = await teams();
+    if (!stillValid()) return;
+    var proved = false;
+    for (final candidatePwd in pwds) {
+      if (!stillValid()) return;
+      try {
+        final opened = await t.fetchAccountKey(
+          passphrase: candidatePwd,
+          secretKey: canonical,
+          allowLegacy: false,
+        );
+        if (opened != null && opened.twoFactor()) {
+          proved = true;
+          break;
+        }
+      } on LkcTeamError catch (e) {
+        if (e.kind != LkcTeamErrorKind.wrongPassphrase) {
+          throw _mapTeamError(e, uid);
+        }
+      }
+    }
+    if (!proved || !stillValid()) return;
+    if (SyncKeyring.ready) {
+      await _clearExternalCommit(uid, intent.key);
+    } else {
+      await SyncKeyring.clearExternalAccountKeyIntentWithoutKeys(
+        intent.key,
+        account: uid,
+      );
+    }
+  }
 
   /// The signed-in account's teams and its key ([LkcTeams]), on this
   /// session; see [LkcTeamAccount].
-  Future<LkcTeams> teams() => _teams ??= _ensureSession()
-      .then((session) {
-        final id = user.value?.id;
-        if (id == null) throw StateError('LK Cloud: not signed in');
-        return LkcTeams(session: session, userId: id);
-      })
-      .catchError((Object e, StackTrace s) {
+  Future<LkcTeams> teams() async {
+    final id = user.value?.id;
+    if (id == null) throw StateError('LK Cloud: not signed in');
+    final initSession = _session != null ? sessionIdentity : null;
+    if (_session != null && !isBoundUser(id)) {
+      throw StateError('LK Cloud: not signed in');
+    }
+    bool sameIdentity() => isBoundUser(id) && (initSession == null || sessionIdentity == initSession);
+    if (_teams case (final cachedId, final job)) {
+      if (cachedId == id) {
+        // Made under a session since ended (signed in again): made anew.
+        final made = await job;
+        if (made.current() && sameIdentity()) return made;
+        if (identical(_teams?.$2, job)) _teams = null;
+        if (!sameIdentity()) throw StateError('LK Cloud: not signed in');
+      } else {
         _teams = null;
-        Error.throwWithStackTrace(e, s);
-      });
+      }
+    }
+    late final Future<LkcTeams> created;
+    created = _ensureSession()
+        .then((session) {
+          if (!sameIdentity()) throw StateError('LK Cloud: not signed in');
+          return LkcTeams(session: session, userId: id);
+        })
+        .catchError((Object e, StackTrace s) {
+          if (identical(_teams?.$2, created)) _teams = null;
+          Error.throwWithStackTrace(e, s);
+        });
+    _teams = (id, created);
+    return await created;
+  }
 
-  Future<LkcTeams>? _teams;
+  (String, Future<LkcTeams>)? _teams;
 
   /// Load the saved session and its user. A session the IdP or homebase
   /// refuses is dropped; on any other error it is kept, and the error thrown.
@@ -272,11 +1325,19 @@ final class LkcClient {
     }
     final session = await _ensureSession();
     if (!session.signedIn()) return _signedOut();
-    // The account as last read, until homebase says it again.
-    user.value ??= _cached(
-      _kUser,
-      (d) => LkcUser.fromJson(d as Map<String, dynamic>),
-    );
+    final initSession = _sessionIdentityOf(session);
+    // Show the last-read account in the UI until homebase confirms who owns the
+    // restored session, without binding `_userSession` to an unverified cached
+    // profile (an interrupted sign-in could have saved a different session).
+    if (_pendingSignInToken == null && _userSession == null && user.value == null) {
+      final cachedUser = _cached(
+        _kUser,
+        (d) => LkcUser.fromJson(d as Map<String, dynamic>),
+      );
+      if (cachedUser != null) {
+        _setUserForSession(cachedUser, null);
+      }
+    }
     entitlements.value ??= _cached(
       _kEntitlements,
       (d) => _list(d, LkcEntitlement.fromJson),
@@ -284,7 +1345,14 @@ final class LkcClient {
     try {
       await refresh();
     } on LkcException catch (e) {
-      if (e.isPerm) await forget('homebase refused the account: ${e.message}');
+      // Only forget on a homebase permission refusal for the session `init`
+      // started with (not a local session-change guard or a newer `signIn`).
+      if (e.isPerm &&
+          initSession != null &&
+          _sessionIdentityOf(session) == initSession &&
+          _pendingSignInToken == null) {
+        await forget('homebase refused the account: ${e.message}');
+      }
       rethrow;
     }
   }
@@ -305,10 +1373,18 @@ final class LkcClient {
         DateTime.now().difference(at) < const Duration(minutes: 1);
   }
 
-  Future<LkcUser> _refreshUser() async {
+  Future<LkcUser> _refreshUser({int? signInToken}) async {
+    final session = await _ensureSession();
+    final reqSession = _sessionIdentityOf(session);
     final data = await _call('GET', '/auth/user');
     final u = LkcUser.fromJson(data as Map<String, dynamic>);
-    user.value = u;
+    if (reqSession == null ||
+        _sessionIdentityOf(session) != reqSession ||
+        (signInToken != null ? _pendingSignInToken != signInToken : _pendingSignInToken != null)) {
+      throw const LkcException(reason: 'session_superseded', message: 'Signed-in session changed');
+    }
+    SyncKeyring.syncLkcAccount(u.id);
+    _setUserForSession(u, reqSession, clearSignInToken: signInToken);
     cache.write(_kUser, data);
     return u;
   }
@@ -319,23 +1395,62 @@ final class LkcClient {
     final tokens = await _idp.signIn();
     if (tokens == null) return null;
     final session = await _ensureSession();
+    // Unbind any previous profile before the new session is installed so sync
+    // calls cannot pair the old account ID with the new session during refresh.
+    final signInToken = ++_signInToken;
+    final prevUser = user.value;
+    final prevUserSession = _userSession;
+    _pendingSignInToken = signInToken;
+    _userSession = null;
+    _accountSessionGen++;
+    // Drop cached profile before installing new tokens and wait for the
+    // removals to finish so an interrupted sign-in cannot leave the prior
+    // account's cache beside the new session.
     try {
+      await cache.remove(_kUser);
+      await cache.remove(_kEntitlements);
+      if (cache.read(_kUser) != null || cache.read(_kEntitlements) != null) {
+        throw StateError('LK Cloud: failed to clear cached profile before sign-in');
+      }
       await session.signIn(
         access: tokens.access,
         refresh: tokens.refresh,
         expiresAtMs: tokens.expiresAt.millisecondsSinceEpoch,
       );
-    } on LkcError catch (e) {
-      throw LkcException(message: e.detail);
+    } catch (e) {
+      if (_pendingSignInToken == signInToken) {
+        _pendingSignInToken = null;
+        if (prevUser != null &&
+            user.value?.id == prevUser.id &&
+            prevUserSession != null &&
+            _sessionIdentityOf(session) == prevUserSession) {
+          _userSession = prevUserSession;
+        }
+      }
+      if (e is LkcError) throw LkcException(message: e.detail);
+      rethrow;
     }
+    final installedSession = _sessionIdentityOf(session);
+    // Drop the previous account's team/signing handles immediately once the
+    // new session is installed, before `/auth/user` resolves the new profile.
+    _teams = null;
+    _detachPersonalAuth();
     try {
-      final u = await _refreshUser();
-      user.value = u;
+      final u = await _refreshUser(signInToken: signInToken);
       await refreshEntitlements();
       return u;
     } catch (_) {
-      // Nobody to show for it: let the tokens go rather than keep them.
-      if (user.value == null) await session.signOut(why: 'the account could not be read after signing in');
+      if (_pendingSignInToken == signInToken) {
+        _pendingSignInToken = null;
+      }
+      // Drop the tokens only if this sign-in's installed session is still the
+      // active unbound session (never tear down a newer concurrent sign-in).
+      if (installedSession != null &&
+          _sessionIdentityOf(session) == installedSession &&
+          _userSession != installedSession) {
+        _clear();
+        await session.signOut(why: 'the account could not be read after signing in');
+      }
       rethrow;
     }
   }
@@ -380,11 +1495,14 @@ final class LkcClient {
   }
 
   void _clear() {
-    // Of the account signed in: another's teams are not this one's.
+    // Of the account signed in: another's teams and signing auth are not this one's.
+    _accountSessionGen++;
     _teams = null;
+    _detachPersonalAuth();
+    SyncKeyring.syncLkcAccount(null);
     _refreshedAt = null;
     usage.value = null;
-    user.value = null;
+    _setUserForSession(null, null);
     entitlements.value = null;
     cache
       ..remove(_kUser)
@@ -411,7 +1529,7 @@ final class LkcClient {
 
   Future<void> updateUser({String? name, String? avatar}) async {
     await _call('POST', '/auth/user', body: {'name': ?name, 'avatar': ?avatar});
-    user.value = await _refreshUser();
+    await _refreshUser();
   }
 
   /// Whether the user has a subscription only its app store can cancel. Ask
@@ -627,8 +1745,15 @@ final class LkcClient {
   // Subscriptions
 
   Future<List<LkcEntitlement>> refreshEntitlements() async {
+    final session = await _ensureSession();
+    final reqSession = _sessionIdentityOf(session);
     final data = await _call('GET', '/v2/entitlements');
     final list = _list(data, LkcEntitlement.fromJson);
+    if (reqSession == null ||
+        _sessionIdentityOf(session) != reqSession ||
+        _pendingSignInToken != null) {
+      throw const LkcException(reason: 'session_superseded', message: 'Signed-in session changed');
+    }
     entitlements.value = list;
     cache.write(_kEntitlements, data);
     return list;
@@ -973,11 +2098,8 @@ class LkcCache {
     );
   }
 
-  void remove(String key) {
-    unawaited(
-      PrefStore.shared.remove('$prefix$key', updateLastUpdateTsOnRemove: false),
-    );
-  }
+  FutureOr<void> remove(String key) =>
+      PrefStore.shared.remove('$prefix$key', updateLastUpdateTsOnRemove: false).then((_) {});
 }
 
 /// A cache held in memory only, for tests and for apps without preferences.
