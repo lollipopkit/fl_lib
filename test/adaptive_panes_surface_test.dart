@@ -256,6 +256,42 @@ void main() {
     expect(tester.getSize(find.byKey(_listKey)).width, 320);
     expect(_Session.inits, 1);
   });
+
+  testWidgets('RTL positions divider over the start seam and drags inward', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    double? saved;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: SizedBox(
+            width: 1000,
+            height: 600,
+            child: AdaptivePanes.surface(
+              listWidth: 320,
+              onListWidthChanged: (w) => saved = w,
+              listBuilder: (_, _) => const SizedBox(key: _listKey),
+              surfaceBuilder: (_, _) => const SizedBox(key: _mainKey),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final dividerCenter = tester.getCenter(find.byType(PaneDivider));
+    expect(dividerCenter.dx, moreOrLessEquals(1000 - 320 - Hairline.thickness / 2));
+
+    // Dragging left widens the right-side start pane in RTL.
+    await tester.drag(find.byType(PaneDivider), const Offset(-40, 0));
+    await tester.pump();
+    expect(tester.getSize(find.byKey(_listKey)).width, moreOrLessEquals(360));
+    expect(saved, moreOrLessEquals(360));
+  });
 }
 
 /// A value driven by hand, for a test that steps through an animation.

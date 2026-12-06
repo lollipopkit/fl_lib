@@ -333,6 +333,8 @@ class _AdaptivePanesState extends State<AdaptivePanes>
         final onCollapsed = widget.onCollapsedChanged;
 
         final presence = widget.presence;
+        final isRtl = Directionality.of(context) == TextDirection.rtl;
+        void onDirectionalDrag(double dx) => _onSeamDrag(isRtl ? -dx : dx);
         final body = AnimatedBuilder(
           animation: presence == null
               ? _openness
@@ -390,7 +392,7 @@ class _AdaptivePanesState extends State<AdaptivePanes>
                       // inside would re-wrap on the way out — a list reflowing
                       // as it closes, and 60 relayouts of it to watch.
                       child: OverflowBox(
-                        alignment: Alignment.centerLeft,
+                        alignment: AlignmentDirectional.centerStart,
                         minWidth: split ? width : constraints.maxWidth,
                         maxWidth: split ? width : constraints.maxWidth,
                         child: Builder(
@@ -452,13 +454,14 @@ class _AdaptivePanesState extends State<AdaptivePanes>
               children: [
                 row,
                 if (split && open == 1)
-                  Positioned(
-                    left: (columnWidth + seamWidth / 2 - PaneDivider.hitWidth / 2)
-                        .clamp(0.0, double.infinity),
+                  PositionedDirectional(
+                    start:
+                        (columnWidth + seamWidth / 2 - PaneDivider.hitWidth / 2)
+                            .clamp(0.0, double.infinity),
                     top: 0,
                     bottom: 0,
                     child: PaneDivider(
-                      onDrag: _onSeamDrag,
+                      onDrag: onDirectionalDrag,
                       onDragEnd: _onSeamDragEnd,
                     ),
                   ),
@@ -467,11 +470,11 @@ class _AdaptivePanesState extends State<AdaptivePanes>
                   // column finishes leaving. Placed from the animated width
                   // rather than animated itself — its own curve would run beside
                   // this one, and trail the divider while that is dragged.
-                  Positioned(
+                  PositionedDirectional(
                     // Centred on the seam while there is one, and against the
                     // edge once there is not, which is all the clamp does: the
                     // line is gone by the time it bites.
-                    left:
+                    start:
                         (columnWidth +
                                 seamWidth / 2 -
                                 PaneCollapseHandle.width / 2)
@@ -488,7 +491,7 @@ class _AdaptivePanesState extends State<AdaptivePanes>
                         // The same handlers the line itself is given. The grip
                         // sits on top of it, so without these a drag aimed at
                         // the middle of the seam hit a button and stopped.
-                        onDrag: _onSeamDrag,
+                        onDrag: onDirectionalDrag,
                         onDragEnd: _onSeamDragEnd,
                       ),
                     ),
