@@ -66,11 +66,14 @@ abstract final class SystemUIs {
   /// - [position] initial window position, if not provided or on no connected
   ///   display centers the window
   /// - [listener] optional window event listener
+  /// - [show] whether to show and focus the window immediately; set to `false`
+  ///   when starting minimized to the system tray
   static Future<void> initDesktopWindow({
     required bool hideTitleBar,
     Size? size,
     Offset? position,
     WindowStateListener? listener,
+    bool show = true,
   }) async {
     if (!isDesktop) return;
 
@@ -101,7 +104,7 @@ abstract final class SystemUIs {
     if (!isMacOS) {
       window.backgroundColor = Colors.transparent.toNative();
     }
-    window.isVisibleInTaskbar = true;
+    window.isVisibleInTaskbar = show;
     window.minimumSize = const Size(300, 300).toNative();
     if (size != null && position != null) {
       window.bounds = (position & size).toNative();
@@ -115,8 +118,12 @@ abstract final class SystemUIs {
         window.center();
       }
     }
-    window.show();
-    window.focus();
+    if (show) {
+      window.show();
+      window.focus();
+    } else if (window.isVisible) {
+      window.hide();
+    }
     listener?.attach(window);
   }
 
