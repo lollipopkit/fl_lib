@@ -115,6 +115,8 @@ pub(crate) fn open_with(sealed: &[u8], identities: &[&dyn age::Identity]) -> Res
     Ok(out)
 }
 
+// TODO: migrate team recipients from classic x25519 to age::pq once older clients are retired.
+#[allow(deprecated)]
 pub fn parse_recipient(r: &str) -> Result<age::x25519::Recipient, CryptoError> {
     age::x25519::Recipient::from_str(r).map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
 }
@@ -446,10 +448,12 @@ mod tests {
         assert!(sealed.starts_with(b"age-encryption.org/v1\n"));
         assert_eq!(&open_with(&sealed, &[&k.identity()]).unwrap()[..], b"hello");
 
+        #[allow(deprecated)]
         let member = age::x25519::Identity::generate();
         let wrap = k.wrap(&member.to_public().to_string()).unwrap();
         assert!(wrap.len() <= 1024);
         assert_eq!(TeamKey::unwrap(&wrap, &[&member]).unwrap().id(), k.id());
+        #[allow(deprecated)]
         let other = age::x25519::Identity::generate();
         assert!(TeamKey::unwrap(&wrap, &[&other]).is_err());
     }

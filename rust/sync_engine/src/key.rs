@@ -101,6 +101,8 @@ struct State {
     /// The newest first: what is sealed now, then what was before.
     identities: Vec<String>,
     parsed: Vec<age::x25519::Identity>,
+    // TODO: migrate sync key recipients/identities from x25519 to age::pq once older clients are retired.
+    #[allow(deprecated)]
     recipient: Option<age::x25519::Recipient>,
     epoch: i64,
     /// The file's version and the password that opened it here: a check that
@@ -592,6 +594,7 @@ impl Seal for SyncKey {
     }
 }
 
+#[allow(deprecated)]
 fn generate() -> String {
     use age::secrecy::ExposeSecret;
     age::x25519::Identity::generate().to_string().expose_secret().to_string()

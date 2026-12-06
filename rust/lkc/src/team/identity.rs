@@ -64,6 +64,8 @@ struct Text {
 }
 
 impl AccountKey {
+    // TODO: migrate account key generation from x25519 to age::pq once older clients are retired.
+    #[allow(deprecated)]
     pub fn generate(user_id: &str) -> Self {
         Self { user_id: user_id.to_string(), identities: vec![age::x25519::Identity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
     }
@@ -154,6 +156,7 @@ impl AccountKey {
 
     /// New keys in place of these, the older identities kept to open wraps
     /// not yet rewrapped. The signing key is new too: the old may be known.
+    #[allow(deprecated)]
     pub fn rotated(&self) -> Self {
         let mut identities = vec![age::x25519::Identity::generate()];
         identities.extend(self.identities.iter().take(HISTORY).cloned());
