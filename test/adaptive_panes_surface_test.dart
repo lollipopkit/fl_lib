@@ -248,7 +248,7 @@ void main() {
     await tester.pump();
     expect(
       tester.getSize(find.byKey(_mainKey)).width,
-      moreOrLessEquals(1000 - (320 + PaneDivider.hitWidth) * 0.5),
+      moreOrLessEquals(1000 - (320 + Hairline.thickness) * 0.5),
     );
 
     presence.value = 1;

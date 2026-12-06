@@ -346,7 +346,7 @@ class _AdaptivePanesState extends State<AdaptivePanes>
             // — dropping a full-width divider on the last frame instead would
             // hand what is beside it 13 more points in one step.
             final columnWidth = width * open;
-            final seamWidth = PaneDivider.hitWidth * open;
+            final seamWidth = Hairline.thickness * open;
             // Two columns or one, and folding is not what decides it. A folded
             // column is one the user put away; a window too narrow for two is
             // one that was never on offer, and only the second is something
@@ -400,34 +400,26 @@ class _AdaptivePanesState extends State<AdaptivePanes>
                     ),
                   ),
                 if (split)
-                  // Only the real divider drags, and only when the column is
-                  // at rest. Mid-fold it is a plain line instead: the same
-                  // line in the same place, narrowing and fading with
-                  // everything else, with no grab area to offer for the tenth
-                  // of a second it is on screen. The two are identical at
-                  // `open == 1`, which is the only moment either has to match
-                  // the other.
+                  // Reserve only the 1px hairline in the row so both panes'
+                  // headers and surfaces sit flush against the seam without
+                  // horizontal padding gaps. When at rest (`open == 1`),
+                  // [PaneDivider] overlays the wider hit target in the Stack.
                   if (open == 1)
-                    PaneDivider(onDrag: _onSeamDrag, onDragEnd: _onSeamDragEnd)
+                    const SizedBox(width: Hairline.thickness)
                   else
                     SizedBox(
                       width: seamWidth,
-                      child: Center(
-                        child: ColoredBox(
-                          // Held solid for the first half of the fold and gone
-                          // by the end of it. Faded across the whole of it, a
-                          // line that is merely *moving* would spend most of
-                          // that time looking half-erased.
-                          color: Hairline.color(context).withValues(
-                            alpha:
-                                Hairline.color(context).a *
-                                (open * 2).clamp(0.0, 1.0),
-                          ),
-                          child: const SizedBox(
-                            width: Hairline.thickness,
-                            height: double.infinity,
-                          ),
+                      child: ColoredBox(
+                        // Held solid for the first half of the fold and gone
+                        // by the end of it. Faded across the whole of it, a
+                        // line that is merely *moving* would spend most of
+                        // that time looking half-erased.
+                        color: Hairline.color(context).withValues(
+                          alpha:
+                              Hairline.color(context).a *
+                              (open * 2).clamp(0.0, 1.0),
                         ),
+                        child: const SizedBox.expand(),
                       ),
                     ),
                 if (!keepsList || split)
@@ -459,6 +451,17 @@ class _AdaptivePanesState extends State<AdaptivePanes>
               fit: StackFit.expand,
               children: [
                 row,
+                if (split && open == 1)
+                  Positioned(
+                    left: (columnWidth + seamWidth / 2 - PaneDivider.hitWidth / 2)
+                        .clamp(0.0, double.infinity),
+                    top: 0,
+                    bottom: 0,
+                    child: PaneDivider(
+                      onDrag: _onSeamDrag,
+                      onDragEnd: _onSeamDragEnd,
+                    ),
+                  ),
                 if (grip != null)
                   // Rides the fold, so it arrives at the edge exactly as the
                   // column finishes leaving. Placed from the animated width
