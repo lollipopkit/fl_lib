@@ -129,4 +129,37 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('safeguards update dynamically when edits cross thresholds and keep save available when dirty', (tester) async {
+    await tester.pumpWidget(
+      app(
+        EditorPageArgs(
+          lang: ProgLang.json,
+          text: '{"a":1}',
+          enableHighlight: true,
+          softWrap: true,
+          onSave: (_) => true,
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+
+    var editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+    expect(editor.style?.codeTheme, isNotNull);
+    expect(editor.wordWrap, isTrue);
+    expect(editor.readOnly, isFalse);
+
+    // Cross highlight + wrap + editable thresholds via an edit/paste.
+    editor.controller!.text = 'a' * (kEditorEditableMaxLineLength + 1);
+    await pumpFrames(tester);
+
+    editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+    expect(editor.style?.codeTheme, isNull);
+    expect(editor.wordWrap, isFalse);
+    expect(editor.readOnly, isTrue);
+    // Unsaved edits must still be saveable even after crossing into read-only.
+    expect(find.widgetWithIcon(IconButton, Icons.save), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

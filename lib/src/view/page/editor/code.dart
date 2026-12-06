@@ -133,10 +133,12 @@ class _EditorPageState extends State<EditorPage> {
   var _dirty = false;
   var _saving = false;
 
-  /// Measured when the document loads to guard against syntax-highlighting and
+  /// Measured when the document loads and incrementally updated per modified
+  /// `CodeLineSegment` on edits to guard against syntax-highlighting and
   /// long-line relayout stalls on large or minified files.
   var _contentBytes = 0;
   var _maxLineLength = 0;
+  final _segmentMetrics = Expando<({int byteLength, int maxLineLength})>();
 
   /// The lines last compared: the controller also notifies for the caret and
   /// the selection, which leave the lines as they were.
@@ -199,8 +201,53 @@ class _EditorPageState extends State<EditorPage> {
     final lines = _controller.codeLines;
     if (identical(lines, _comparedLines)) return;
     _comparedLines = lines;
+    final wasHighlight = _highlightEnabled;
+    final wasWrap = _wordWrapEnabled;
+    final wasReadOnly = _readOnly;
+    if (_loaded) {
+      final metrics = _measureCodeLines(lines);
+      _contentBytes = metrics.byteLength;
+      _maxLineLength = metrics.maxLineLength;
+    }
     final dirty = _loaded && !_codeLinesEqual(lines, _savedLines);
-    if (dirty != _dirty) setState(() => _dirty = dirty);
+    final guardsChanged =
+        _highlightEnabled != wasHighlight ||
+        _wordWrapEnabled != wasWrap ||
+        _readOnly != wasReadOnly;
+    if (dirty != _dirty || guardsChanged) {
+      setState(() => _dirty = dirty);
+    }
+  }
+
+  ({int byteLength, int maxLineLength}) _measureCodeLines(CodeLines lines) {
+    var totalBytes = 0;
+    var maxLine = 0;
+    final segments = lines.segments;
+    for (var s = 0; s < segments.length; s++) {
+      final seg = segments[s];
+      // Only `dirty: true` segments are frozen/copy-on-write in `re_editor`;
+      // mutable (`dirty: false`) segments must be re-measured each edit.
+      var cached = seg.dirty ? _segmentMetrics[seg] : null;
+      if (cached == null) {
+        var segBytes = 0;
+        var segMax = 0;
+        final items = seg.codeLines;
+        for (var i = 0; i < items.length; i++) {
+          final text = items[i].text;
+          final m = measureEditorText(text);
+          segBytes += m.byteLength + 1; // +1 for line break
+          if (m.maxLineLength > segMax) segMax = m.maxLineLength;
+        }
+        cached = (byteLength: segBytes, maxLineLength: segMax);
+        if (seg.dirty) _segmentMetrics[seg] = cached;
+      }
+      totalBytes += cached.byteLength;
+      if (cached.maxLineLength > maxLine) maxLine = cached.maxLineLength;
+    }
+    return (
+      byteLength: totalBytes > 0 ? totalBytes - 1 : 0,
+      maxLineLength: maxLine,
+    );
   }
 
   @override
@@ -251,7 +298,7 @@ class _EditorPageState extends State<EditorPage> {
         //     }).toList();
         //   },
         // ),
-        if (!_readOnly)
+        if (!_readOnly || _dirty)
           IconButton(
             icon: const Icon(Icons.save),
             tooltip: libL10n.save,
