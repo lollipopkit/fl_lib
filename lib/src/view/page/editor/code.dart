@@ -13,6 +13,22 @@ const _kSoftWrap = false;
 const _kEnableHighlight = true;
 const _kCloseAfterSave = false;
 
+/// Above this byte size, `re_highlight` degrades super-linearly and is
+/// automatically disabled in favor of plain text rendering.
+const kEditorHighlightMaxBytes = 512 * 1024;
+
+/// Above this single-line character count, regex-based syntax highlighting can
+/// stall on minified bundles and is automatically disabled.
+const kEditorHighlightMaxLineLength = 4096;
+
+/// Above this single-line character count, soft-wrapping causes severe per-key
+/// relayout stalls in `re_editor` and is automatically disabled.
+const kEditorSoftWrapMaxLineLength = 8192;
+
+/// Above this single-line character count, interactive editing in `re_editor`
+/// can block the UI thread; the editor opens in read-only mode instead.
+const kEditorEditableMaxLineLength = 64 * 1024;
+
 /// The return value type
 enum EditorPageRetType { path, text }
 
@@ -65,6 +81,9 @@ final class EditorPageArgs {
   /// The font family to use in the editor
   final String? fontFamily;
 
+  /// Whether the editor should open read-only.
+  final bool readOnly;
+
   const EditorPageArgs({
     this.path,
     this.text,
@@ -78,6 +97,7 @@ final class EditorPageArgs {
     this.closeAfterSave = _kCloseAfterSave,
     this.toolbarController,
     this.fontFamily,
+    this.readOnly = false,
   });
 }
 
@@ -106,10 +126,17 @@ class _EditorPageState extends State<EditorPage> {
   late final _modesMap = _lang?.editorLangs ?? ProgLang.defaultLangModeMap;
   late final _isMarkdown = _lang == ProgLang.markdown;
 
-  /// What was last read or written: unsaved edits are a difference from it.
-  var _savedText = '';
+  /// Snapshot of what was last read or written: shares immutable line segments
+  /// with [_controller.codeLines] so dirty checks neither duplicate the full
+  /// file in RAM nor rejoin the document on every keystroke.
+  CodeLines? _savedLines;
   var _dirty = false;
   var _saving = false;
+
+  /// Measured when the document loads to guard against syntax-highlighting and
+  /// long-line relayout stalls on large or minified files.
+  var _contentBytes = 0;
+  var _maxLineLength = 0;
 
   /// The lines last compared: the controller also notifies for the caret and
   /// the selection, which leave the lines as they were.
@@ -121,6 +148,22 @@ class _EditorPageState extends State<EditorPage> {
 
   /// Markdown opens rendered; the source is one tap away.
   late var _previewing = _isMarkdown;
+
+  bool get _highlightEnabled {
+    if (!(widget.args?.enableHighlight ?? _kEnableHighlight)) return false;
+    if (_contentBytes > kEditorHighlightMaxBytes) return false;
+    if (_maxLineLength > kEditorHighlightMaxLineLength) return false;
+    return true;
+  }
+
+  bool get _wordWrapEnabled {
+    if (!(widget.args?.softWrap ?? _kSoftWrap)) return false;
+    if (_maxLineLength > kEditorSoftWrapMaxLineLength) return false;
+    return true;
+  }
+
+  bool get _readOnly =>
+      (widget.args?.readOnly ?? false) || _maxLineLength > kEditorEditableMaxLineLength;
 
   @override
   void dispose() {
@@ -156,7 +199,7 @@ class _EditorPageState extends State<EditorPage> {
     final lines = _controller.codeLines;
     if (identical(lines, _comparedLines)) return;
     _comparedLines = lines;
-    final dirty = _loaded && _controller.text != _savedText;
+    final dirty = _loaded && !_codeLinesEqual(lines, _savedLines);
     if (dirty != _dirty) setState(() => _dirty = dirty);
   }
 
@@ -208,11 +251,12 @@ class _EditorPageState extends State<EditorPage> {
         //     }).toList();
         //   },
         // ),
-        IconButton(
-          icon: const Icon(Icons.save),
-          tooltip: libL10n.save,
-          onPressed: _loaded && !_saving ? _onSave : null,
-        )
+        if (!_readOnly)
+          IconButton(
+            icon: const Icon(Icons.save),
+            tooltip: libL10n.save,
+            onPressed: _loaded && !_saving ? _onSave : null,
+          )
       ],
     );
   }
@@ -224,18 +268,25 @@ class _EditorPageState extends State<EditorPage> {
     // null family as "start at the fallback list", so the first entry would
     // become the editor's font instead of its last resort.
     final bodyMedium = Theme.of(context).textTheme.bodyMedium;
+    final rootStyle = _codeTheme['root'];
+    final useHighlight = _highlightEnabled;
     return CodeEditor(
       style: CodeEditorStyle(
         fontFamily: widget.args?.fontFamily ?? bodyMedium?.fontFamily,
         fontFamilyFallback: bodyMedium?.fontFamilyFallback,
-        codeTheme: CodeHighlightTheme(
-          languages: _modesMap,
-          theme: _codeTheme,
-        ),
+        textColor: rootStyle?.color,
+        backgroundColor: rootStyle?.backgroundColor,
+        codeTheme: useHighlight
+            ? CodeHighlightTheme(
+                languages: _modesMap,
+                theme: _codeTheme,
+              )
+            : null,
       ),
       controller: _controller,
       findController: _findController,
-      wordWrap: widget.args?.softWrap ?? false,
+      chunkAnalyzer: const NonCodeChunkAnalyzer(),
+      wordWrap: _wordWrapEnabled,
       focusNode: _focusNode,
       indicatorBuilder: (context, editingController, chunkController, notifier) {
         return Row(
@@ -250,7 +301,7 @@ class _EditorPageState extends State<EditorPage> {
         );
       },
       findBuilder: (context, controller, readOnly) => CodeFindPanelView(controller: controller, readOnly: readOnly),
-      readOnly: _saving,
+      readOnly: _saving || _readOnly,
       toolbarController: widget.args?.toolbarController ?? (isMobile ? AdaptiveSelectionToolbarController() : null),
     );
   }
@@ -291,30 +342,42 @@ extension on _EditorPageState {
     final path = widget.args?.path;
     final text = widget.args?.text;
     if (path != null) {
-      final String? code;
+      final EditorFileContent? content;
       try {
-        code = await compute(editorReadUtf8, path);
+        content = await compute(editorReadFile, path);
       } catch (e, s) {
         Loggers.app.warning('Editor: read $path', e, s);
         _closeWith(libL10n.fail);
         return;
       }
-      if (code == null) {
+      if (content == null) {
         _closeWith(libL10n.unsupported);
         return;
       }
       if (!mounted) return;
-      _controller.text = code;
-      // Read back: the editor keeps its own line breaks.
-      _savedText = _controller.text;
+      _contentBytes = content.byteLength;
+      _maxLineLength = content.maxLineLength;
+      if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
+        _previewing = false;
+      }
+      _controller.text = content.text;
+      _savedLines = _controller.codeLines;
+      _comparedLines = _savedLines;
       _markLoaded();
       return;
     }
     // Synchronous, from `initState`: no rebuild needed yet.
     if (text != null) {
+      final metrics = measureEditorText(text);
+      _contentBytes = metrics.byteLength;
+      _maxLineLength = metrics.maxLineLength;
+      if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
+        _previewing = false;
+      }
       _controller.text = text;
-      _savedText = _controller.text;
     }
+    _savedLines = _controller.codeLines;
+    _comparedLines = _savedLines;
     _loaded = true;
   }
 
@@ -329,6 +392,7 @@ extension on _EditorPageState {
     if (_saving) return false;
     _setSaving(true);
     try {
+      final savedLines = _controller.codeLines;
       final text = _controller.text;
       final path = widget.args?.path;
       final EditorPageRet ret;
@@ -349,7 +413,7 @@ extension on _EditorPageState {
       if (onSave != null && !await onSave(ret)) {
         return false;
       }
-      _savedText = text;
+      _savedLines = savedLines;
       _comparedLines = null;
       if (mounted) _onChanged();
       return true;
@@ -392,17 +456,136 @@ extension on _EditorPageState {
   }
 }
 
+/// Decoded UTF-8 file text alongside metrics used for editor guardrails.
+final class EditorFileContent {
+  final String text;
+  final int byteLength;
+  final int maxLineLength;
+
+  const EditorFileContent({
+    required this.text,
+    required this.byteLength,
+    required this.maxLineLength,
+  });
+}
+
 @visibleForTesting
 /// The file as UTF-8 text, or null when it is not text.
 ///
 /// Top-level so it can run in a worker. Bytes and an explicit decode rather
 /// than `readAsString`, so "not text" is an answer instead of the same
 /// `FileSystemException` a missing file throws.
-String? editorReadUtf8(String path) {
+String? editorReadUtf8(String path) => editorReadFile(path)?.text;
+
+@visibleForTesting
+/// Reads [path] as UTF-8 text and computes size/line-length metrics in one pass.
+/// Returns `null` when the bytes are not valid UTF-8.
+EditorFileContent? editorReadFile(String path) {
   final bytes = File(path).readAsBytesSync();
+  final String text;
   try {
-    return utf8.decode(bytes);
+    text = utf8.decode(bytes);
   } on FormatException {
     return null;
   }
+  return EditorFileContent(
+    text: text,
+    byteLength: bytes.length,
+    maxLineLength: _maxLineLengthOf(text),
+  );
+}
+
+@visibleForTesting
+({int byteLength, int maxLineLength}) measureEditorText(String text) {
+  var bytes = 0;
+  var maxLen = 0;
+  var cur = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit == 0x0A || unit == 0x0D) {
+      if (cur > maxLen) maxLen = cur;
+      cur = 0;
+      bytes += 1;
+      continue;
+    }
+    cur++;
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < text.length &&
+        text.codeUnitAt(i + 1) >= 0xDC00 &&
+        text.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      cur++;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  if (cur > maxLen) maxLen = cur;
+  return (byteLength: bytes, maxLineLength: maxLen);
+}
+
+int _maxLineLengthOf(String text) {
+  var maxLen = 0;
+  var cur = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit == 0x0A || unit == 0x0D) {
+      if (cur > maxLen) maxLen = cur;
+      cur = 0;
+    } else {
+      cur++;
+    }
+  }
+  if (cur > maxLen) maxLen = cur;
+  return maxLen;
+}
+
+/// Linear-time equality check over [CodeLines] segments.
+///
+/// `re_editor`'s `CodeLines.equals` falls back to indexed `this[i] != other[i]`
+/// when segment boundaries shift after inserting/deleting lines, which degrades
+/// to O(N^2) on large files. Walking both segment lists with two cursors skips
+/// shared segments in O(1) and compares shifted segments in O(N).
+bool _codeLinesEqual(CodeLines a, CodeLines? b) {
+  if (b == null) return false;
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  if (a.isEmpty) return true;
+  if (a.first != b.first || a.last != b.last) return false;
+
+  final segsA = a.segments;
+  final segsB = b.segments;
+  var sa = 0;
+  var ia = 0;
+  var sb = 0;
+  var ib = 0;
+
+  while (sa < segsA.length && sb < segsB.length) {
+    final listA = segsA[sa].codeLines;
+    final listB = segsB[sb].codeLines;
+    if (ia == 0 && ib == 0 && identical(listA, listB)) {
+      sa++;
+      sb++;
+      continue;
+    }
+    if (ia >= listA.length) {
+      sa++;
+      ia = 0;
+      continue;
+    }
+    if (ib >= listB.length) {
+      sb++;
+      ib = 0;
+      continue;
+    }
+    if (listA[ia] != listB[ib]) return false;
+    ia++;
+    ib++;
+  }
+  return true;
 }
