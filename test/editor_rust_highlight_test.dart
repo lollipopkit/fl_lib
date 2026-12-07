@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:fl_lib/generated/l10n/lib_l10n.dart';
@@ -302,6 +303,65 @@ void main() {
       );
       expect(parseLsAclStatus('-rw-------? 1 u g 10 Jan 1 f', isDarwin: true), isNull);
     });
+
+    test(
+      'stages inside a private 0700 directory and preserves Linux user.* xattrs via in-place fallback',
+      () {
+        // 1) Atomic replacement writes into a private 0700 staging directory on
+        // the same filesystem and cleans it up afterward.
+        final normal = File('${dir.path}/staged_private.txt')
+          ..writeAsStringSync('before\n');
+        String? stageParent;
+        int? stageDirMode;
+        editorWriteCodeLinesSync(
+          normal.path,
+          CodeLines.of(const [CodeLine('after'), CodeLine('')]),
+          TextLineBreak.lf,
+          renameOverride: (from, to) {
+            final stageDir = File(from).parent;
+            stageParent = stageDir.path;
+            stageDirMode = stageDir.statSync().mode & 0xFFF;
+            File(from).renameSync(to);
+          },
+        );
+        expect(stageParent, isNotNull);
+        expect(stageParent, isNot(dir.path));
+        expect(Directory(stageParent!).parent.path, dir.path);
+        expect(stageDirMode, 0x1C0 /* 0700 */);
+        expect(Directory(stageParent!).existsSync(), isFalse);
+        expect(normal.readAsStringSync(), 'after\n');
+
+        // 2) Linux user.* xattr presence triggers in-place write without staging.
+        final xattrFile = File('${dir.path}/with_xattr.txt')
+          ..writeAsStringSync('x1\n');
+        var stagedForXattr = false;
+        editorWriteCodeLinesSync(
+          xattrFile.path,
+          CodeLines.of(const [CodeLine('x2'), CodeLine('')]),
+          TextLineBreak.lf,
+          hasAclOverride: (_) => false,
+          hasUserXattrOverride: (_) => true,
+          createTempOverride: (_) => stagedForXattr = true,
+        );
+        expect(stagedForXattr, isFalse);
+        expect(xattrFile.readAsStringSync(), 'x2\n');
+
+        // 3) NUL-delimited listxattr buffer parsing.
+        expect(
+          containsLinuxUserXattr(
+            Uint8List.fromList('security.selinux\x00user.tag\x00'.codeUnits),
+          ),
+          isTrue,
+        );
+        expect(
+          containsLinuxUserXattr(
+            Uint8List.fromList('security.selinux\x00system.posix_acl\x00'.codeUnits),
+          ),
+          isFalse,
+        );
+      },
+      skip: Platform.isWindows,
+    );
   });
 
   // Rust-dependent tests: setUpAll runs only for this group.
