@@ -78,6 +78,10 @@ abstract class CodeHighlightSession implements RustOpaqueInterface {
   /// avoiding per-line FFI string marshalling on large file open.
   void setText({required String text});
 
+  /// Splits and installs a `\n`-delimited document on a background worker
+  /// thread so large initial loads never block Flutter's UI isolate.
+  Future<void> setTextAsync({required String text});
+
   /// Returns the matched grammar name, or empty string for plaintext.
   String syntaxName();
 }

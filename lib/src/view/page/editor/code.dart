@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
@@ -163,6 +164,13 @@ class _EditorPageState extends State<EditorPage> {
   /// Markdown opens rendered; the source is one tap away.
   late var _previewing = _isMarkdown;
 
+  /// Dynamic rendering prefix limit for ultra-long single lines when soft-wrap
+  /// is off. Starts at [kEditorMaxSingleLineRenderLength] for instant open and
+  /// expands automatically when navigating/searching past the rendered prefix,
+  /// or completely when [_revealFullLongLines] is toggled on.
+  var _singleLineRenderLimit = kEditorMaxSingleLineRenderLength;
+  var _revealFullLongLines = false;
+
   bool get _highlightEnabled {
     if (!(widget.args?.enableHighlight ?? _kEnableHighlight)) return false;
     if (_rustHighlighter != null) {
@@ -219,8 +227,29 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void _onChanged() {
+    // Expand the bounded single-line render window whenever caret/find moves
+    // past the currently rendered prefix so omitted markers stay reachable.
+    var renderExpanded = false;
+    if (_loaded && !_wordWrapEnabled && !_revealFullLongLines) {
+      final sel = _controller.selection;
+      final maxOffset = sel.baseOffset > sel.extentOffset
+          ? sel.baseOffset
+          : sel.extentOffset;
+      if (maxOffset > _singleLineRenderLimit) {
+        const step = kEditorMaxSingleLineRenderLength;
+        final nextLimit = ((maxOffset ~/ step) + 2) * step;
+        if (nextLimit > _singleLineRenderLimit) {
+          _singleLineRenderLimit = nextLimit;
+          renderExpanded = true;
+        }
+      }
+    }
+
     final lines = _controller.codeLines;
-    if (identical(lines, _comparedLines)) return;
+    if (identical(lines, _comparedLines)) {
+      if (renderExpanded) setState(() {});
+      return;
+    }
     _comparedLines = lines;
     final wasHighlight = _highlightEnabled;
     final wasWrap = _wordWrapEnabled;
@@ -235,7 +264,7 @@ class _EditorPageState extends State<EditorPage> {
         _highlightEnabled != wasHighlight ||
         _wordWrapEnabled != wasWrap ||
         _readOnly != wasReadOnly;
-    if (dirty != _dirty || guardsChanged) {
+    if (dirty != _dirty || guardsChanged || renderExpanded) {
       setState(() => _dirty = dirty);
     }
   }
@@ -298,6 +327,22 @@ class _EditorPageState extends State<EditorPage> {
             tooltip: _previewing ? libL10n.edit : libL10n.preview,
             onPressed: _togglePreview,
           ),
+        if (!_previewing &&
+            _loaded &&
+            !_wordWrapEnabled &&
+            _maxLineLength > kEditorMaxSingleLineRenderLength)
+          IconButton(
+            icon: Icon(
+              _revealFullLongLines ? Icons.unfold_less : Icons.unfold_more,
+            ),
+            tooltip: _revealFullLongLines ? libL10n.fold : libL10n.more,
+            onPressed: () => setState(() {
+              _revealFullLongLines = !_revealFullLongLines;
+              if (!_revealFullLongLines) {
+                _singleLineRenderLimit = kEditorMaxSingleLineRenderLength;
+              }
+            }),
+          ),
         if (!_previewing)
           IconButton(
             icon: const Icon(Icons.search),
@@ -358,8 +403,9 @@ class _EditorPageState extends State<EditorPage> {
       findController: _findController,
       chunkAnalyzer: const NonCodeChunkAnalyzer(),
       wordWrap: wordWrap,
-      maxLengthSingleLineRendering:
-          wordWrap ? null : kEditorMaxSingleLineRenderLength,
+      maxLengthSingleLineRendering: (wordWrap || _revealFullLongLines)
+          ? null
+          : _singleLineRenderLimit,
       focusNode: _focusNode,
       indicatorBuilder: (context, editingController, chunkController, notifier) {
         return Row(
@@ -585,34 +631,62 @@ EditorLoadedFile? editorReadCodeLines(String path) {
 bool _writeCodeLinesWorker(
   ({String path, CodeLines lines, TextLineBreak lineBreak}) req,
 ) {
-  _writeCodeLinesSync(req.path, req.lines, req.lineBreak);
+  editorWriteCodeLinesSync(req.path, req.lines, req.lineBreak);
   return true;
 }
 
-/// Writes [lines] to [path] in 64 KB UTF-8 chunks inside a background isolate.
+/// Writes [lines] to [path] in bounded UTF-8 chunks inside a background
+/// isolate.
 ///
-/// For non-symlink paths in a writable directory, creates an exclusive sibling
-/// temp file with restricted `0600` permissions before writing any content,
-/// restores the original file's POSIX mode before atomic rename, and cleans up
-/// the temp file on failure. Falls back to an in-place chunked write when the
-/// target is a symlink, when creating a sibling in the parent directory fails
-/// (e.g. writable file inside a non-writable directory), or when POSIX mode
-/// preservation cannot be enforced on the temp file.
-void _writeCodeLinesSync(
+/// Strategy:
+/// - Symlinks and multi-hard-link files (`nlink > 1`) are written in place so
+///   the existing inode and all linked paths stay consistent.
+/// - Existing targets are verified writable without truncating (`FileMode.append`
+///   probe) before attempting atomic replacement; unwritable targets fail
+///   without being replaced.
+/// - Eligible single-link files write to an exclusive sibling temp file locked
+///   to `0600` before any content is written, then restore original POSIX group
+///   ownership and mode before atomic `renameSync`.
+/// - When creating the sibling fails, preserving ownership/mode fails, or
+///   `renameSync` fails with permission denied (`EACCES`/`EPERM`/Windows
+///   `ERROR_ACCESS_DENIED`), falls back to an in-place write only when the
+///   existing target is verified writable, keeping the temp file until fallback
+///   completes and rethrowing unrelated rename errors.
+@visibleForTesting
+void editorWriteCodeLinesSync(
   String path,
   CodeLines lines,
-  TextLineBreak lineBreak,
-) {
+  TextLineBreak lineBreak, {
+  void Function(String tmpPath)? createTempOverride,
+  void Function(String from, String to)? renameOverride,
+}) {
   final target = File(path);
   final existed = target.existsSync();
   final isLink = FileSystemEntity.isLinkSync(path);
-  final int? origMode = (!Platform.isWindows && existed)
-      ? (target.statSync().mode & 0xFFF)
-      : null;
+
+  // Check target writability up front without truncating or modifying it.
+  if (existed && !_isWritableWithoutTruncate(path)) {
+    throw FileSystemException('Target file is not writable', path);
+  }
 
   if (isLink) {
     _writeChunkedSync(path, lines, lineBreak);
     return;
+  }
+
+  int? origMode;
+  int? origGid;
+  if (!Platform.isWindows && existed) {
+    origMode = target.statSync().mode & 0xFFF;
+    final meta = _posixStatMeta(path);
+    // Preserve the existing inode when the destination has multiple hard links
+    // (or when link count cannot be confirmed), so writes remain visible
+    // through every linked path.
+    if (meta == null || meta.nlink > 1) {
+      _writeChunkedSync(path, lines, lineBreak);
+      return;
+    }
+    origGid = meta.gid;
   }
 
   final tmpPath =
@@ -622,12 +696,16 @@ void _writeCodeLinesSync(
   try {
     // Create the empty sibling exclusively first so no content is ever exposed
     // before restrictive permissions are applied.
-    tmpFile.createSync(exclusive: true);
+    if (createTempOverride != null) {
+      createTempOverride(tmpPath);
+    } else {
+      tmpFile.createSync(exclusive: true);
+    }
     tmpCreated = true;
   } on FileSystemException {
     // Parent directory may be non-writable even when the existing file itself
     // is writable; fall back to direct in-place write (preserving inode/mode).
-    if (existed) {
+    if (existed && _isWritableWithoutTruncate(path)) {
       _writeChunkedSync(path, lines, lineBreak);
       return;
     }
@@ -639,9 +717,7 @@ void _writeCodeLinesSync(
     if (!Platform.isWindows) {
       // Lock down the empty temp file to 0600 before writing any content.
       if (!_chmodSync(tmpPath, 0x180 /* 0600 */)) {
-        _deleteQuietly(tmpFile);
-        tmpCreated = false;
-        if (existed) {
+        if (existed && _isWritableWithoutTruncate(path)) {
           _writeChunkedSync(path, lines, lineBreak);
           return;
         }
@@ -651,34 +727,103 @@ void _writeCodeLinesSync(
 
     _writeChunkedSync(tmpPath, lines, lineBreak);
 
-    if (!Platform.isWindows && origMode != null && origMode != 0x180) {
-      if (!_chmodSync(tmpPath, origMode)) {
-        // Never replace an existing file with broadened/mismatched permissions.
-        _deleteQuietly(tmpFile);
-        tmpCreated = false;
-        _writeChunkedSync(path, lines, lineBreak);
-        return;
+    if (!Platform.isWindows && existed) {
+      // Restore original group ownership and mode before atomic replacement so
+      // neither permissions nor group access drift under process umask/gid.
+      var metadataOk = true;
+      if (origGid != null) {
+        final tmpMeta = _posixStatMeta(tmpPath);
+        if (tmpMeta == null || tmpMeta.gid != origGid) {
+          metadataOk = _chgrpSync(tmpPath, origGid);
+        }
+      }
+      if (metadataOk && origMode != null && origMode != 0x180) {
+        metadataOk = _chmodSync(tmpPath, origMode);
+      }
+      if (!metadataOk) {
+        if (_isWritableWithoutTruncate(path)) {
+          _writeChunkedSync(path, lines, lineBreak);
+          return;
+        }
+        throw FileSystemException('Failed to preserve file metadata', tmpPath);
       }
     }
 
-    tmpFile.renameSync(path);
-    renamed = true;
-  } catch (_) {
+    // Re-verify writability immediately before rename without modifying target.
+    if (existed && !_isWritableWithoutTruncate(path)) {
+      throw FileSystemException('Target file is not writable', path);
+    }
+
+    try {
+      if (renameOverride != null) {
+        renameOverride(tmpPath, path);
+      } else {
+        tmpFile.renameSync(path);
+      }
+      renamed = true;
+    } on FileSystemException catch (e) {
+      if (existed &&
+          _isPermissionDenied(e) &&
+          _isWritableWithoutTruncate(path)) {
+        // Keep temp file intact until the in-place fallback finishes.
+        _writeChunkedSync(path, lines, lineBreak);
+        return;
+      }
+      rethrow;
+    }
+  } finally {
     if (tmpCreated && !renamed) {
       _deleteQuietly(tmpFile);
     }
-    rethrow;
   }
 }
 
+/// Opens [path] with `FileMode.append` (O_WRONLY | O_APPEND, no O_TRUNC) and
+/// closes immediately without writing any bytes, verifying OS write permission
+/// without truncating or modifying the target.
+bool _isWritableWithoutTruncate(String path) {
+  try {
+    final raf = File(path).openSync(mode: FileMode.append);
+    raf.closeSync();
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+bool _isPermissionDenied(FileSystemException e) {
+  final code = e.osError?.errorCode;
+  if (code == null) return false;
+  if (Platform.isWindows) {
+    return code == 5 /* ERROR_ACCESS_DENIED */;
+  }
+  return code == 13 /* EACCES */ || code == 1 /* EPERM */;
+}
+
+/// Writes [lines] to [path] using a chunked UTF-8 encoder that flushes in
+/// bounded slices (<= 64 KiB) even for megabyte single lines and never splits
+/// UTF-16 surrogate pairs across slice boundaries.
 void _writeChunkedSync(
   String path,
   CodeLines lines,
   TextLineBreak lineBreak,
 ) {
-  const flushThreshold = 64 * 1024;
+  const maxSliceUnits = 16 * 1024; // <= 48 KiB UTF-8 per slice
+  const byteFlushThreshold = 64 * 1024;
   final raf = File(path).openSync(mode: FileMode.writeOnly);
-  final buf = StringBuffer();
+  final pendingBytes = BytesBuilder(copy: false);
+
+  void flushBytes() {
+    if (pendingBytes.isEmpty) return;
+    raf.writeFromSync(pendingBytes.takeBytes());
+  }
+
+  final byteSink = _BufferedByteSink(
+    pendingBytes,
+    byteFlushThreshold,
+    flushBytes,
+  );
+  final strSink = utf8.encoder.startChunkedConversion(byteSink);
   try {
     final sep = lineBreak.value;
     final total = lines.length;
@@ -686,30 +831,116 @@ void _writeChunkedSync(
     for (final seg in lines.segments) {
       for (final line in seg.codeLines) {
         written++;
-        buf.write(line.asString(0, lineBreak));
+        _addStringSlicesSafely(
+          strSink,
+          line.asString(0, lineBreak),
+          maxSliceUnits,
+        );
         if (written < total) {
-          buf.write(sep);
-        }
-        if (buf.length >= flushThreshold) {
-          raf.writeFromSync(utf8.encode(buf.toString()));
-          buf.clear();
+          strSink.add(sep);
         }
       }
     }
-    if (buf.isNotEmpty) {
-      raf.writeFromSync(utf8.encode(buf.toString()));
-      buf.clear();
-    }
+    strSink.close();
+    flushBytes();
     raf.flushSync();
   } finally {
     raf.closeSync();
   }
 }
 
+void _addStringSlicesSafely(
+  StringConversionSink sink,
+  String text,
+  int maxSliceUnits,
+) {
+  final len = text.length;
+  if (len == 0) return;
+  if (len <= maxSliceUnits) {
+    sink.add(text);
+    return;
+  }
+  var offset = 0;
+  while (offset < len) {
+    var end = offset + maxSliceUnits < len ? offset + maxSliceUnits : len;
+    // Never split a UTF-16 surrogate pair across slice boundaries.
+    if (end < len) {
+      final lastUnit = text.codeUnitAt(end - 1);
+      if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+        if (end - 1 > offset) {
+          end--;
+        } else {
+          end = offset + 2 <= len ? offset + 2 : len;
+        }
+      }
+    }
+    sink.addSlice(text, offset, end, false);
+    offset = end;
+  }
+}
+
+final class _BufferedByteSink extends ByteConversionSinkBase {
+  _BufferedByteSink(this._builder, this._threshold, this._flush);
+
+  final BytesBuilder _builder;
+  final int _threshold;
+  final VoidCallback _flush;
+
+  @override
+  void add(List<int> chunk) {
+    _builder.add(chunk);
+    if (_builder.length >= _threshold) {
+      _flush();
+    }
+  }
+
+  @override
+  void addSlice(List<int> chunk, int start, int end, bool isLast) {
+    if (end > start) {
+      _builder.add(chunk.sublist(start, end));
+      if (_builder.length >= _threshold) {
+        _flush();
+      }
+    }
+    if (isLast) close();
+  }
+
+  @override
+  void close() => _flush();
+}
+
+({int nlink, int gid})? _posixStatMeta(String path) {
+  try {
+    final abs = File(path).absolute.path;
+    final args = (Platform.isMacOS || Platform.isIOS)
+        ? ['-f', '%l %g', abs]
+        : ['-c', '%h %g', abs];
+    final res = Process.runSync('stat', args);
+    if (res.exitCode != 0) return null;
+    final parts = (res.stdout as String).trim().split(RegExp(r'\s+'));
+    if (parts.length < 2) return null;
+    final nlink = int.tryParse(parts[0]);
+    final gid = int.tryParse(parts[1]);
+    if (nlink == null || gid == null) return null;
+    return (nlink: nlink, gid: gid);
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _chgrpSync(String path, int gid) {
+  try {
+    final res = Process.runSync('chgrp', ['$gid', File(path).absolute.path]);
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 bool _chmodSync(String path, int mode) {
   final octal = (mode & 0xFFF).toRadixString(8).padLeft(4, '0');
   try {
-    final res = Process.runSync('chmod', [octal, path]);
+    final res = Process.runSync('chmod', [octal, File(path).absolute.path]);
     return res.exitCode == 0;
   } catch (_) {
     return false;

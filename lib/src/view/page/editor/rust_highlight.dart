@@ -14,6 +14,15 @@ const _kMaxDartSpanCache = 512;
 /// `maxLength == null`, preventing megabyte single-line tokenization stalls.
 const _kDefaultMaxHighlightUtf16 = 4096;
 
+/// Above this segment count (~512 lines) or single-line UTF-16 length, initial
+/// document preparation and Rust installation run off the UI isolate so the
+/// editor's first layout stays non-blocking.
+const _kAsyncInitSegmentsThreshold = 2;
+const _kAsyncInitLineLenThreshold = 16 * 1024;
+
+String _joinCodeLinesWorker(CodeLines lines) =>
+    lines.asString(TextLineBreak.lf, false);
+
 /// Incremental [CodeHighlightDelegate] backed by `fl_lib`'s pure-Rust
 /// `syntect` + `two-face` engine ([rust_hl.CodeHighlightSession]).
 ///
@@ -28,6 +37,9 @@ class RustCodeHighlightDelegate extends CodeHighlightDelegate {
   final LinkedHashMap<int, _CachedLineSpans> _cache = LinkedHashMap();
 
   CodeLines? _lastLines;
+  CodeLines? _pendingTargetLines;
+  bool _sessionReady = false;
+  int _initEpoch = 0;
   bool _disposed = false;
   bool _catchUpScheduled = false;
   bool _catchUpRunning = false;
@@ -52,15 +64,37 @@ class RustCodeHighlightDelegate extends CodeHighlightDelegate {
 
   /// Synchronizes [lines] into the Rust session using an O(changed lines)
   /// segment diff when a previous snapshot exists.
+  ///
+  /// For large initial documents, joining and installing lines runs off the UI
+  /// isolate so the editor's first layout never stalls; once ready, any edits
+  /// made in the meantime are reconciled and listeners are notified.
   @override
   void syncDocument(CodeLines lines) {
     if (_disposed) return;
+
+    if (!_sessionReady) {
+      if (identical(_pendingTargetLines, lines)) return;
+      final isFirstInit = _pendingTargetLines == null;
+      _pendingTargetLines = lines;
+
+      if (isFirstInit && !_shouldInitAsync(lines)) {
+        _session.setText(text: lines.asString(TextLineBreak.lf, false));
+        _cache.clear();
+        _lastLines = lines;
+        _pendingTargetLines = null;
+        _sessionReady = true;
+        return;
+      }
+
+      if (isFirstInit) {
+        _startAsyncInitialSync(lines);
+      }
+      return;
+    }
+
     final prev = _lastLines;
     if (identical(prev, lines)) return;
-
     if (prev == null) {
-      // Single packed `\n`-delimited FFI transfer instead of marshalling tens
-      // of thousands of individual Dart strings on file open.
       _session.setText(text: lines.asString(TextLineBreak.lf, false));
       _cache.clear();
       _lastLines = lines;
@@ -79,13 +113,57 @@ class RustCodeHighlightDelegate extends CodeHighlightDelegate {
     _cache.removeWhere((lineIndex, _) => lineIndex >= diff.startLine);
   }
 
+  static bool _shouldInitAsync(CodeLines lines) {
+    if (lines.segments.length > _kAsyncInitSegmentsThreshold) return true;
+    for (final seg in lines.segments) {
+      for (final line in seg.codeLines) {
+        if (line.length > _kAsyncInitLineLenThreshold) return true;
+      }
+    }
+    return false;
+  }
+
+  void _startAsyncInitialSync(CodeLines initialLines) {
+    final epoch = ++_initEpoch;
+    unawaited(() async {
+      final joined = await compute(_joinCodeLinesWorker, initialLines);
+      if (_disposed || epoch != _initEpoch) return;
+      await _session.setTextAsync(text: joined);
+      if (_disposed || epoch != _initEpoch) return;
+
+      final latest = _pendingTargetLines;
+      _pendingTargetLines = null;
+      _lastLines = initialLines;
+      _sessionReady = true;
+      _cache.clear();
+
+      // Reconcile any edits that arrived while initial sync was in flight.
+      if (latest != null && !identical(latest, initialLines)) {
+        final diff = diffCodeLinesForHighlight(initialLines, latest);
+        _lastLines = latest;
+        if (diff != null) {
+          _session.applyEdit(
+            startLine: diff.startLine,
+            oldEndLine: diff.oldEndLine,
+            newLines: diff.newLines,
+          );
+        }
+      }
+      notifyListeners();
+    }().catchError((Object _) {
+      if (!_disposed && epoch == _initEpoch) {
+        _pendingTargetLines = null;
+      }
+    }));
+  }
+
   @override
   List<CodeHighlightSpan>? highlightLine(
     int lineIndex,
     String lineText, {
     int? maxLength,
   }) {
-    if (_disposed) return null;
+    if (_disposed || !_sessionReady) return null;
     final limit = maxLength ?? _kDefaultMaxHighlightUtf16;
 
     final cached = _cache.remove(lineIndex);
@@ -155,8 +233,11 @@ class RustCodeHighlightDelegate extends CodeHighlightDelegate {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _initEpoch++;
+    _sessionReady = false;
     _cache.clear();
     _lastLines = null;
+    _pendingTargetLines = null;
     _session.cancel();
     _session.dispose();
     super.dispose();

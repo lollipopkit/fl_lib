@@ -94,6 +94,23 @@ impl CodeHighlightSession {
         self.with_ui_lock(|s| s.set_text(&text));
     }
 
+    /// Splits and installs a `\n`-delimited document on a background worker
+    /// thread so large initial loads never block Flutter's UI isolate.
+    pub fn set_text_async(&self, text: String) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        guard.set_lines(lines);
+    }
+
     /// Replaces the entire document line buffer.
     #[frb(sync)]
     pub fn set_lines(&self, lines: Vec<String>) {

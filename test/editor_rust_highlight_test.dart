@@ -10,8 +10,6 @@ import 'package:re_editor/re_editor.dart';
 import 'rust_lib.dart';
 
 void main() {
-  setUpAll(loadFlRustForTest);
-
   Widget app(EditorPageArgs args) => MaterialApp(
     localizationsDelegates: const [
       LibLocalizations.delegate,
@@ -27,6 +25,7 @@ void main() {
     }
   }
 
+  // Pure-Dart tests: run even in CI jobs that do not build `fl_lib_ffi`.
   group('diffCodeLinesForHighlight', () {
     test('produces minimal 1-line diff on single-line edit in 5,000-line doc', () {
       final raw = List<CodeLine>.generate(5000, (i) => CodeLine('line_$i'));
@@ -102,7 +101,147 @@ void main() {
     });
   });
 
+  group('editorWriteCodeLinesSync atomic save and chunked encoding', () {
+    late Directory dir;
+
+    setUp(() async => dir = await Directory.systemTemp.createTemp('editor-write-'));
+    tearDown(() async {
+      if (!Platform.isWindows) {
+        Process.runSync('chmod', ['-R', 'u+rwX', dir.path]);
+      }
+      await dir.delete(recursive: true);
+    });
+
+    test('falls back to in-place write when sibling temp creation fails', () {
+      final file = File('${dir.path}/target.txt')..writeAsStringSync('old\n');
+      var attemptedTemp = false;
+
+      editorWriteCodeLinesSync(
+        file.path,
+        CodeLines.of(const [CodeLine('updated'), CodeLine('')]),
+        TextLineBreak.lf,
+        createTempOverride: (tmpPath) {
+          attemptedTemp = true;
+          throw FileSystemException(
+            'Permission denied',
+            tmpPath,
+            const OSError('EACCES', 13),
+          );
+        },
+      );
+
+      expect(attemptedTemp, isTrue);
+      expect(file.readAsStringSync(), 'updated\n');
+    });
+
+    test('falls back on permission-denied rename without early temp deletion and rethrows unrelated errors', () {
+      final file = File('${dir.path}/rename_fallback.txt')
+        ..writeAsStringSync('before\n');
+      String? capturedTmp;
+
+      editorWriteCodeLinesSync(
+        file.path,
+        CodeLines.of(const [CodeLine('after'), CodeLine('')]),
+        TextLineBreak.lf,
+        renameOverride: (from, to) {
+          capturedTmp = from;
+          expect(File(from).existsSync(), isTrue);
+          throw FileSystemException(
+            'Permission denied',
+            to,
+            OSError('EACCES', Platform.isWindows ? 5 : 13),
+          );
+        },
+      );
+
+      expect(capturedTmp, isNotNull);
+      expect(File(capturedTmp!).existsSync(), isFalse);
+      expect(file.readAsStringSync(), 'after\n');
+
+      // Unrelated rename failure (e.g. EXDEV/ENOSPC) must propagate and clean up temp.
+      String? failedTmp;
+      expect(
+        () => editorWriteCodeLinesSync(
+          file.path,
+          CodeLines.of(const [CodeLine('never'), CodeLine('')]),
+          TextLineBreak.lf,
+          renameOverride: (from, to) {
+            failedTmp = from;
+            throw const FileSystemException(
+              'No space left on device',
+              '',
+              OSError('ENOSPC', 28),
+            );
+          },
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(failedTmp, isNotNull);
+      expect(File(failedTmp!).existsSync(), isFalse);
+      expect(file.readAsStringSync(), 'after\n');
+    });
+
+    test('flushes >64 KiB single lines with surrogate pairs across slice boundaries losslessly', () {
+      final file = File('${dir.path}/surrogates.txt');
+      // Place a surrogate-pair emoji right across the 16,384 UTF-16 boundary.
+      final bigLine = '${'a' * 16383}🚀${'b' * 65536}🎉';
+      editorWriteCodeLinesSync(
+        file.path,
+        CodeLines.of([CodeLine(bigLine), const CodeLine('tail')]),
+        TextLineBreak.crlf,
+      );
+
+      expect(file.readAsStringSync(), '$bigLine\r\ntail');
+    });
+
+    test(
+      'preserves inode for hard-linked files and refuses unwritable targets',
+      () {
+        // Hard-linked file: saving via path A must remain visible via path B.
+        final linkA = File('${dir.path}/link_a.txt')..writeAsStringSync('v1\n');
+        final linkB = File('${dir.path}/link_b.txt');
+        final ln = Process.runSync('ln', [linkA.path, linkB.path]);
+        expect(ln.exitCode, 0);
+
+        editorWriteCodeLinesSync(
+          linkA.path,
+          CodeLines.of(const [CodeLine('v2'), CodeLine('')]),
+          TextLineBreak.lf,
+        );
+        expect(linkA.readAsStringSync(), 'v2\n');
+        expect(linkB.readAsStringSync(), 'v2\n');
+
+        // Unwritable target (0444): refuse replacement when non-root.
+        final ro = File('${dir.path}/readonly.txt')..writeAsStringSync('keep\n');
+        Process.runSync('chmod', ['0444', ro.path]);
+        var canStillOpenAppend = false;
+        try {
+          final raf = ro.openSync(mode: FileMode.append);
+          raf.closeSync();
+          canStillOpenAppend = true;
+        } on FileSystemException {
+          canStillOpenAppend = false;
+        }
+        if (!canStillOpenAppend) {
+          expect(
+            () => editorWriteCodeLinesSync(
+              ro.path,
+              CodeLines.of(const [CodeLine('overwrite'), CodeLine('')]),
+              TextLineBreak.lf,
+            ),
+            throwsA(isA<FileSystemException>()),
+          );
+          expect(ro.readAsStringSync(), 'keep\n');
+        }
+      },
+      skip: Platform.isWindows,
+    );
+  });
+
+  // Rust-dependent tests: setUpAll runs only for this group.
   group('RustCodeHighlightDelegate', () {
+    setUpAll(loadFlRustForTest);
+
     test('highlights Dart, TOML, and updates multi-line block comments incrementally', () {
       final delegate = RustCodeHighlightDelegate.tryCreate('dart');
       expect(delegate, isNotNull);
@@ -136,48 +275,108 @@ void main() {
       final tomlDelegate = RustCodeHighlightDelegate.tryCreate('/tmp/Cargo.toml');
       expect(tomlDelegate, isNotNull);
       tomlDelegate!.dispose();
+
+      // Plain text filenames resolve to null.
+      expect(RustCodeHighlightDelegate.tryCreate('/tmp/notes.txt'), isNull);
     });
 
-    testWidgets('EditorPage keeps Rust highlighting active on 1MB Dart and 1MB minified JSON', (tester) async {
-      final dir = await tester.runAsync(() => Directory.systemTemp.createTemp('editor-rust-'));
-      addTearDown(() => dir!.delete(recursive: true));
+    testWidgets(
+      'EditorPage keeps Rust highlighting active on >=1 MiB Dart and >=1 MiB minified JSON and reveals omitted long-line text',
+      (tester) async {
+        final dir = await tester.runAsync(
+          () => Directory.systemTemp.createTemp('editor-rust-'),
+        );
+        addTearDown(() => dir!.delete(recursive: true));
 
-      // 1 MB minified single-line JSON: stays highlighted AND editable!
-      final buf = StringBuffer('{');
-      for (var i = 0; i < 40000; i++) {
-        if (i > 0) buf.write(',');
-        buf.write('"k$i":$i');
-      }
-      buf.write('}');
-      final jsonFile = File('${dir!.path}/minified.json');
-      await tester.runAsync(() => jsonFile.writeAsString(buf.toString()));
+        // 1) >= 1 MiB multi-line Dart fixture.
+        final dartBuf = StringBuffer();
+        for (var i = 0; i < 24000; i++) {
+          dartBuf.writeln("final int value$i = $i + 42; // item $i 'dart'");
+        }
+        final dartFile = File('${dir!.path}/large.dart');
+        await tester.runAsync(() => dartFile.writeAsString(dartBuf.toString()));
+        final dartBytes = await tester.runAsync(() => dartFile.length());
+        expect(dartBytes, greaterThanOrEqualTo(1024 * 1024));
 
-      await tester.pumpWidget(
-        app(
-          EditorPageArgs(
-            path: jsonFile.path,
-            enableHighlight: true,
-            softWrap: true,
-            onSave: (_) => true,
+        await tester.pumpWidget(
+          app(
+            EditorPageArgs(
+              path: dartFile.path,
+              enableHighlight: true,
+              onSave: (_) => true,
+            ),
           ),
-        ),
-      );
-      for (var i = 0; i < 100 && find.byType(CodeEditor).evaluate().isEmpty; i++) {
-        await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+        );
+        for (var i = 0; i < 120 && find.byType(CodeEditor).evaluate().isEmpty; i++) {
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+          await tester.pump();
+        }
+        await pumpFrames(tester);
+
+        var editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        expect(editor.style?.codeTheme?.delegate, isA<RustCodeHighlightDelegate>());
+        expect(editor.readOnly, isFalse);
+
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
-      }
-      await pumpFrames(tester);
 
-      final editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
-      expect(editor.style?.codeTheme?.delegate, isA<RustCodeHighlightDelegate>());
-      expect(editor.wordWrap, isFalse);
-      expect(editor.readOnly, isFalse);
-      expect(editor.maxLengthSingleLineRendering, kEditorMaxSingleLineRenderLength);
+        // 2) >= 1 MiB minified single-line JSON fixture.
+        final jsonBuf = StringBuffer('{');
+        for (var i = 0; i < 80000; i++) {
+          if (i > 0) jsonBuf.write(',');
+          jsonBuf.write('"k$i":$i');
+        }
+        jsonBuf.write('}');
+        final jsonFile = File('${dir.path}/minified.json');
+        await tester.runAsync(() => jsonFile.writeAsString(jsonBuf.toString()));
+        final jsonBytes = await tester.runAsync(() => jsonFile.length());
+        expect(jsonBytes, greaterThanOrEqualTo(1024 * 1024));
 
-      await tester.pump(const Duration(milliseconds: 150));
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-    });
+        await tester.pumpWidget(
+          app(
+            EditorPageArgs(
+              path: jsonFile.path,
+              enableHighlight: true,
+              softWrap: true,
+              onSave: (_) => true,
+            ),
+          ),
+        );
+        for (var i = 0; i < 120 && find.byType(CodeEditor).evaluate().isEmpty; i++) {
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+          await tester.pump();
+        }
+        await pumpFrames(tester);
+
+        editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        expect(editor.style?.codeTheme?.delegate, isA<RustCodeHighlightDelegate>());
+        expect(editor.wordWrap, isFalse);
+        expect(editor.readOnly, isFalse);
+        expect(editor.maxLengthSingleLineRendering, kEditorMaxSingleLineRenderLength);
+
+        // Moving selection beyond the initial rendered prefix expands the window.
+        editor.controller!.selection = const CodeLineSelection.collapsed(
+          index: 0,
+          offset: 10000,
+        );
+        await pumpFrames(tester);
+        editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        expect(editor.maxLengthSingleLineRendering, greaterThan(10000));
+
+        // Explicit AppBar reveal button toggles full single-line rendering.
+        final revealBtn = find.widgetWithIcon(IconButton, Icons.unfold_more);
+        expect(revealBtn, findsOneWidget);
+        await tester.tap(revealBtn);
+        await pumpFrames(tester);
+        editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        expect(editor.maxLengthSingleLineRendering, isNull);
+
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
 
     testWidgets('EditorPage preserves CRLF line endings on streaming save', (tester) async {
       final dir = await tester.runAsync(() => Directory.systemTemp.createTemp('editor-crlf-'));
@@ -280,24 +479,38 @@ void main() {
         expect(modeAfter, 0x180 /* 0600 */);
         expect(await tester.runAsync(() => secret.readAsString()), 'TOKEN=new\n');
 
-        // 2) Writable file inside a non-writable (0555) directory still saves via fallback.
+        // 2) Writable file inside a non-writable (0555) directory: verify
+        // sibling creation is actually rejected before asserting fallback save.
         await tester.runAsync(() async => Process.runSync('chmod', ['0555', dir.path]));
-        saveDone = Completer<void>();
-        editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
-        editor.controller!.codeLines = CodeLines.of(const [
-          CodeLine('TOKEN=fallback'),
-          CodeLine(''),
-        ]);
-        await pumpFrames(tester);
+        final siblingBlocked = await tester.runAsync(() async {
+          final probe = File('${dir.path}/.probe_create');
+          try {
+            probe.createSync(exclusive: true);
+            probe.deleteSync();
+            return false;
+          } on FileSystemException {
+            return true;
+          }
+        });
 
-        await tester.tap(find.widgetWithIcon(IconButton, Icons.save));
-        for (var i = 0; i < 80 && !saveDone.isCompleted; i++) {
-          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
-          await tester.pump();
+        if (siblingBlocked == true) {
+          saveDone = Completer<void>();
+          editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+          editor.controller!.codeLines = CodeLines.of(const [
+            CodeLine('TOKEN=fallback'),
+            CodeLine(''),
+          ]);
+          await pumpFrames(tester);
+
+          await tester.tap(find.widgetWithIcon(IconButton, Icons.save));
+          for (var i = 0; i < 80 && !saveDone.isCompleted; i++) {
+            await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+            await tester.pump();
+          }
+          expect(saveDone.isCompleted, isTrue);
+          expect(await tester.runAsync(() => secret.readAsString()), 'TOKEN=fallback\n');
+          expect(await tester.runAsync(() async => secret.statSync().mode & 0xFFF), 0x180);
         }
-        expect(saveDone.isCompleted, isTrue);
-        expect(await tester.runAsync(() => secret.readAsString()), 'TOKEN=fallback\n');
-        expect(await tester.runAsync(() async => secret.statSync().mode & 0xFFF), 0x180);
 
         await tester.pump(const Duration(milliseconds: 150));
         await tester.pumpWidget(const SizedBox.shrink());
