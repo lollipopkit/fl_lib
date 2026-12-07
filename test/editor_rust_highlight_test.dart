@@ -225,5 +225,85 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
     });
+
+    testWidgets(
+      'EditorPage preserves 0600 permissions and saves writable files in read-only directories',
+      (tester) async {
+        final dir = await tester.runAsync(
+          () => Directory.systemTemp.createTemp('editor-perms-'),
+        );
+        addTearDown(() async {
+          Process.runSync('chmod', ['0755', dir!.path]);
+          await dir.delete(recursive: true);
+        });
+
+        // 1) Restrictive 0600 file must remain 0600 after atomic save.
+        final secret = File('${dir!.path}/secret.env');
+        await tester.runAsync(() async {
+          await secret.writeAsString('TOKEN=old\n');
+          Process.runSync('chmod', ['0600', secret.path]);
+        });
+
+        var saveDone = Completer<void>();
+        await tester.pumpWidget(
+          app(
+            EditorPageArgs(
+              path: secret.path,
+              onSave: (_) {
+                if (!saveDone.isCompleted) saveDone.complete();
+                return true;
+              },
+            ),
+          ),
+        );
+        for (var i = 0; i < 80 && find.byType(CodeEditor).evaluate().isEmpty; i++) {
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+          await tester.pump();
+        }
+        await pumpFrames(tester);
+
+        var editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        editor.controller!.codeLines = CodeLines.of(const [
+          CodeLine('TOKEN=new'),
+          CodeLine(''),
+        ]);
+        await pumpFrames(tester);
+
+        await tester.tap(find.widgetWithIcon(IconButton, Icons.save));
+        for (var i = 0; i < 80 && !saveDone.isCompleted; i++) {
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+          await tester.pump();
+        }
+        expect(saveDone.isCompleted, isTrue);
+
+        final modeAfter = await tester.runAsync(() async => secret.statSync().mode & 0xFFF);
+        expect(modeAfter, 0x180 /* 0600 */);
+        expect(await tester.runAsync(() => secret.readAsString()), 'TOKEN=new\n');
+
+        // 2) Writable file inside a non-writable (0555) directory still saves via fallback.
+        await tester.runAsync(() async => Process.runSync('chmod', ['0555', dir.path]));
+        saveDone = Completer<void>();
+        editor = tester.widget<CodeEditor>(find.byType(CodeEditor));
+        editor.controller!.codeLines = CodeLines.of(const [
+          CodeLine('TOKEN=fallback'),
+          CodeLine(''),
+        ]);
+        await pumpFrames(tester);
+
+        await tester.tap(find.widgetWithIcon(IconButton, Icons.save));
+        for (var i = 0; i < 80 && !saveDone.isCompleted; i++) {
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 20)));
+          await tester.pump();
+        }
+        expect(saveDone.isCompleted, isTrue);
+        expect(await tester.runAsync(() => secret.readAsString()), 'TOKEN=fallback\n');
+        expect(await tester.runAsync(() async => secret.statSync().mode & 0xFFF), 0x180);
+
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+      skip: Platform.isWindows,
+    );
   });
 }

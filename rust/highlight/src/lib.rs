@@ -281,11 +281,17 @@ pub fn resolve_syntax(hint: &str) -> Option<&'static SyntaxReference> {
         }
     }
     if let Some((_, ext)) = basename.rsplit_once('.') {
-        if let Some(s) = ss.find_syntax_by_extension(ext) {
+        if let Some(s) = ss
+            .find_syntax_by_extension(ext)
+            .filter(|s| s.name != "Plain Text")
+        {
             return Some(s);
         }
         let lower_ext = ext.to_ascii_lowercase();
-        if let Some(s) = ss.find_syntax_by_extension(&lower_ext) {
+        if let Some(s) = ss
+            .find_syntax_by_extension(&lower_ext)
+            .filter(|s| s.name != "Plain Text")
+        {
             return Some(s);
         }
     }
@@ -879,6 +885,8 @@ mod tests {
         }
         assert!(resolve_syntax("plaintext").is_none());
         assert!(resolve_syntax("").is_none());
+        assert!(resolve_syntax("/tmp/notes.txt").is_none());
+        assert!(resolve_syntax("README.TXT").is_none());
     }
 
     #[test]

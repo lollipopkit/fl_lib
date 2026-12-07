@@ -591,22 +591,94 @@ bool _writeCodeLinesWorker(
 
 /// Writes [lines] to [path] in 64 KB UTF-8 chunks inside a background isolate.
 ///
-/// For non-symlink paths, writes to a sibling temporary file and atomically
-/// renames into place so an I/O error never leaves the target truncated.
-/// Symlinks are written in place to preserve the link and its target metadata.
+/// For non-symlink paths in a writable directory, creates an exclusive sibling
+/// temp file with restricted `0600` permissions before writing any content,
+/// restores the original file's POSIX mode before atomic rename, and cleans up
+/// the temp file on failure. Falls back to an in-place chunked write when the
+/// target is a symlink, when creating a sibling in the parent directory fails
+/// (e.g. writable file inside a non-writable directory), or when POSIX mode
+/// preservation cannot be enforced on the temp file.
 void _writeCodeLinesSync(
   String path,
   CodeLines lines,
   TextLineBreak lineBreak,
 ) {
-  const flushThreshold = 64 * 1024;
+  final target = File(path);
+  final existed = target.existsSync();
   final isLink = FileSystemEntity.isLinkSync(path);
-  final writePath = isLink
-      ? path
-      : '$path.fl_tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}';
-  final raf = File(writePath).openSync(mode: FileMode.writeOnly);
-  final buf = StringBuffer();
+  final int? origMode = (!Platform.isWindows && existed)
+      ? (target.statSync().mode & 0xFFF)
+      : null;
+
+  if (isLink) {
+    _writeChunkedSync(path, lines, lineBreak);
+    return;
+  }
+
+  final tmpPath =
+      '$path.fl_tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}';
+  final tmpFile = File(tmpPath);
+  var tmpCreated = false;
+  try {
+    // Create the empty sibling exclusively first so no content is ever exposed
+    // before restrictive permissions are applied.
+    tmpFile.createSync(exclusive: true);
+    tmpCreated = true;
+  } on FileSystemException {
+    // Parent directory may be non-writable even when the existing file itself
+    // is writable; fall back to direct in-place write (preserving inode/mode).
+    if (existed) {
+      _writeChunkedSync(path, lines, lineBreak);
+      return;
+    }
+    rethrow;
+  }
+
   var renamed = false;
+  try {
+    if (!Platform.isWindows) {
+      // Lock down the empty temp file to 0600 before writing any content.
+      if (!_chmodSync(tmpPath, 0x180 /* 0600 */)) {
+        _deleteQuietly(tmpFile);
+        tmpCreated = false;
+        if (existed) {
+          _writeChunkedSync(path, lines, lineBreak);
+          return;
+        }
+        throw FileSystemException('Failed to restrict temp file mode', tmpPath);
+      }
+    }
+
+    _writeChunkedSync(tmpPath, lines, lineBreak);
+
+    if (!Platform.isWindows && origMode != null && origMode != 0x180) {
+      if (!_chmodSync(tmpPath, origMode)) {
+        // Never replace an existing file with broadened/mismatched permissions.
+        _deleteQuietly(tmpFile);
+        tmpCreated = false;
+        _writeChunkedSync(path, lines, lineBreak);
+        return;
+      }
+    }
+
+    tmpFile.renameSync(path);
+    renamed = true;
+  } catch (_) {
+    if (tmpCreated && !renamed) {
+      _deleteQuietly(tmpFile);
+    }
+    rethrow;
+  }
+}
+
+void _writeChunkedSync(
+  String path,
+  CodeLines lines,
+  TextLineBreak lineBreak,
+) {
+  const flushThreshold = 64 * 1024;
+  final raf = File(path).openSync(mode: FileMode.writeOnly);
+  final buf = StringBuffer();
   try {
     final sep = lineBreak.value;
     final total = lines.length;
@@ -629,23 +701,25 @@ void _writeCodeLinesSync(
       buf.clear();
     }
     raf.flushSync();
+  } finally {
     raf.closeSync();
-    if (!isLink) {
-      File(writePath).renameSync(path);
-      renamed = true;
-    }
-  } catch (_) {
-    try {
-      raf.closeSync();
-    } catch (_) {}
-    if (!isLink && !renamed) {
-      try {
-        final tmp = File(writePath);
-        if (tmp.existsSync()) tmp.deleteSync();
-      } catch (_) {}
-    }
-    rethrow;
   }
+}
+
+bool _chmodSync(String path, int mode) {
+  final octal = (mode & 0xFFF).toRadixString(8).padLeft(4, '0');
+  try {
+    final res = Process.runSync('chmod', [octal, path]);
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+void _deleteQuietly(File file) {
+  try {
+    if (file.existsSync()) file.deleteSync();
+  } catch (_) {}
 }
 
 final class _StreamingLineCollector extends StringConversionSinkBase {
