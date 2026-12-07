@@ -11,6 +11,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
+fl_highlight = { path = "../highlight" }
 fl_theme = { path = "../theme" }
 fl_lkc = { path = "../lkc" }
 fl_sync = { path = "../sync" }

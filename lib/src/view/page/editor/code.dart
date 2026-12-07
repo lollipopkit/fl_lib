@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
@@ -12,6 +13,32 @@ import 'package:re_editor/re_editor.dart';
 const _kSoftWrap = false;
 const _kEnableHighlight = true;
 const _kCloseAfterSave = false;
+
+/// Above this byte size, the fallback `re_highlight` Dart engine degrades
+/// super-linearly and is disabled. When native Rust highlighting is active,
+/// [kEditorRustHighlightMaxBytes] applies instead.
+const kEditorHighlightMaxBytes = 512 * 1024;
+
+/// Maximum byte size for incremental native Rust syntax highlighting.
+const kEditorRustHighlightMaxBytes = 50 * 1024 * 1024;
+
+/// Above this single-line character count, fallback `re_highlight` highlighting
+/// is disabled. Native Rust highlighting remains enabled and bounds per-line
+/// tokenization to [kEditorMaxSingleLineRenderLength].
+const kEditorHighlightMaxLineLength = 4096;
+
+/// Maximum UTF-16 characters rendered per line when soft-wrap is off, keeping
+/// Skia paragraph layout fast on megabyte minified single lines while keeping
+/// the full line intact in memory.
+const kEditorMaxSingleLineRenderLength = 4096;
+
+/// Above this single-line character count, soft-wrapping creates excessive
+/// visual lines per paragraph and is automatically disabled.
+const kEditorSoftWrapMaxLineLength = 8192;
+
+/// Above this single-line character count, interactive editing switches to
+/// read-only mode as a safety guardrail.
+const kEditorEditableMaxLineLength = 2 * 1024 * 1024;
 
 /// The return value type
 enum EditorPageRetType { path, text }
@@ -65,6 +92,9 @@ final class EditorPageArgs {
   /// The font family to use in the editor
   final String? fontFamily;
 
+  /// Whether the editor should open read-only.
+  final bool readOnly;
+
   const EditorPageArgs({
     this.path,
     this.text,
@@ -78,6 +108,7 @@ final class EditorPageArgs {
     this.closeAfterSave = _kCloseAfterSave,
     this.toolbarController,
     this.fontFamily,
+    this.readOnly = false,
   });
 }
 
@@ -105,11 +136,22 @@ class _EditorPageState extends State<EditorPage> {
   late final _lang = widget.args?.lang ?? ProgLang.parseFileName(widget.args?.path);
   late final _modesMap = _lang?.editorLangs ?? ProgLang.defaultLangModeMap;
   late final _isMarkdown = _lang == ProgLang.markdown;
+  RustCodeHighlightDelegate? _rustHighlighter;
+  var _lineBreak = TextLineBreak.lf;
 
-  /// What was last read or written: unsaved edits are a difference from it.
-  var _savedText = '';
+  /// Snapshot of what was last read or written: shares immutable line segments
+  /// with [_controller.codeLines] so dirty checks neither duplicate the full
+  /// file in RAM nor rejoin the document on every keystroke.
+  CodeLines? _savedLines;
   var _dirty = false;
   var _saving = false;
+
+  /// Measured when the document loads and incrementally updated per modified
+  /// `List<CodeLine>` (shared across `CodeLines.from` copy-on-write wrappers)
+  /// to guard against syntax-highlighting and long-line relayout stalls.
+  var _contentBytes = 0;
+  var _maxLineLength = 0;
+  final _segmentMetrics = Expando<({int byteLength, int maxLineLength})>();
 
   /// The lines last compared: the controller also notifies for the caret and
   /// the selection, which leave the lines as they were.
@@ -122,10 +164,38 @@ class _EditorPageState extends State<EditorPage> {
   /// Markdown opens rendered; the source is one tap away.
   late var _previewing = _isMarkdown;
 
+  /// Dynamic rendering prefix limit for ultra-long single lines when soft-wrap
+  /// is off. Starts at [kEditorMaxSingleLineRenderLength] for instant open and
+  /// expands automatically when navigating/searching past the rendered prefix,
+  /// or completely when [_revealFullLongLines] is toggled on.
+  var _singleLineRenderLimit = kEditorMaxSingleLineRenderLength;
+  var _revealFullLongLines = false;
+
+  bool get _highlightEnabled {
+    if (!(widget.args?.enableHighlight ?? _kEnableHighlight)) return false;
+    if (_rustHighlighter != null) {
+      return _contentBytes <= kEditorRustHighlightMaxBytes;
+    }
+    if (_lang == null || _lang == ProgLang.plaintext) return false;
+    if (_contentBytes > kEditorHighlightMaxBytes) return false;
+    if (_maxLineLength > kEditorHighlightMaxLineLength) return false;
+    return true;
+  }
+
+  bool get _wordWrapEnabled {
+    if (!(widget.args?.softWrap ?? _kSoftWrap)) return false;
+    if (_maxLineLength > kEditorSoftWrapMaxLineLength) return false;
+    return true;
+  }
+
+  bool get _readOnly =>
+      (widget.args?.readOnly ?? false) || _maxLineLength > kEditorEditableMaxLineLength;
+
   @override
   void dispose() {
     _findController.dispose();
     _controller.dispose();
+    _rustHighlighter?.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -136,6 +206,10 @@ class _EditorPageState extends State<EditorPage> {
     // Not lazy: in preview nothing reads it before `dispose`, which would then
     // create it on the already disposed [_controller].
     _findController = CodeFindController(_controller);
+    if (widget.args?.enableHighlight ?? _kEnableHighlight) {
+      final hint = _lang?.name ?? widget.args?.path;
+      _rustHighlighter = RustCodeHighlightDelegate.tryCreate(hint);
+    }
     _controller.addListener(_onChanged);
     _setupCtrl();
   }
@@ -153,11 +227,78 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   void _onChanged() {
+    // Expand the bounded single-line render window whenever caret/find moves
+    // past the currently rendered prefix so omitted markers stay reachable.
+    var renderExpanded = false;
+    if (_loaded && !_wordWrapEnabled && !_revealFullLongLines) {
+      final sel = _controller.selection;
+      final maxOffset = sel.baseOffset > sel.extentOffset
+          ? sel.baseOffset
+          : sel.extentOffset;
+      if (maxOffset > _singleLineRenderLimit) {
+        const step = kEditorMaxSingleLineRenderLength;
+        final nextLimit = ((maxOffset ~/ step) + 2) * step;
+        if (nextLimit > _singleLineRenderLimit) {
+          _singleLineRenderLimit = nextLimit;
+          renderExpanded = true;
+        }
+      }
+    }
+
     final lines = _controller.codeLines;
-    if (identical(lines, _comparedLines)) return;
+    if (identical(lines, _comparedLines)) {
+      if (renderExpanded) setState(() {});
+      return;
+    }
     _comparedLines = lines;
-    final dirty = _loaded && _controller.text != _savedText;
-    if (dirty != _dirty) setState(() => _dirty = dirty);
+    final wasHighlight = _highlightEnabled;
+    final wasWrap = _wordWrapEnabled;
+    final wasReadOnly = _readOnly;
+    if (_loaded) {
+      final metrics = _measureCodeLines(lines);
+      _contentBytes = metrics.byteLength;
+      _maxLineLength = metrics.maxLineLength;
+    }
+    final dirty = _loaded && !lines.equals(_savedLines);
+    final guardsChanged =
+        _highlightEnabled != wasHighlight ||
+        _wordWrapEnabled != wasWrap ||
+        _readOnly != wasReadOnly;
+    if (dirty != _dirty || guardsChanged || renderExpanded) {
+      setState(() => _dirty = dirty);
+    }
+  }
+
+  ({int byteLength, int maxLineLength}) _measureCodeLines(CodeLines lines) {
+    var totalBytes = 0;
+    var maxLine = 0;
+    final segments = lines.segments;
+    for (var s = 0; s < segments.length; s++) {
+      final seg = segments[s];
+      // Key by `seg.codeLines` rather than `seg`: `CodeLines.from` allocates a
+      // new `CodeLineSegment` wrapper (`dirty: true`) per edit while sharing
+      // the underlying `List<CodeLine>` for all unmodified segments.
+      final items = seg.codeLines;
+      var cached = seg.dirty ? _segmentMetrics[items] : null;
+      if (cached == null) {
+        var segBytes = 0;
+        var segMax = 0;
+        for (var i = 0; i < items.length; i++) {
+          final text = items[i].text;
+          final m = measureEditorText(text);
+          segBytes += m.byteLength + 1; // +1 for line break
+          if (m.maxLineLength > segMax) segMax = m.maxLineLength;
+        }
+        cached = (byteLength: segBytes, maxLineLength: segMax);
+        if (seg.dirty) _segmentMetrics[items] = cached;
+      }
+      totalBytes += cached.byteLength;
+      if (cached.maxLineLength > maxLine) maxLine = cached.maxLineLength;
+    }
+    return (
+      byteLength: totalBytes > 0 ? totalBytes - 1 : 0,
+      maxLineLength: maxLine,
+    );
   }
 
   @override
@@ -186,6 +327,22 @@ class _EditorPageState extends State<EditorPage> {
             tooltip: _previewing ? libL10n.edit : libL10n.preview,
             onPressed: _togglePreview,
           ),
+        if (!_previewing &&
+            _loaded &&
+            !_wordWrapEnabled &&
+            _maxLineLength > kEditorMaxSingleLineRenderLength)
+          IconButton(
+            icon: Icon(
+              _revealFullLongLines ? Icons.unfold_less : Icons.unfold_more,
+            ),
+            tooltip: _revealFullLongLines ? libL10n.fold : libL10n.more,
+            onPressed: () => setState(() {
+              _revealFullLongLines = !_revealFullLongLines;
+              if (!_revealFullLongLines) {
+                _singleLineRenderLimit = kEditorMaxSingleLineRenderLength;
+              }
+            }),
+          ),
         if (!_previewing)
           IconButton(
             icon: const Icon(Icons.search),
@@ -208,11 +365,12 @@ class _EditorPageState extends State<EditorPage> {
         //     }).toList();
         //   },
         // ),
-        IconButton(
-          icon: const Icon(Icons.save),
-          tooltip: libL10n.save,
-          onPressed: _loaded && !_saving ? _onSave : null,
-        )
+        if (!_readOnly || _dirty)
+          IconButton(
+            icon: const Icon(Icons.save),
+            tooltip: libL10n.save,
+            onPressed: _loaded && !_saving ? _onSave : null,
+          )
       ],
     );
   }
@@ -224,18 +382,30 @@ class _EditorPageState extends State<EditorPage> {
     // null family as "start at the fallback list", so the first entry would
     // become the editor's font instead of its last resort.
     final bodyMedium = Theme.of(context).textTheme.bodyMedium;
+    final rootStyle = _codeTheme['root'];
+    final useHighlight = _highlightEnabled;
+    final wordWrap = _wordWrapEnabled;
     return CodeEditor(
       style: CodeEditorStyle(
         fontFamily: widget.args?.fontFamily ?? bodyMedium?.fontFamily,
         fontFamilyFallback: bodyMedium?.fontFamilyFallback,
-        codeTheme: CodeHighlightTheme(
-          languages: _modesMap,
-          theme: _codeTheme,
-        ),
+        textColor: rootStyle?.color,
+        backgroundColor: rootStyle?.backgroundColor,
+        codeTheme: useHighlight
+            ? CodeHighlightTheme(
+                languages: _rustHighlighter != null ? const {} : _modesMap,
+                theme: _codeTheme,
+                delegate: _rustHighlighter,
+              )
+            : null,
       ),
       controller: _controller,
       findController: _findController,
-      wordWrap: widget.args?.softWrap ?? false,
+      chunkAnalyzer: const NonCodeChunkAnalyzer(),
+      wordWrap: wordWrap,
+      maxLengthSingleLineRendering: (wordWrap || _revealFullLongLines)
+          ? null
+          : _singleLineRenderLimit,
       focusNode: _focusNode,
       indicatorBuilder: (context, editingController, chunkController, notifier) {
         return Row(
@@ -250,7 +420,7 @@ class _EditorPageState extends State<EditorPage> {
         );
       },
       findBuilder: (context, controller, readOnly) => CodeFindPanelView(controller: controller, readOnly: readOnly),
-      readOnly: _saving,
+      readOnly: _saving || _readOnly,
       toolbarController: widget.args?.toolbarController ?? (isMobile ? AdaptiveSelectionToolbarController() : null),
     );
   }
@@ -291,30 +461,43 @@ extension on _EditorPageState {
     final path = widget.args?.path;
     final text = widget.args?.text;
     if (path != null) {
-      final String? code;
+      final EditorLoadedFile? content;
       try {
-        code = await compute(editorReadUtf8, path);
+        content = await compute(editorReadCodeLines, path);
       } catch (e, s) {
         Loggers.app.warning('Editor: read $path', e, s);
         _closeWith(libL10n.fail);
         return;
       }
-      if (code == null) {
+      if (content == null) {
         _closeWith(libL10n.unsupported);
         return;
       }
       if (!mounted) return;
-      _controller.text = code;
-      // Read back: the editor keeps its own line breaks.
-      _savedText = _controller.text;
+      _contentBytes = content.byteLength;
+      _maxLineLength = content.maxLineLength;
+      _lineBreak = content.lineBreak;
+      if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
+        _previewing = false;
+      }
+      _controller.value = CodeLineEditingValue(codeLines: content.codeLines);
+      _savedLines = _controller.codeLines;
+      _comparedLines = _savedLines;
       _markLoaded();
       return;
     }
     // Synchronous, from `initState`: no rebuild needed yet.
     if (text != null) {
+      final metrics = measureEditorText(text);
+      _contentBytes = metrics.byteLength;
+      _maxLineLength = metrics.maxLineLength;
+      if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
+        _previewing = false;
+      }
       _controller.text = text;
-      _savedText = _controller.text;
     }
+    _savedLines = _controller.codeLines;
+    _comparedLines = _savedLines;
     _loaded = true;
   }
 
@@ -329,12 +512,16 @@ extension on _EditorPageState {
     if (_saving) return false;
     _setSaving(true);
     try {
-      final text = _controller.text;
+      final savedLines = _controller.codeLines;
       final path = widget.args?.path;
       final EditorPageRet ret;
       if (path != null) {
         final (res, _) = await context.showLoadingSheet(
-          fn: () => File(path).writeAsString(text),
+          fn: () => compute(_writeCodeLinesWorker, (
+            path: path,
+            lines: savedLines,
+            lineBreak: _lineBreak,
+          )),
         );
         if (res == null) {
           Toast.error(libL10n.fail);
@@ -343,13 +530,13 @@ extension on _EditorPageState {
         if (!mounted) return false;
         ret = EditorPageRet(EditorPageRetType.path, path);
       } else {
-        ret = EditorPageRet(EditorPageRetType.text, text);
+        ret = EditorPageRet(EditorPageRetType.text, _controller.text);
       }
       final onSave = widget.args?.onSave;
       if (onSave != null && !await onSave(ret)) {
         return false;
       }
-      _savedText = text;
+      _savedLines = savedLines;
       _comparedLines = null;
       if (mounted) _onChanged();
       return true;
@@ -392,17 +579,578 @@ extension on _EditorPageState {
   }
 }
 
+/// Stream-decoded UTF-8 file lines alongside metrics for editor guardrails.
+final class EditorLoadedFile {
+  final CodeLines codeLines;
+  final int byteLength;
+  final int maxLineLength;
+  final TextLineBreak lineBreak;
+
+  const EditorLoadedFile({
+    required this.codeLines,
+    required this.byteLength,
+    required this.maxLineLength,
+    required this.lineBreak,
+  });
+}
+
+@visibleForTesting
+/// Reads [path] in 64 KB UTF-8 chunks directly into [CodeLines], avoiding
+/// full-file byte buffers and monolithic joined strings in RAM.
+/// Returns `null` when the bytes are not valid UTF-8.
+EditorLoadedFile? editorReadCodeLines(String path) {
+  const chunkSize = 64 * 1024;
+  final raf = File(path).openSync(mode: FileMode.read);
+  try {
+    final collector = _StreamingLineCollector();
+    final byteSink = utf8.decoder.startChunkedConversion(collector);
+    final buffer = Uint8List(chunkSize);
+    var totalBytes = 0;
+    try {
+      while (true) {
+        final n = raf.readIntoSync(buffer);
+        if (n == 0) break;
+        totalBytes += n;
+        byteSink.addSlice(buffer, 0, n, false);
+      }
+      byteSink.close();
+    } on FormatException {
+      return null;
+    }
+    return EditorLoadedFile(
+      codeLines: collector.buildCodeLines(),
+      byteLength: totalBytes,
+      maxLineLength: collector.maxLineLength,
+      lineBreak: collector.lineBreak,
+    );
+  } finally {
+    raf.closeSync();
+  }
+}
+
+bool _writeCodeLinesWorker(
+  ({String path, CodeLines lines, TextLineBreak lineBreak}) req,
+) {
+  editorWriteCodeLinesSync(req.path, req.lines, req.lineBreak);
+  return true;
+}
+
+/// Writes [lines] to [path] in bounded UTF-8 chunks inside a background
+/// isolate.
+///
+/// Strategy:
+/// - Symlinks and multi-hard-link files (`nlink > 1`) are written in place so
+///   the existing inode and all linked paths stay consistent.
+/// - Existing targets are verified writable without truncating (`FileMode.append`
+///   probe) before attempting atomic replacement; unwritable targets fail
+///   without being replaced.
+/// - Eligible single-link files write to an exclusive sibling temp file locked
+///   to `0600` before any content is written, then restore original POSIX group
+///   ownership and mode before atomic `renameSync`.
+/// - When creating the sibling fails, preserving ownership/mode fails, or
+///   `renameSync` fails with permission denied (`EACCES`/`EPERM`/Windows
+///   `ERROR_ACCESS_DENIED`), falls back to an in-place write only when the
+///   existing target is verified writable, keeping the temp file until fallback
+///   completes and rethrowing unrelated rename errors.
+@visibleForTesting
+void editorWriteCodeLinesSync(
+  String path,
+  CodeLines lines,
+  TextLineBreak lineBreak, {
+  void Function(String tmpPath)? createTempOverride,
+  void Function(String from, String to)? renameOverride,
+}) {
+  final target = File(path);
+  final existed = target.existsSync();
+  final isLink = FileSystemEntity.isLinkSync(path);
+
+  // Check target writability up front without truncating or modifying it.
+  if (existed && !_isWritableWithoutTruncate(path)) {
+    throw FileSystemException('Target file is not writable', path);
+  }
+
+  if (isLink) {
+    _writeChunkedSync(path, lines, lineBreak);
+    return;
+  }
+
+  int? origMode;
+  int? origGid;
+  if (!Platform.isWindows && existed) {
+    origMode = target.statSync().mode & 0xFFF;
+    final meta = _posixStatMeta(path);
+    // Preserve the existing inode when the destination has multiple hard links
+    // (or when link count cannot be confirmed), so writes remain visible
+    // through every linked path.
+    if (meta == null || meta.nlink > 1) {
+      _writeChunkedSync(path, lines, lineBreak);
+      return;
+    }
+    origGid = meta.gid;
+  }
+
+  final tmpPath =
+      '$path.fl_tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}';
+  final tmpFile = File(tmpPath);
+  var tmpCreated = false;
+  try {
+    // Create the empty sibling exclusively first so no content is ever exposed
+    // before restrictive permissions are applied.
+    if (createTempOverride != null) {
+      createTempOverride(tmpPath);
+    } else {
+      tmpFile.createSync(exclusive: true);
+    }
+    tmpCreated = true;
+  } on FileSystemException {
+    // Parent directory may be non-writable even when the existing file itself
+    // is writable; fall back to direct in-place write (preserving inode/mode).
+    if (existed && _isWritableWithoutTruncate(path)) {
+      _writeChunkedSync(path, lines, lineBreak);
+      return;
+    }
+    rethrow;
+  }
+
+  var renamed = false;
+  try {
+    if (!Platform.isWindows) {
+      // Lock down the empty temp file to 0600 before writing any content.
+      if (!_chmodSync(tmpPath, 0x180 /* 0600 */)) {
+        if (existed && _isWritableWithoutTruncate(path)) {
+          _writeChunkedSync(path, lines, lineBreak);
+          return;
+        }
+        throw FileSystemException('Failed to restrict temp file mode', tmpPath);
+      }
+    }
+
+    _writeChunkedSync(tmpPath, lines, lineBreak);
+
+    if (!Platform.isWindows && existed) {
+      // Restore original group ownership and mode before atomic replacement so
+      // neither permissions nor group access drift under process umask/gid.
+      var metadataOk = true;
+      if (origGid != null) {
+        final tmpMeta = _posixStatMeta(tmpPath);
+        if (tmpMeta == null || tmpMeta.gid != origGid) {
+          metadataOk = _chgrpSync(tmpPath, origGid);
+        }
+      }
+      if (metadataOk && origMode != null && origMode != 0x180) {
+        metadataOk = _chmodSync(tmpPath, origMode);
+      }
+      if (!metadataOk) {
+        if (_isWritableWithoutTruncate(path)) {
+          _writeChunkedSync(path, lines, lineBreak);
+          return;
+        }
+        throw FileSystemException('Failed to preserve file metadata', tmpPath);
+      }
+    }
+
+    // Re-verify writability immediately before rename without modifying target.
+    if (existed && !_isWritableWithoutTruncate(path)) {
+      throw FileSystemException('Target file is not writable', path);
+    }
+
+    try {
+      if (renameOverride != null) {
+        renameOverride(tmpPath, path);
+      } else {
+        tmpFile.renameSync(path);
+      }
+      renamed = true;
+    } on FileSystemException catch (e) {
+      if (existed &&
+          _isPermissionDenied(e) &&
+          _isWritableWithoutTruncate(path)) {
+        // Keep temp file intact until the in-place fallback finishes.
+        _writeChunkedSync(path, lines, lineBreak);
+        return;
+      }
+      rethrow;
+    }
+  } finally {
+    if (tmpCreated && !renamed) {
+      _deleteQuietly(tmpFile);
+    }
+  }
+}
+
+/// Opens [path] with `FileMode.append` (O_WRONLY | O_APPEND, no O_TRUNC) and
+/// closes immediately without writing any bytes, verifying OS write permission
+/// without truncating or modifying the target.
+bool _isWritableWithoutTruncate(String path) {
+  try {
+    final raf = File(path).openSync(mode: FileMode.append);
+    raf.closeSync();
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+bool _isPermissionDenied(FileSystemException e) {
+  final code = e.osError?.errorCode;
+  if (code == null) return false;
+  if (Platform.isWindows) {
+    return code == 5 /* ERROR_ACCESS_DENIED */;
+  }
+  return code == 13 /* EACCES */ || code == 1 /* EPERM */;
+}
+
+/// Writes [lines] to [path] using a chunked UTF-8 encoder that flushes in
+/// bounded slices (<= 64 KiB) even for megabyte single lines and never splits
+/// UTF-16 surrogate pairs across slice boundaries.
+void _writeChunkedSync(
+  String path,
+  CodeLines lines,
+  TextLineBreak lineBreak,
+) {
+  const maxSliceUnits = 16 * 1024; // <= 48 KiB UTF-8 per slice
+  const byteFlushThreshold = 64 * 1024;
+  final raf = File(path).openSync(mode: FileMode.writeOnly);
+  final pendingBytes = BytesBuilder(copy: false);
+
+  void flushBytes() {
+    if (pendingBytes.isEmpty) return;
+    raf.writeFromSync(pendingBytes.takeBytes());
+  }
+
+  final byteSink = _BufferedByteSink(
+    pendingBytes,
+    byteFlushThreshold,
+    flushBytes,
+  );
+  final strSink = utf8.encoder.startChunkedConversion(byteSink);
+  try {
+    final sep = lineBreak.value;
+    final total = lines.length;
+    var written = 0;
+    for (final seg in lines.segments) {
+      for (final line in seg.codeLines) {
+        written++;
+        _addStringSlicesSafely(
+          strSink,
+          line.asString(0, lineBreak),
+          maxSliceUnits,
+        );
+        if (written < total) {
+          strSink.add(sep);
+        }
+      }
+    }
+    strSink.close();
+    flushBytes();
+    raf.flushSync();
+  } finally {
+    raf.closeSync();
+  }
+}
+
+void _addStringSlicesSafely(
+  StringConversionSink sink,
+  String text,
+  int maxSliceUnits,
+) {
+  final len = text.length;
+  if (len == 0) return;
+  if (len <= maxSliceUnits) {
+    sink.add(text);
+    return;
+  }
+  var offset = 0;
+  while (offset < len) {
+    var end = offset + maxSliceUnits < len ? offset + maxSliceUnits : len;
+    // Never split a UTF-16 surrogate pair across slice boundaries.
+    if (end < len) {
+      final lastUnit = text.codeUnitAt(end - 1);
+      if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+        if (end - 1 > offset) {
+          end--;
+        } else {
+          end = offset + 2 <= len ? offset + 2 : len;
+        }
+      }
+    }
+    sink.addSlice(text, offset, end, false);
+    offset = end;
+  }
+}
+
+final class _BufferedByteSink extends ByteConversionSinkBase {
+  _BufferedByteSink(this._builder, this._threshold, this._flush);
+
+  final BytesBuilder _builder;
+  final int _threshold;
+  final VoidCallback _flush;
+
+  @override
+  void add(List<int> chunk) {
+    _builder.add(chunk);
+    if (_builder.length >= _threshold) {
+      _flush();
+    }
+  }
+
+  @override
+  void addSlice(List<int> chunk, int start, int end, bool isLast) {
+    if (end > start) {
+      _builder.add(chunk.sublist(start, end));
+      if (_builder.length >= _threshold) {
+        _flush();
+      }
+    }
+    if (isLast) close();
+  }
+
+  @override
+  void close() => _flush();
+}
+
+({int nlink, int gid})? _posixStatMeta(String path) {
+  try {
+    final abs = File(path).absolute.path;
+    final args = (Platform.isMacOS || Platform.isIOS)
+        ? ['-f', '%l %g', abs]
+        : ['-c', '%h %g', abs];
+    final res = Process.runSync('stat', args);
+    if (res.exitCode != 0) return null;
+    final parts = (res.stdout as String).trim().split(RegExp(r'\s+'));
+    if (parts.length < 2) return null;
+    final nlink = int.tryParse(parts[0]);
+    final gid = int.tryParse(parts[1]);
+    if (nlink == null || gid == null) return null;
+    return (nlink: nlink, gid: gid);
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _chgrpSync(String path, int gid) {
+  try {
+    final res = Process.runSync('chgrp', ['$gid', File(path).absolute.path]);
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+bool _chmodSync(String path, int mode) {
+  final octal = (mode & 0xFFF).toRadixString(8).padLeft(4, '0');
+  try {
+    final res = Process.runSync('chmod', [octal, File(path).absolute.path]);
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+void _deleteQuietly(File file) {
+  try {
+    if (file.existsSync()) file.deleteSync();
+  } catch (_) {}
+}
+
+final class _StreamingLineCollector extends StringConversionSinkBase {
+  static const _kSegmentSize = 256;
+
+  final List<CodeLineSegment> _segments = [];
+  List<CodeLine> _currentSeg = [];
+  final StringBuffer _lineBuf = StringBuffer();
+  var _pendingCr = false;
+  var _closed = false;
+  var _maxLineLength = 0;
+  TextLineBreak? _detectedBreak;
+
+  int get maxLineLength => _maxLineLength;
+  TextLineBreak get lineBreak => _detectedBreak ?? TextLineBreak.lf;
+
+  void _emitLine(String text) {
+    if (text.length > _maxLineLength) _maxLineLength = text.length;
+    _currentSeg.add(CodeLine(text));
+    if (_currentSeg.length >= _kSegmentSize) {
+      _segments.add(CodeLineSegment.of(codeLines: _currentSeg, dirty: true));
+      _currentSeg = [];
+    }
+  }
+
+  void _finishLine(String chunk, int start, int end) {
+    if (_lineBuf.isEmpty) {
+      _emitLine(start == end ? '' : chunk.substring(start, end));
+    } else {
+      if (end > start) {
+        _lineBuf.write(chunk.substring(start, end));
+      }
+      final line = _lineBuf.toString();
+      _lineBuf.clear();
+      _emitLine(line);
+    }
+  }
+
+  @override
+  void addSlice(String str, int start, int end, bool isLast) {
+    if (start == end) {
+      if (isLast) close();
+      return;
+    }
+    var i = start;
+    if (_pendingCr) {
+      _pendingCr = false;
+      if (i < end && str.codeUnitAt(i) == 0x0A) {
+        _detectedBreak ??= TextLineBreak.crlf;
+        i++;
+      } else {
+        _detectedBreak ??= TextLineBreak.cr;
+      }
+    }
+    var sliceStart = i;
+    while (i < end) {
+      final unit = str.codeUnitAt(i);
+      if (unit == 0x0A) {
+        _detectedBreak ??= TextLineBreak.lf;
+        _finishLine(str, sliceStart, i);
+        i++;
+        sliceStart = i;
+      } else if (unit == 0x0D) {
+        _finishLine(str, sliceStart, i);
+        if (i + 1 < end) {
+          if (str.codeUnitAt(i + 1) == 0x0A) {
+            _detectedBreak ??= TextLineBreak.crlf;
+            i += 2;
+          } else {
+            _detectedBreak ??= TextLineBreak.cr;
+            i++;
+          }
+          sliceStart = i;
+        } else {
+          _pendingCr = true;
+          sliceStart = end;
+          break;
+        }
+      } else {
+        i++;
+      }
+    }
+    if (sliceStart < end) {
+      _lineBuf.write(str.substring(sliceStart, end));
+    }
+    if (isLast) {
+      close();
+    }
+  }
+
+  @override
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    if (_pendingCr) {
+      _pendingCr = false;
+      _detectedBreak ??= TextLineBreak.cr;
+    }
+    final tail = _lineBuf.toString();
+    _lineBuf.clear();
+    _emitLine(tail);
+  }
+
+  CodeLines buildCodeLines() {
+    if (_currentSeg.isNotEmpty) {
+      _segments.add(CodeLineSegment.of(codeLines: _currentSeg, dirty: true));
+      _currentSeg = [];
+    }
+    if (_segments.isEmpty) {
+      return CodeLines.of(const [CodeLine.empty]);
+    }
+    return CodeLines(_segments);
+  }
+}
+
+/// Decoded UTF-8 file text alongside metrics used for editor guardrails.
+final class EditorFileContent {
+  final String text;
+  final int byteLength;
+  final int maxLineLength;
+
+  const EditorFileContent({
+    required this.text,
+    required this.byteLength,
+    required this.maxLineLength,
+  });
+}
+
 @visibleForTesting
 /// The file as UTF-8 text, or null when it is not text.
 ///
 /// Top-level so it can run in a worker. Bytes and an explicit decode rather
 /// than `readAsString`, so "not text" is an answer instead of the same
 /// `FileSystemException` a missing file throws.
-String? editorReadUtf8(String path) {
+String? editorReadUtf8(String path) => editorReadFile(path)?.text;
+
+@visibleForTesting
+/// Reads [path] as UTF-8 text and computes size/line-length metrics in one pass.
+/// Returns `null` when the bytes are not valid UTF-8.
+EditorFileContent? editorReadFile(String path) {
   final bytes = File(path).readAsBytesSync();
+  final String text;
   try {
-    return utf8.decode(bytes);
+    text = utf8.decode(bytes);
   } on FormatException {
     return null;
   }
+  return EditorFileContent(
+    text: text,
+    byteLength: bytes.length,
+    maxLineLength: _maxLineLengthOf(text),
+  );
+}
+
+@visibleForTesting
+({int byteLength, int maxLineLength}) measureEditorText(String text) {
+  var bytes = 0;
+  var maxLen = 0;
+  var cur = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit == 0x0A || unit == 0x0D) {
+      if (cur > maxLen) maxLen = cur;
+      cur = 0;
+      bytes += 1;
+      continue;
+    }
+    cur++;
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800) {
+      bytes += 2;
+    } else if (unit >= 0xD800 &&
+        unit <= 0xDBFF &&
+        i + 1 < text.length &&
+        text.codeUnitAt(i + 1) >= 0xDC00 &&
+        text.codeUnitAt(i + 1) <= 0xDFFF) {
+      bytes += 4;
+      cur++;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  if (cur > maxLen) maxLen = cur;
+  return (byteLength: bytes, maxLineLength: maxLen);
+}
+
+int _maxLineLengthOf(String text) {
+  var maxLen = 0;
+  var cur = 0;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit == 0x0A || unit == 0x0D) {
+      if (cur > maxLen) maxLen = cur;
+      cur = 0;
+    } else {
+      cur++;
+    }
+  }
+  if (cur > maxLen) maxLen = cur;
+  return maxLen;
 }
