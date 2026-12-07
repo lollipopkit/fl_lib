@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -639,20 +640,23 @@ bool _writeCodeLinesWorker(
 /// isolate.
 ///
 /// Strategy:
-/// - Symlinks, multi-hard-link files (`nlink > 1`), and files with extended
-///   ACLs (or whose ACL status cannot be confirmed) are written in place so
-///   the existing inode, linked paths, owner, and ACLs stay intact.
+/// - Symlinks, multi-hard-link files (`nlink > 1`), files with extended ACLs,
+///   and Linux files with `user.*` extended attributes (or whose metadata
+///   cannot be confirmed) are written in place so the existing inode, linked
+///   paths, owner, ACLs, and xattrs stay intact.
 /// - Existing targets are verified writable without truncating (`FileMode.append`
 ///   probe) before attempting atomic replacement; unwritable targets fail
 ///   without being replaced.
-/// - Eligible single-link files write to an exclusive sibling temp file locked
-///   to `0600` before any content is written, then restore original POSIX owner,
-///   group ownership, and mode before atomic `renameSync`.
-/// - When creating the sibling fails, preserving ownership/group/mode fails, or
-///   `renameSync` fails with permission denied (`EACCES`/`EPERM`/Windows
-///   `ERROR_ACCESS_DENIED`), falls back to an in-place write only when the
-///   existing target is verified writable, keeping the temp file until fallback
-///   completes and rethrowing unrelated rename errors.
+/// - Eligible single-link files create a private (`0700`) staging directory in
+///   the target's parent directory (same filesystem), write to an exclusive
+///   `0600` staged file inside it, restore original POSIX owner, group
+///   ownership, and mode, and atomically `renameSync` into place.
+/// - When creating the staging directory/file fails, preserving
+///   ownership/group/mode fails, or `renameSync` fails with permission denied
+///   (`EACCES`/`EPERM`/Windows `ERROR_ACCESS_DENIED`), falls back to an
+///   in-place write only when the existing target is verified writable, keeping
+///   the staged file until fallback completes and rethrowing unrelated rename
+///   errors.
 @visibleForTesting
 void editorWriteCodeLinesSync(
   String path,
@@ -662,6 +666,7 @@ void editorWriteCodeLinesSync(
   void Function(String from, String to)? renameOverride,
   ({int nlink, int uid, int gid})? Function(String path)? statMetaOverride,
   bool? Function(String path)? hasAclOverride,
+  bool? Function(String path)? hasUserXattrOverride,
   bool Function(String path, int uid, int gid)? chownOverride,
 }) {
   final target = File(path);
@@ -669,6 +674,7 @@ void editorWriteCodeLinesSync(
   final isLink = FileSystemEntity.isLinkSync(path);
   final statMetaFn = statMetaOverride ?? _posixStatMeta;
   final hasAclFn = hasAclOverride ?? _hasAclSync;
+  final hasUserXattrFn = hasUserXattrOverride ?? _hasLinuxUserXattrSync;
   final chownFn = chownOverride ?? _chownSync;
 
   // Check target writability up front without truncating or modifying it.
@@ -688,10 +694,14 @@ void editorWriteCodeLinesSync(
     origMode = target.statSync().mode & 0xFFF;
     final meta = statMetaFn(path);
     final hasAcl = hasAclFn(path);
+    final hasUserXattr = hasUserXattrFn(path);
     // Preserve the existing inode when the destination has multiple hard links,
-    // has extended ACLs (e.g. named-user ACL entries), or when link count / ACL
-    // status cannot be confirmed, so linked paths and ACL grants stay intact.
-    if (meta == null || meta.nlink > 1 || hasAcl != false) {
+    // extended ACLs, Linux `user.*` extended attributes, or when any of these
+    // cannot be confirmed, so linked paths, ACL grants, and xattrs stay intact.
+    if (meta == null ||
+        meta.nlink > 1 ||
+        hasAcl != false ||
+        hasUserXattr != false) {
       _writeChunkedSync(path, lines, lineBreak);
       return;
     }
@@ -699,13 +709,25 @@ void editorWriteCodeLinesSync(
     origGid = meta.gid;
   }
 
-  final tmpPath =
-      '$path.fl_tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}';
-  final tmpFile = File(tmpPath);
+  Directory? stageDir;
+  late final String tmpPath;
+  late final File tmpFile;
   var tmpCreated = false;
   try {
-    // Create the empty sibling exclusively first so no content is ever exposed
-    // before restrictive permissions are applied.
+    // Create a private staging directory on the same filesystem (`mkdtemp`
+    // uses mode 0700 on POSIX) so no other user can access or swap the staged
+    // file between creation, chmod, write, and atomic rename.
+    stageDir = target.parent.createTempSync('.fl_stage_');
+    if (!Platform.isWindows &&
+        !Platform.isIOS &&
+        !_chmodSync(stageDir.path, 0x1C0 /* 0700 */)) {
+      throw FileSystemException(
+        'Failed to restrict staging directory mode',
+        stageDir.path,
+      );
+    }
+    tmpPath = '${stageDir.path}${Platform.pathSeparator}staged';
+    tmpFile = File(tmpPath);
     if (createTempOverride != null) {
       createTempOverride(tmpPath);
     } else {
@@ -713,12 +735,16 @@ void editorWriteCodeLinesSync(
     }
     tmpCreated = true;
   } on FileSystemException {
+    if (stageDir != null) _deleteDirQuietly(stageDir);
     // Parent directory may be non-writable even when the existing file itself
     // is writable; fall back to direct in-place write (preserving inode/mode).
     if (existed && _isWritableWithoutTruncate(path)) {
       _writeChunkedSync(path, lines, lineBreak);
       return;
     }
+    rethrow;
+  } catch (_) {
+    if (stageDir != null) _deleteDirQuietly(stageDir);
     rethrow;
   }
 
@@ -792,6 +818,7 @@ void editorWriteCodeLinesSync(
     if (tmpCreated && !renamed) {
       _deleteQuietly(tmpFile);
     }
+    _deleteDirQuietly(stageDir);
   }
 }
 
@@ -1022,6 +1049,143 @@ void _deleteQuietly(File file) {
   try {
     if (file.existsSync()) file.deleteSync();
   } catch (_) {}
+}
+
+void _deleteDirQuietly(Directory dir) {
+  try {
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  } catch (_) {}
+}
+
+typedef _LinuxListXattrNative =
+    ffi.IntPtr Function(
+      ffi.Pointer<ffi.Uint8> path,
+      ffi.Pointer<ffi.Uint8> list,
+      ffi.Size size,
+    );
+typedef _LinuxListXattrDart =
+    int Function(
+      ffi.Pointer<ffi.Uint8> path,
+      ffi.Pointer<ffi.Uint8> list,
+      int size,
+    );
+typedef _MallocNative = ffi.Pointer<ffi.Uint8> Function(ffi.Size size);
+typedef _MallocDart = ffi.Pointer<ffi.Uint8> Function(int size);
+typedef _FreeNative = ffi.Void Function(ffi.Pointer<ffi.Uint8> ptr);
+typedef _FreeDart = void Function(ffi.Pointer<ffi.Uint8> ptr);
+typedef _ErrnoLocNative = ffi.Pointer<ffi.Int32> Function();
+typedef _ErrnoLocDart = ffi.Pointer<ffi.Int32> Function();
+
+final _linuxXattrFns = _loadLinuxXattrFns();
+
+({
+  _LinuxListXattrDart listxattr,
+  _MallocDart malloc,
+  _FreeDart free,
+  _ErrnoLocDart? errnoLoc,
+})?
+_loadLinuxXattrFns() {
+  if (!Platform.isLinux) return null;
+  try {
+    final lib = ffi.DynamicLibrary.process();
+    final listxattr = lib.lookupFunction<_LinuxListXattrNative, _LinuxListXattrDart>(
+      'listxattr',
+    );
+    final malloc = lib.lookupFunction<_MallocNative, _MallocDart>('malloc');
+    final free = lib.lookupFunction<_FreeNative, _FreeDart>('free');
+    _ErrnoLocDart? errnoLoc;
+    try {
+      errnoLoc = lib.lookupFunction<_ErrnoLocNative, _ErrnoLocDart>(
+        '__errno_location',
+      );
+    } catch (_) {
+      try {
+        errnoLoc = lib.lookupFunction<_ErrnoLocNative, _ErrnoLocDart>('__errno');
+      } catch (_) {}
+    }
+    return (
+      listxattr: listxattr,
+      malloc: malloc,
+      free: free,
+      errnoLoc: errnoLoc,
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Returns `true` when [path] on Linux has any `user.*` extended attribute,
+/// `false` when confirmed absent (or unsupported on the filesystem / non-Linux),
+/// or `null` when inspection fails (fail-closed to in-place write).
+bool? _hasLinuxUserXattrSync(String path) {
+  if (!Platform.isLinux) return false;
+  final fns = _linuxXattrFns;
+  if (fns == null) return null;
+  final pathBytes = utf8.encode(File(path).absolute.path);
+  final pathPtr = fns.malloc(pathBytes.length + 1);
+  if (pathPtr == ffi.nullptr) return null;
+  ffi.Pointer<ffi.Uint8> bufPtr = ffi.nullptr;
+  try {
+    final dst = pathPtr.asTypedList(pathBytes.length + 1);
+    dst.setRange(0, pathBytes.length, pathBytes);
+    dst[pathBytes.length] = 0;
+
+    // Retry up to 3 times if another writer adds xattrs between sizing and read
+    // (ERANGE = 34).
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final size = fns.listxattr(pathPtr, ffi.nullptr, 0);
+      if (size == 0) return false;
+      if (size < 0) {
+        final err = fns.errnoLoc?.call().value;
+        // ENOTSUP/EOPNOTSUPP (95) or ENODATA (61) means xattrs are unsupported or absent.
+        if (err == 95 || err == 61) return false;
+        return null;
+      }
+
+      if (bufPtr != ffi.nullptr) {
+        fns.free(bufPtr);
+        bufPtr = ffi.nullptr;
+      }
+      bufPtr = fns.malloc(size);
+      if (bufPtr == ffi.nullptr) return null;
+      final actual = fns.listxattr(pathPtr, bufPtr, size);
+      if (actual < 0) {
+        final err = fns.errnoLoc?.call().value;
+        if (err == 34 /* ERANGE */) continue;
+        if (err == 95 || err == 61) return false;
+        return null;
+      }
+      if (actual == 0) return false;
+      return containsLinuxUserXattr(bufPtr.asTypedList(actual));
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (bufPtr != ffi.nullptr) fns.free(bufPtr);
+    fns.free(pathPtr);
+  }
+}
+
+/// Parses a NUL-separated Linux `listxattr(2)` buffer and returns whether any
+/// attribute belongs to the `user.*` namespace.
+@visibleForTesting
+bool containsLinuxUserXattr(Uint8List rawNames) {
+  var start = 0;
+  for (var i = 0; i <= rawNames.length; i++) {
+    if (i == rawNames.length || rawNames[i] == 0) {
+      if (i - start >= 5 &&
+          rawNames[start] == 0x75 /* u */ &&
+          rawNames[start + 1] == 0x73 /* s */ &&
+          rawNames[start + 2] == 0x65 /* e */ &&
+          rawNames[start + 3] == 0x72 /* r */ &&
+          rawNames[start + 4] == 0x2E /* . */) {
+        return true;
+      }
+      start = i + 1;
+    }
+  }
+  return false;
 }
 
 final class _StreamingLineCollector extends StringConversionSinkBase {
