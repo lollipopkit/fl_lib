@@ -236,6 +236,72 @@ void main() {
       },
       skip: Platform.isWindows,
     );
+
+    test(
+      'falls back to in-place write when file has extended ACLs or owner cannot be preserved',
+      () {
+        // 1) File with an extended ACL: must write in place without creating a
+        // replacement temp file so named-user ACL entries remain attached.
+        final aclFile = File('${dir.path}/with_acl.txt')
+          ..writeAsStringSync('acl-v1\n');
+        var createdTempForAcl = false;
+        editorWriteCodeLinesSync(
+          aclFile.path,
+          CodeLines.of(const [CodeLine('acl-v2'), CodeLine('')]),
+          TextLineBreak.lf,
+          hasAclOverride: (_) => true,
+          createTempOverride: (_) => createdTempForAcl = true,
+        );
+        expect(createdTempForAcl, isFalse);
+        expect(aclFile.readAsStringSync(), 'acl-v2\n');
+
+        // 2) File owned by another user whose ownership cannot be preserved via
+        // chown: must fall back to in-place write without renaming the temp file.
+        final foreignOwned = File('${dir.path}/other_owner.txt')
+          ..writeAsStringSync('owner-v1\n');
+        var chownAttempted = false;
+        var renameAttempted = false;
+        editorWriteCodeLinesSync(
+          foreignOwned.path,
+          CodeLines.of(const [CodeLine('owner-v2'), CodeLine('')]),
+          TextLineBreak.lf,
+          hasAclOverride: (_) => false,
+          statMetaOverride: (p) => p == foreignOwned.path
+              ? (nlink: 1, uid: 12345, gid: 100)
+              : (nlink: 1, uid: 99999, gid: 100),
+          chownOverride: (_, uid, gid) {
+            chownAttempted = true;
+            expect(uid, 12345);
+            expect(gid, 100);
+            return false;
+          },
+          renameOverride: (_, _) => renameAttempted = true,
+        );
+        expect(chownAttempted, isTrue);
+        expect(renameAttempted, isFalse);
+        expect(foreignOwned.readAsStringSync(), 'owner-v2\n');
+      },
+      skip: Platform.isWindows,
+    );
+
+    test('parseLsAclStatus distinguishes absent, present, unknown (?), and malformed output', () {
+      expect(parseLsAclStatus('-rw-r--r-- 1 u g 10 Jan 1 f', isDarwin: false), isFalse);
+      expect(parseLsAclStatus('-rw-r--r--. 1 u g 10 Jan 1 f', isDarwin: false), isFalse);
+      expect(parseLsAclStatus('-rw-r--r--+ 1 u g 10 Jan 1 f', isDarwin: false), isTrue);
+      expect(parseLsAclStatus('-rw-------? 1 u g 10 Jan 1 f', isDarwin: false), isNull);
+      expect(parseLsAclStatus('garbage', isDarwin: false), isNull);
+      expect(parseLsAclStatus('', isDarwin: false), isNull);
+
+      expect(parseLsAclStatus('-rw-r--r--@ 1 u g 10 Jan 1 f', isDarwin: true), isFalse);
+      expect(
+        parseLsAclStatus(
+          '-rw-r--r--+ 1 u g 10 Jan 1 f\n 0: user:alice allow read',
+          isDarwin: true,
+        ),
+        isTrue,
+      );
+      expect(parseLsAclStatus('-rw-------? 1 u g 10 Jan 1 f', isDarwin: true), isNull);
+    });
   });
 
   // Rust-dependent tests: setUpAll runs only for this group.

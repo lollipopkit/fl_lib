@@ -639,15 +639,16 @@ bool _writeCodeLinesWorker(
 /// isolate.
 ///
 /// Strategy:
-/// - Symlinks and multi-hard-link files (`nlink > 1`) are written in place so
-///   the existing inode and all linked paths stay consistent.
+/// - Symlinks, multi-hard-link files (`nlink > 1`), and files with extended
+///   ACLs (or whose ACL status cannot be confirmed) are written in place so
+///   the existing inode, linked paths, owner, and ACLs stay intact.
 /// - Existing targets are verified writable without truncating (`FileMode.append`
 ///   probe) before attempting atomic replacement; unwritable targets fail
 ///   without being replaced.
 /// - Eligible single-link files write to an exclusive sibling temp file locked
-///   to `0600` before any content is written, then restore original POSIX group
-///   ownership and mode before atomic `renameSync`.
-/// - When creating the sibling fails, preserving ownership/mode fails, or
+///   to `0600` before any content is written, then restore original POSIX owner,
+///   group ownership, and mode before atomic `renameSync`.
+/// - When creating the sibling fails, preserving ownership/group/mode fails, or
 ///   `renameSync` fails with permission denied (`EACCES`/`EPERM`/Windows
 ///   `ERROR_ACCESS_DENIED`), falls back to an in-place write only when the
 ///   existing target is verified writable, keeping the temp file until fallback
@@ -659,10 +660,16 @@ void editorWriteCodeLinesSync(
   TextLineBreak lineBreak, {
   void Function(String tmpPath)? createTempOverride,
   void Function(String from, String to)? renameOverride,
+  ({int nlink, int uid, int gid})? Function(String path)? statMetaOverride,
+  bool? Function(String path)? hasAclOverride,
+  bool Function(String path, int uid, int gid)? chownOverride,
 }) {
   final target = File(path);
   final existed = target.existsSync();
   final isLink = FileSystemEntity.isLinkSync(path);
+  final statMetaFn = statMetaOverride ?? _posixStatMeta;
+  final hasAclFn = hasAclOverride ?? _hasAclSync;
+  final chownFn = chownOverride ?? _chownSync;
 
   // Check target writability up front without truncating or modifying it.
   if (existed && !_isWritableWithoutTruncate(path)) {
@@ -675,17 +682,20 @@ void editorWriteCodeLinesSync(
   }
 
   int? origMode;
+  int? origUid;
   int? origGid;
   if (!Platform.isWindows && existed) {
     origMode = target.statSync().mode & 0xFFF;
-    final meta = _posixStatMeta(path);
-    // Preserve the existing inode when the destination has multiple hard links
-    // (or when link count cannot be confirmed), so writes remain visible
-    // through every linked path.
-    if (meta == null || meta.nlink > 1) {
+    final meta = statMetaFn(path);
+    final hasAcl = hasAclFn(path);
+    // Preserve the existing inode when the destination has multiple hard links,
+    // has extended ACLs (e.g. named-user ACL entries), or when link count / ACL
+    // status cannot be confirmed, so linked paths and ACL grants stay intact.
+    if (meta == null || meta.nlink > 1 || hasAcl != false) {
       _writeChunkedSync(path, lines, lineBreak);
       return;
     }
+    origUid = meta.uid;
     origGid = meta.gid;
   }
 
@@ -728,12 +738,19 @@ void editorWriteCodeLinesSync(
     _writeChunkedSync(tmpPath, lines, lineBreak);
 
     if (!Platform.isWindows && existed) {
-      // Restore original group ownership and mode before atomic replacement so
-      // neither permissions nor group access drift under process umask/gid.
+      // Restore original owner, group ownership, and mode before atomic
+      // replacement so neither owner/group access nor permissions drift under
+      // process umask/uid/gid.
       var metadataOk = true;
-      if (origGid != null) {
-        final tmpMeta = _posixStatMeta(tmpPath);
-        if (tmpMeta == null || tmpMeta.gid != origGid) {
+      if (origUid != null || origGid != null) {
+        final tmpMeta = statMetaFn(tmpPath);
+        final needsUid =
+            origUid != null && (tmpMeta == null || tmpMeta.uid != origUid);
+        final needsGid =
+            origGid != null && (tmpMeta == null || tmpMeta.gid != origGid);
+        if (needsUid) {
+          metadataOk = chownFn(tmpPath, origUid, origGid ?? tmpMeta?.gid ?? -1);
+        } else if (needsGid) {
           metadataOk = _chgrpSync(tmpPath, origGid);
         }
       }
@@ -909,22 +926,76 @@ final class _BufferedByteSink extends ByteConversionSinkBase {
   void close() => _flush();
 }
 
-({int nlink, int gid})? _posixStatMeta(String path) {
+({int nlink, int uid, int gid})? _posixStatMeta(String path) {
   try {
     final abs = File(path).absolute.path;
     final args = (Platform.isMacOS || Platform.isIOS)
-        ? ['-f', '%l %g', abs]
-        : ['-c', '%h %g', abs];
+        ? ['-f', '%l %u %g', abs]
+        : ['-c', '%h %u %g', abs];
     final res = Process.runSync('stat', args);
     if (res.exitCode != 0) return null;
     final parts = (res.stdout as String).trim().split(RegExp(r'\s+'));
-    if (parts.length < 2) return null;
+    if (parts.length < 3) return null;
     final nlink = int.tryParse(parts[0]);
-    final gid = int.tryParse(parts[1]);
-    if (nlink == null || gid == null) return null;
-    return (nlink: nlink, gid: gid);
+    final uid = int.tryParse(parts[1]);
+    final gid = int.tryParse(parts[2]);
+    if (nlink == null || uid == null || gid == null) return null;
+    return (nlink: nlink, uid: uid, gid: gid);
   } catch (_) {
     return null;
+  }
+}
+
+/// Returns `true` when [path] has an extended ACL (e.g. named-user ACL),
+/// `false` when confirmed absent, or `null` if ACL status cannot be queried.
+bool? _hasAclSync(String path) {
+  try {
+    final abs = File(path).absolute.path;
+    final isDarwin = Platform.isMacOS || Platform.isIOS;
+    final res = Process.runSync('ls', [isDarwin ? '-led' : '-ld', '--', abs]);
+    if (res.exitCode != 0) return null;
+    return parseLsAclStatus(res.stdout as String, isDarwin: isDarwin);
+  } catch (_) {
+    return null;
+  }
+}
+
+final _kPosixModePrefixRe = RegExp(r'^[bcdlpsD-][rwxstST-]{9}');
+
+/// Parses `ls -led` (Darwin) or `ls -ld` (Linux/POSIX) output into confirmed
+/// ACL presence (`true`), confirmed absence (`false`), or unknown (`null`).
+@visibleForTesting
+bool? parseLsAclStatus(String output, {required bool isDarwin}) {
+  final lines = output
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  if (lines.isEmpty) return null;
+  final modeToken = lines.first.split(RegExp(r'\s+')).first;
+  if (!_kPosixModePrefixRe.hasMatch(modeToken) || modeToken.length > 11) {
+    return null;
+  }
+  final suffix = modeToken.length == 11 ? modeToken[10] : '';
+  if (suffix == '+') return true;
+  if (suffix == '?') return null;
+  if (isDarwin) {
+    if (suffix.isNotEmpty && suffix != '@') return null;
+    return lines.length > 1;
+  }
+  // On Linux/GNU coreutils, `.` marks an SELinux context with no ACL; any
+  // other 11th character is unknown and must fail closed.
+  if (suffix.isNotEmpty && suffix != '.') return null;
+  return false;
+}
+
+bool _chownSync(String path, int uid, int gid) {
+  try {
+    final spec = gid >= 0 ? '$uid:$gid' : '$uid';
+    final res = Process.runSync('chown', [spec, File(path).absolute.path]);
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
   }
 }
 
