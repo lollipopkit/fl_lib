@@ -264,10 +264,10 @@ pub fn resolve_syntax(hint: &str) -> Option<&'static SyntaxReference> {
         _ => None,
     };
 
-    if let Some(tok) = alias {
-        if let Some(s) = find_by_token_or_name(ss, tok) {
-            return Some(s);
-        }
+    if let Some(tok) = alias
+        && let Some(s) = find_by_token_or_name(ss, tok)
+    {
+        return Some(s);
     }
 
     if let Some(s) = find_by_token_or_name(ss, trimmed) {
@@ -275,10 +275,10 @@ pub fn resolve_syntax(hint: &str) -> Option<&'static SyntaxReference> {
     }
 
     let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    if basename != trimmed {
-        if let Some(s) = find_by_token_or_name(ss, basename) {
-            return Some(s);
-        }
+    if basename != trimmed
+        && let Some(s) = find_by_token_or_name(ss, basename)
+    {
+        return Some(s);
     }
     if let Some((_, ext)) = basename.rsplit_once('.') {
         if let Some(s) = ss
@@ -439,10 +439,10 @@ impl HighlightSession {
 
     fn reset_state(&mut self) {
         self.checkpoints.truncate(1);
-        if let Some(s) = self.syntax {
-            if self.checkpoints.is_empty() {
-                self.checkpoints.push((ParseState::new(s), ScopeStack::new()));
-            }
+        if let Some(s) = self.syntax
+            && self.checkpoints.is_empty()
+        {
+            self.checkpoints.push((ParseState::new(s), ScopeStack::new()));
         }
         self.cursor = None;
         self.approx_cursor = None;
@@ -469,16 +469,16 @@ impl HighlightSession {
             self.checkpoints.truncate(keep_checkpoints);
         }
 
-        if let Some((cursor_line, _, _)) = &self.cursor {
-            if *cursor_line > start {
-                self.cursor = None;
-            }
+        if let Some((cursor_line, _, _)) = &self.cursor
+            && *cursor_line > start
+        {
+            self.cursor = None;
         }
         self.approx_cursor = None;
-        if let Some(target) = self.pending_target {
-            if target >= self.lines.len() {
-                self.pending_target = self.lines.len().checked_sub(1);
-            }
+        if let Some(target) = self.pending_target
+            && target >= self.lines.len()
+        {
+            self.pending_target = self.lines.len().checked_sub(1);
         }
 
         self.line_cache.retain(|&idx, _| idx < start);
@@ -499,10 +499,10 @@ impl HighlightSession {
         if line_index >= self.lines.len() {
             return Vec::new();
         }
-        if let Some(cached) = self.line_cache.get(&line_index) {
-            if cached.max_utf16_len == max_utf16_len {
-                return cached.spans.clone();
-            }
+        if let Some(cached) = self.line_cache.get(&line_index)
+            && cached.max_utf16_len == max_utf16_len
+        {
+            return cached.spans.clone();
         }
 
         let furthest_exact = self.furthest_exact_line();
@@ -540,7 +540,7 @@ impl HighlightSession {
         );
 
         let next_line = line_index + 1;
-        if next_line % CHECKPOINT_INTERVAL == 0 {
+        if next_line.is_multiple_of(CHECKPOINT_INTERVAL) {
             let cp_idx = next_line / CHECKPOINT_INTERVAL;
             if cp_idx == self.checkpoints.len() {
                 self.checkpoints.push((state.clone(), stack.clone()));
@@ -618,7 +618,7 @@ impl HighlightSession {
             }
 
             cur_line += 1;
-            if cur_line % CHECKPOINT_INTERVAL == 0 {
+            if cur_line.is_multiple_of(CHECKPOINT_INTERVAL) {
                 let cp_idx = cur_line / CHECKPOINT_INTERVAL;
                 if cp_idx == self.checkpoints.len() {
                     self.checkpoints.push((state.clone(), stack.clone()));
@@ -675,11 +675,11 @@ impl HighlightSession {
     }
 
     fn state_before_line(&mut self, target_line: usize) -> (ParseState, ScopeStack) {
-        if let Some((cursor_line, _, _)) = &self.cursor {
-            if *cursor_line == target_line {
-                let (_, state, stack) = self.cursor.take().unwrap();
-                return (state, stack);
-            }
+        if let Some((cursor_line, _, _)) = &self.cursor
+            && *cursor_line == target_line
+        {
+            let (_, state, stack) = self.cursor.take().unwrap();
+            return (state, stack);
         }
 
         let ss = syntax_set();
@@ -714,7 +714,7 @@ impl HighlightSession {
             }
 
             cur_line += 1;
-            if cur_line % CHECKPOINT_INTERVAL == 0 {
+            if cur_line.is_multiple_of(CHECKPOINT_INTERVAL) {
                 let cp_idx = cur_line / CHECKPOINT_INTERVAL;
                 if cp_idx == self.checkpoints.len() {
                     self.checkpoints.push((state.clone(), stack.clone()));
@@ -848,7 +848,9 @@ mod tests {
 
     fn decode_spans(line: &str, flat: &[u32]) -> Vec<(String, &'static str)> {
         let utf16: Vec<u16> = line.encode_utf16().collect();
-        flat.chunks_exact(3)
+        flat.as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| {
                 let s = String::from_utf16(&utf16[c[0] as usize..c[1] as usize]).unwrap();
                 (s, SCOPE_NAMES[c[2] as usize])
@@ -913,15 +915,15 @@ mod tests {
         session.set_text("fn main() {\n    let x = 42;\n    let y = 99;\n}");
 
         let before = session.highlight_line(2, 0);
-        assert!(before.chunks_exact(3).any(|c| c[2] == SCOPE_NUMBER));
+        assert!(before.as_chunks::<3>().0.iter().any(|c| c[2] == SCOPE_NUMBER));
 
         session.apply_edit(1, 2, vec!["    /* let x = 42;".to_string()]);
         let during = session.highlight_line(2, 0);
-        assert!(during.chunks_exact(3).all(|c| c[2] == SCOPE_COMMENT));
+        assert!(during.as_chunks::<3>().0.iter().all(|c| c[2] == SCOPE_COMMENT));
 
         session.apply_edit(1, 2, vec!["    /* let x = 42; */".to_string()]);
         let after = session.highlight_line(2, 0);
-        assert!(after.chunks_exact(3).any(|c| c[2] == SCOPE_NUMBER));
+        assert!(after.as_chunks::<3>().0.iter().any(|c| c[2] == SCOPE_NUMBER));
     }
 
     #[test]
@@ -940,7 +942,7 @@ mod tests {
         let approx = session.highlight_line(1000, 0);
         assert!(t0.elapsed().as_millis() < 50);
         assert!(session.has_pending_checkpoints());
-        assert!(approx.chunks_exact(3).any(|c| c[2] == SCOPE_KEYWORD));
+        assert!(approx.as_chunks::<3>().0.iter().any(|c| c[2] == SCOPE_KEYWORD));
 
         // Run cooperative catch-up batches until complete.
         loop {
@@ -955,7 +957,7 @@ mod tests {
         // Now line 1000 must reflect the exact block comment state from line 0.
         let exact = session.highlight_line(1000, 0);
         assert!(!exact.is_empty());
-        assert!(exact.chunks_exact(3).all(|c| c[2] == SCOPE_COMMENT));
+        assert!(exact.as_chunks::<3>().0.iter().all(|c| c[2] == SCOPE_COMMENT));
     }
 
     #[test]
@@ -969,12 +971,12 @@ mod tests {
 
         let spans0 = session.highlight_line(0, 4096);
         assert!(!spans0.is_empty());
-        assert!(spans0.chunks_exact(3).all(|c| c[1] <= 4096));
+        assert!(spans0.as_chunks::<3>().0.iter().all(|c| c[1] <= 4096));
 
         // Line 1 must NOT be treated as inside an unclosed block comment.
         let spans1 = session.highlight_line(1, 4096);
-        assert!(spans1.chunks_exact(3).any(|c| c[2] == SCOPE_KEYWORD));
-        assert!(spans1.chunks_exact(3).any(|c| c[2] == SCOPE_NUMBER));
+        assert!(spans1.as_chunks::<3>().0.iter().any(|c| c[2] == SCOPE_KEYWORD));
+        assert!(spans1.as_chunks::<3>().0.iter().any(|c| c[2] == SCOPE_NUMBER));
     }
 
     #[test]
@@ -996,7 +998,7 @@ mod tests {
         let spans = session.highlight_line(0, 4096);
         let elapsed = t0.elapsed();
         assert!(!spans.is_empty());
-        assert!(spans.chunks_exact(3).all(|c| c[1] <= 4096));
+        assert!(spans.as_chunks::<3>().0.iter().all(|c| c[1] <= 4096));
         assert!(
             elapsed.as_millis() < 200,
             "1MB single-line bounded highlight took {:?}",
