@@ -8,7 +8,7 @@
 # of its own (Server Box does) would otherwise have cargo take these crates for
 # unlisted members of that one and refuse to build them.
 [workspace]
-members = ["theme", "lkc", "sync", "sync_engine", "ffi"]
+members = ["theme", "lkc", "sync", "sync_engine", "highlight", "ffi"]
 resolver = "3"
 
 [profile.release]
@@ -21,4 +21,26 @@ codegen-units = 1
 opt-level = 3
 
 [profile.dev.package.salsa20]
+opt-level = 3
+
+# Syntect regex engine and syntax loading run in debug builds during dev/tests.
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.two-face]
+opt-level = 3
+
+[profile.dev.package.fl_highlight]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
 opt-level = 3

@@ -382,19 +382,15 @@ enum ProgLang {
   }
 
   /// Returns the language modes map for editor.
-  Map<String, CodeHighlightThemeMode> get editorLangs {
-    final map = {
-      name: CodeHighlightThemeMode(
-        mode: mode,
-      ),
-    };
-    // Add plaintext mode for all languages. Only if not already present.
-    map.putIfAbsent(
-      plaintext.name,
-      () => CodeHighlightThemeMode(mode: langPlaintext),
-    );
-    return map;
-  }
+  ///
+  /// Returning a single language entry lets `re_editor`'s fallback engine use
+  /// direct `highlight(language: ...)` instead of `highlightAuto` (which would
+  /// parse the entire document twice on every edit).
+  Map<String, CodeHighlightThemeMode> get editorLangs => {
+    name: CodeHighlightThemeMode(
+      mode: mode,
+    ),
+  };
 
   /// Default language mode map. With plaintext mode.
   static final defaultLangModeMap = {

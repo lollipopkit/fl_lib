@@ -52,10 +52,11 @@ dependencies:
   pretty_qr_code: ^3.3.0
   # age encryption (`AgeCryptor`): the Rust `age` crate, built by its hook.
   rage: ^0.1.2
+  # TODO: switch ref back to `main` once lollipopkit/re-editor PR merges.
   re_editor:
     git:
       url: https://github.com/lollipopkit/re-editor
-      ref: main
+      ref: 12ed6427595532904179f90212a9dd0381c0ca05
   re_highlight: ^0.0.3
   share_plus: ^13.3.0
   shared_preferences: ^2.2.3

@@ -13,21 +13,31 @@ const _kSoftWrap = false;
 const _kEnableHighlight = true;
 const _kCloseAfterSave = false;
 
-/// Above this byte size, `re_highlight` degrades super-linearly and is
-/// automatically disabled in favor of plain text rendering.
+/// Above this byte size, the fallback `re_highlight` Dart engine degrades
+/// super-linearly and is disabled. When native Rust highlighting is active,
+/// [kEditorRustHighlightMaxBytes] applies instead.
 const kEditorHighlightMaxBytes = 512 * 1024;
 
-/// Above this single-line character count, regex-based syntax highlighting can
-/// stall on minified bundles and is automatically disabled.
+/// Maximum byte size for incremental native Rust syntax highlighting.
+const kEditorRustHighlightMaxBytes = 50 * 1024 * 1024;
+
+/// Above this single-line character count, fallback `re_highlight` highlighting
+/// is disabled. Native Rust highlighting remains enabled and bounds per-line
+/// tokenization to [kEditorMaxSingleLineRenderLength].
 const kEditorHighlightMaxLineLength = 4096;
 
-/// Above this single-line character count, soft-wrapping causes severe per-key
-/// relayout stalls in `re_editor` and is automatically disabled.
+/// Maximum UTF-16 characters rendered per line when soft-wrap is off, keeping
+/// Skia paragraph layout fast on megabyte minified single lines while keeping
+/// the full line intact in memory.
+const kEditorMaxSingleLineRenderLength = 4096;
+
+/// Above this single-line character count, soft-wrapping creates excessive
+/// visual lines per paragraph and is automatically disabled.
 const kEditorSoftWrapMaxLineLength = 8192;
 
-/// Above this single-line character count, interactive editing in `re_editor`
-/// can block the UI thread; the editor opens in read-only mode instead.
-const kEditorEditableMaxLineLength = 64 * 1024;
+/// Above this single-line character count, interactive editing switches to
+/// read-only mode as a safety guardrail.
+const kEditorEditableMaxLineLength = 2 * 1024 * 1024;
 
 /// The return value type
 enum EditorPageRetType { path, text }
@@ -125,6 +135,8 @@ class _EditorPageState extends State<EditorPage> {
   late final _lang = widget.args?.lang ?? ProgLang.parseFileName(widget.args?.path);
   late final _modesMap = _lang?.editorLangs ?? ProgLang.defaultLangModeMap;
   late final _isMarkdown = _lang == ProgLang.markdown;
+  RustCodeHighlightDelegate? _rustHighlighter;
+  var _lineBreak = TextLineBreak.lf;
 
   /// Snapshot of what was last read or written: shares immutable line segments
   /// with [_controller.codeLines] so dirty checks neither duplicate the full
@@ -134,8 +146,8 @@ class _EditorPageState extends State<EditorPage> {
   var _saving = false;
 
   /// Measured when the document loads and incrementally updated per modified
-  /// `CodeLineSegment` on edits to guard against syntax-highlighting and
-  /// long-line relayout stalls on large or minified files.
+  /// `List<CodeLine>` (shared across `CodeLines.from` copy-on-write wrappers)
+  /// to guard against syntax-highlighting and long-line relayout stalls.
   var _contentBytes = 0;
   var _maxLineLength = 0;
   final _segmentMetrics = Expando<({int byteLength, int maxLineLength})>();
@@ -153,6 +165,10 @@ class _EditorPageState extends State<EditorPage> {
 
   bool get _highlightEnabled {
     if (!(widget.args?.enableHighlight ?? _kEnableHighlight)) return false;
+    if (_rustHighlighter != null) {
+      return _contentBytes <= kEditorRustHighlightMaxBytes;
+    }
+    if (_lang == null || _lang == ProgLang.plaintext) return false;
     if (_contentBytes > kEditorHighlightMaxBytes) return false;
     if (_maxLineLength > kEditorHighlightMaxLineLength) return false;
     return true;
@@ -171,6 +187,7 @@ class _EditorPageState extends State<EditorPage> {
   void dispose() {
     _findController.dispose();
     _controller.dispose();
+    _rustHighlighter?.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -181,6 +198,10 @@ class _EditorPageState extends State<EditorPage> {
     // Not lazy: in preview nothing reads it before `dispose`, which would then
     // create it on the already disposed [_controller].
     _findController = CodeFindController(_controller);
+    if (widget.args?.enableHighlight ?? _kEnableHighlight) {
+      final hint = _lang?.name ?? widget.args?.path;
+      _rustHighlighter = RustCodeHighlightDelegate.tryCreate(hint);
+    }
     _controller.addListener(_onChanged);
     _setupCtrl();
   }
@@ -209,7 +230,7 @@ class _EditorPageState extends State<EditorPage> {
       _contentBytes = metrics.byteLength;
       _maxLineLength = metrics.maxLineLength;
     }
-    final dirty = _loaded && !_codeLinesEqual(lines, _savedLines);
+    final dirty = _loaded && !lines.equals(_savedLines);
     final guardsChanged =
         _highlightEnabled != wasHighlight ||
         _wordWrapEnabled != wasWrap ||
@@ -225,13 +246,14 @@ class _EditorPageState extends State<EditorPage> {
     final segments = lines.segments;
     for (var s = 0; s < segments.length; s++) {
       final seg = segments[s];
-      // Only `dirty: true` segments are frozen/copy-on-write in `re_editor`;
-      // mutable (`dirty: false`) segments must be re-measured each edit.
-      var cached = seg.dirty ? _segmentMetrics[seg] : null;
+      // Key by `seg.codeLines` rather than `seg`: `CodeLines.from` allocates a
+      // new `CodeLineSegment` wrapper (`dirty: true`) per edit while sharing
+      // the underlying `List<CodeLine>` for all unmodified segments.
+      final items = seg.codeLines;
+      var cached = seg.dirty ? _segmentMetrics[items] : null;
       if (cached == null) {
         var segBytes = 0;
         var segMax = 0;
-        final items = seg.codeLines;
         for (var i = 0; i < items.length; i++) {
           final text = items[i].text;
           final m = measureEditorText(text);
@@ -239,7 +261,7 @@ class _EditorPageState extends State<EditorPage> {
           if (m.maxLineLength > segMax) segMax = m.maxLineLength;
         }
         cached = (byteLength: segBytes, maxLineLength: segMax);
-        if (seg.dirty) _segmentMetrics[seg] = cached;
+        if (seg.dirty) _segmentMetrics[items] = cached;
       }
       totalBytes += cached.byteLength;
       if (cached.maxLineLength > maxLine) maxLine = cached.maxLineLength;
@@ -317,6 +339,7 @@ class _EditorPageState extends State<EditorPage> {
     final bodyMedium = Theme.of(context).textTheme.bodyMedium;
     final rootStyle = _codeTheme['root'];
     final useHighlight = _highlightEnabled;
+    final wordWrap = _wordWrapEnabled;
     return CodeEditor(
       style: CodeEditorStyle(
         fontFamily: widget.args?.fontFamily ?? bodyMedium?.fontFamily,
@@ -325,15 +348,18 @@ class _EditorPageState extends State<EditorPage> {
         backgroundColor: rootStyle?.backgroundColor,
         codeTheme: useHighlight
             ? CodeHighlightTheme(
-                languages: _modesMap,
+                languages: _rustHighlighter != null ? const {} : _modesMap,
                 theme: _codeTheme,
+                delegate: _rustHighlighter,
               )
             : null,
       ),
       controller: _controller,
       findController: _findController,
       chunkAnalyzer: const NonCodeChunkAnalyzer(),
-      wordWrap: _wordWrapEnabled,
+      wordWrap: wordWrap,
+      maxLengthSingleLineRendering:
+          wordWrap ? null : kEditorMaxSingleLineRenderLength,
       focusNode: _focusNode,
       indicatorBuilder: (context, editingController, chunkController, notifier) {
         return Row(
@@ -389,9 +415,9 @@ extension on _EditorPageState {
     final path = widget.args?.path;
     final text = widget.args?.text;
     if (path != null) {
-      final EditorFileContent? content;
+      final EditorLoadedFile? content;
       try {
-        content = await compute(editorReadFile, path);
+        content = await compute(editorReadCodeLines, path);
       } catch (e, s) {
         Loggers.app.warning('Editor: read $path', e, s);
         _closeWith(libL10n.fail);
@@ -404,10 +430,11 @@ extension on _EditorPageState {
       if (!mounted) return;
       _contentBytes = content.byteLength;
       _maxLineLength = content.maxLineLength;
+      _lineBreak = content.lineBreak;
       if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
         _previewing = false;
       }
-      _controller.text = content.text;
+      _controller.value = CodeLineEditingValue(codeLines: content.codeLines);
       _savedLines = _controller.codeLines;
       _comparedLines = _savedLines;
       _markLoaded();
@@ -440,12 +467,15 @@ extension on _EditorPageState {
     _setSaving(true);
     try {
       final savedLines = _controller.codeLines;
-      final text = _controller.text;
       final path = widget.args?.path;
       final EditorPageRet ret;
       if (path != null) {
         final (res, _) = await context.showLoadingSheet(
-          fn: () => File(path).writeAsString(text),
+          fn: () => compute(_writeCodeLinesWorker, (
+            path: path,
+            lines: savedLines,
+            lineBreak: _lineBreak,
+          )),
         );
         if (res == null) {
           Toast.error(libL10n.fail);
@@ -454,7 +484,7 @@ extension on _EditorPageState {
         if (!mounted) return false;
         ret = EditorPageRet(EditorPageRetType.path, path);
       } else {
-        ret = EditorPageRet(EditorPageRetType.text, text);
+        ret = EditorPageRet(EditorPageRetType.text, _controller.text);
       }
       final onSave = widget.args?.onSave;
       if (onSave != null && !await onSave(ret)) {
@@ -500,6 +530,234 @@ extension on _EditorPageState {
     if (shouldSave == null) return false;
     if (shouldSave) return _save();
     return true;
+  }
+}
+
+/// Stream-decoded UTF-8 file lines alongside metrics for editor guardrails.
+final class EditorLoadedFile {
+  final CodeLines codeLines;
+  final int byteLength;
+  final int maxLineLength;
+  final TextLineBreak lineBreak;
+
+  const EditorLoadedFile({
+    required this.codeLines,
+    required this.byteLength,
+    required this.maxLineLength,
+    required this.lineBreak,
+  });
+}
+
+@visibleForTesting
+/// Reads [path] in 64 KB UTF-8 chunks directly into [CodeLines], avoiding
+/// full-file byte buffers and monolithic joined strings in RAM.
+/// Returns `null` when the bytes are not valid UTF-8.
+EditorLoadedFile? editorReadCodeLines(String path) {
+  const chunkSize = 64 * 1024;
+  final raf = File(path).openSync(mode: FileMode.read);
+  try {
+    final collector = _StreamingLineCollector();
+    final byteSink = utf8.decoder.startChunkedConversion(collector);
+    final buffer = Uint8List(chunkSize);
+    var totalBytes = 0;
+    try {
+      while (true) {
+        final n = raf.readIntoSync(buffer);
+        if (n == 0) break;
+        totalBytes += n;
+        byteSink.addSlice(buffer, 0, n, false);
+      }
+      byteSink.close();
+    } on FormatException {
+      return null;
+    }
+    return EditorLoadedFile(
+      codeLines: collector.buildCodeLines(),
+      byteLength: totalBytes,
+      maxLineLength: collector.maxLineLength,
+      lineBreak: collector.lineBreak,
+    );
+  } finally {
+    raf.closeSync();
+  }
+}
+
+bool _writeCodeLinesWorker(
+  ({String path, CodeLines lines, TextLineBreak lineBreak}) req,
+) {
+  _writeCodeLinesSync(req.path, req.lines, req.lineBreak);
+  return true;
+}
+
+/// Writes [lines] to [path] in 64 KB UTF-8 chunks inside a background isolate.
+///
+/// For non-symlink paths, writes to a sibling temporary file and atomically
+/// renames into place so an I/O error never leaves the target truncated.
+/// Symlinks are written in place to preserve the link and its target metadata.
+void _writeCodeLinesSync(
+  String path,
+  CodeLines lines,
+  TextLineBreak lineBreak,
+) {
+  const flushThreshold = 64 * 1024;
+  final isLink = FileSystemEntity.isLinkSync(path);
+  final writePath = isLink
+      ? path
+      : '$path.fl_tmp_${pid}_${DateTime.now().microsecondsSinceEpoch}';
+  final raf = File(writePath).openSync(mode: FileMode.writeOnly);
+  final buf = StringBuffer();
+  var renamed = false;
+  try {
+    final sep = lineBreak.value;
+    final total = lines.length;
+    var written = 0;
+    for (final seg in lines.segments) {
+      for (final line in seg.codeLines) {
+        written++;
+        buf.write(line.asString(0, lineBreak));
+        if (written < total) {
+          buf.write(sep);
+        }
+        if (buf.length >= flushThreshold) {
+          raf.writeFromSync(utf8.encode(buf.toString()));
+          buf.clear();
+        }
+      }
+    }
+    if (buf.isNotEmpty) {
+      raf.writeFromSync(utf8.encode(buf.toString()));
+      buf.clear();
+    }
+    raf.flushSync();
+    raf.closeSync();
+    if (!isLink) {
+      File(writePath).renameSync(path);
+      renamed = true;
+    }
+  } catch (_) {
+    try {
+      raf.closeSync();
+    } catch (_) {}
+    if (!isLink && !renamed) {
+      try {
+        final tmp = File(writePath);
+        if (tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
+    }
+    rethrow;
+  }
+}
+
+final class _StreamingLineCollector extends StringConversionSinkBase {
+  static const _kSegmentSize = 256;
+
+  final List<CodeLineSegment> _segments = [];
+  List<CodeLine> _currentSeg = [];
+  final StringBuffer _lineBuf = StringBuffer();
+  var _pendingCr = false;
+  var _closed = false;
+  var _maxLineLength = 0;
+  TextLineBreak? _detectedBreak;
+
+  int get maxLineLength => _maxLineLength;
+  TextLineBreak get lineBreak => _detectedBreak ?? TextLineBreak.lf;
+
+  void _emitLine(String text) {
+    if (text.length > _maxLineLength) _maxLineLength = text.length;
+    _currentSeg.add(CodeLine(text));
+    if (_currentSeg.length >= _kSegmentSize) {
+      _segments.add(CodeLineSegment.of(codeLines: _currentSeg, dirty: true));
+      _currentSeg = [];
+    }
+  }
+
+  void _finishLine(String chunk, int start, int end) {
+    if (_lineBuf.isEmpty) {
+      _emitLine(start == end ? '' : chunk.substring(start, end));
+    } else {
+      if (end > start) {
+        _lineBuf.write(chunk.substring(start, end));
+      }
+      final line = _lineBuf.toString();
+      _lineBuf.clear();
+      _emitLine(line);
+    }
+  }
+
+  @override
+  void addSlice(String str, int start, int end, bool isLast) {
+    if (start == end) {
+      if (isLast) close();
+      return;
+    }
+    var i = start;
+    if (_pendingCr) {
+      _pendingCr = false;
+      if (i < end && str.codeUnitAt(i) == 0x0A) {
+        _detectedBreak ??= TextLineBreak.crlf;
+        i++;
+      } else {
+        _detectedBreak ??= TextLineBreak.cr;
+      }
+    }
+    var sliceStart = i;
+    while (i < end) {
+      final unit = str.codeUnitAt(i);
+      if (unit == 0x0A) {
+        _detectedBreak ??= TextLineBreak.lf;
+        _finishLine(str, sliceStart, i);
+        i++;
+        sliceStart = i;
+      } else if (unit == 0x0D) {
+        _finishLine(str, sliceStart, i);
+        if (i + 1 < end) {
+          if (str.codeUnitAt(i + 1) == 0x0A) {
+            _detectedBreak ??= TextLineBreak.crlf;
+            i += 2;
+          } else {
+            _detectedBreak ??= TextLineBreak.cr;
+            i++;
+          }
+          sliceStart = i;
+        } else {
+          _pendingCr = true;
+          sliceStart = end;
+          break;
+        }
+      } else {
+        i++;
+      }
+    }
+    if (sliceStart < end) {
+      _lineBuf.write(str.substring(sliceStart, end));
+    }
+    if (isLast) {
+      close();
+    }
+  }
+
+  @override
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    if (_pendingCr) {
+      _pendingCr = false;
+      _detectedBreak ??= TextLineBreak.cr;
+    }
+    final tail = _lineBuf.toString();
+    _lineBuf.clear();
+    _emitLine(tail);
+  }
+
+  CodeLines buildCodeLines() {
+    if (_currentSeg.isNotEmpty) {
+      _segments.add(CodeLineSegment.of(codeLines: _currentSeg, dirty: true));
+      _currentSeg = [];
+    }
+    if (_segments.isEmpty) {
+      return CodeLines.of(const [CodeLine.empty]);
+    }
+    return CodeLines(_segments);
   }
 }
 
@@ -590,49 +848,4 @@ int _maxLineLengthOf(String text) {
   }
   if (cur > maxLen) maxLen = cur;
   return maxLen;
-}
-
-/// Linear-time equality check over [CodeLines] segments.
-///
-/// `re_editor`'s `CodeLines.equals` falls back to indexed `this[i] != other[i]`
-/// when segment boundaries shift after inserting/deleting lines, which degrades
-/// to O(N^2) on large files. Walking both segment lists with two cursors skips
-/// shared segments in O(1) and compares shifted segments in O(N).
-bool _codeLinesEqual(CodeLines a, CodeLines? b) {
-  if (b == null) return false;
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  if (a.isEmpty) return true;
-  if (a.first != b.first || a.last != b.last) return false;
-
-  final segsA = a.segments;
-  final segsB = b.segments;
-  var sa = 0;
-  var ia = 0;
-  var sb = 0;
-  var ib = 0;
-
-  while (sa < segsA.length && sb < segsB.length) {
-    final listA = segsA[sa].codeLines;
-    final listB = segsB[sb].codeLines;
-    if (ia == 0 && ib == 0 && identical(listA, listB)) {
-      sa++;
-      sb++;
-      continue;
-    }
-    if (ia >= listA.length) {
-      sa++;
-      ia = 0;
-      continue;
-    }
-    if (ib >= listB.length) {
-      sb++;
-      ib = 0;
-      continue;
-    }
-    if (listA[ia] != listB[ib]) return false;
-    ia++;
-    ib++;
-  }
-  return true;
 }
