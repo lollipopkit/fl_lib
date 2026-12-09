@@ -300,10 +300,14 @@ class BackgroundLayer extends StatelessWidget {
       final targetPx = size != null && size.longestSide > 0
           ? (((size.longestSide * dpr) / 256).ceil() * 256).clamp(512, 2048)
           : 2048;
-      image = Image.file(
-        File(path),
+      image = Image(
+        image: ResizeImage(
+          FileImage(File(path)),
+          width: targetPx,
+          height: targetPx,
+          policy: ResizeImagePolicy.fit,
+        ),
         fit: BoxFit.cover,
-        cacheWidth: targetPx,
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
       );
     }

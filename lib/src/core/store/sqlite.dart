@@ -695,7 +695,7 @@ class SqliteStore extends KvStore {
       return true;
     });
     if (shouldRecord && writtenKeys.isNotEmpty) {
-      final ts = DateTime.now().millisecondsSinceEpoch;
+      final ts = SyncClock.now();
       updateLastUpdateTsOf({for (final k in writtenKeys) k: ts});
     }
     return ok;

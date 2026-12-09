@@ -798,13 +798,12 @@ final class _RenderMasonryFlow extends RenderBox
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    // Cull cards completely outside the visible paint clip bounds so scrolling
-    // only submits on-screen cards to the GPU rasterizer.
-    final bounds = context.estimatedBounds;
+    // Cull cards completely outside the canvas's transform-aware clip bounds so
+    // scrolling only submits on-screen cards to the GPU rasterizer without
+    // misculling under non-composited ancestor transforms.
+    final bounds = context.canvas.getLocalClipBounds();
     if (bounds.isEmpty) return;
-    final cull = bounds.width.isFinite && bounds.height.isFinite
-        ? bounds.inflate(64)
-        : null;
+    final cull = bounds.isFinite ? bounds.inflate(64) : null;
     if (_expandedAt < 0 || _expansion <= 0) {
       var child = firstChild;
       while (child != null) {
