@@ -273,6 +273,10 @@ abstract final class SqliteDb {
       }
 
       db.execute('PRAGMA journal_mode = WAL;');
+      // Deliberate WAL trade-off: NORMAL preserves database integrity and
+      // app-crash durability while avoiding an fsync on every commit (only an
+      // OS crash or sudden power loss can roll back the latest un-checkpointed
+      // WAL transaction).
       db.execute('PRAGMA synchronous = NORMAL;');
       db.execute('PRAGMA foreign_keys = ON;');
       db.execute('''
