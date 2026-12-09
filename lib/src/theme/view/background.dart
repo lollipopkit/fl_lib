@@ -298,8 +298,8 @@ class BackgroundLayer extends StatelessWidget {
       final size = MediaQuery.maybeSizeOf(context);
       final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
       final targetPx = size != null && size.longestSide > 0
-          ? (((size.longestSide * dpr) / 256).ceil() * 256).clamp(512, 2048)
-          : 2048;
+          ? (((size.longestSide * dpr) / 256).ceil() * 256).clamp(512, 4096)
+          : 4096;
       // Keyed by file path so switching backgrounds resets image state instead
       // of showing the previous file, while `gaplessPlayback` keeps the
       // previous frame on screen during resize-only `targetPx` updates.
