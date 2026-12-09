@@ -58,7 +58,7 @@ class AppBackground extends StatelessWidget {
           child: Opacity(
             opacity: visible ? 1 : 0,
             child: root == null
-                ? layer
+                ? RepaintBoundary(child: layer)
                 : _WindowAligned(
                     root: root,
                     navigator: Navigator.maybeOf(context),
@@ -295,11 +295,15 @@ class BackgroundLayer extends StatelessWidget {
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
       );
     } else {
+      final size = MediaQuery.maybeSizeOf(context);
+      final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+      final targetPx = size != null && size.longestSide > 0
+          ? (((size.longestSide * dpr) / 256).ceil() * 256).clamp(512, 2048)
+          : 2048;
       image = Image.file(
         File(path),
         fit: BoxFit.cover,
-        cacheWidth: 4096,
-        cacheHeight: 4096,
+        cacheWidth: targetPx,
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
       );
     }

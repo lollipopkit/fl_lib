@@ -238,7 +238,11 @@ final class _AnimatedMasonryState extends State<AnimatedMasonry>
 }
 
 /// A card growing into its place or shrinking out of it.
-final class _MasonryEntry extends StatelessWidget {
+///
+/// Once settled at `AnimationStatus.completed`, the entry bypasses the
+/// `SizeTransition -> FadeTransition -> ScaleTransition` wrapper stack so idle
+/// cards do not carry three dormant animation layers during scrolling.
+final class _MasonryEntry extends StatefulWidget {
   const _MasonryEntry({
     super.key,
     required this.anim,
@@ -249,11 +253,55 @@ final class _MasonryEntry extends StatelessWidget {
   final Widget child;
 
   @override
+  State<_MasonryEntry> createState() => _MasonryEntryState();
+}
+
+final class _MasonryEntryState extends State<_MasonryEntry> {
+  /// Preserves the card's Element/State across `_settled` transitions when the
+  /// dormant animation wrappers are attached or bypassed.
+  final _childKey = GlobalKey();
+  late bool _settled = widget.anim.status == AnimationStatus.completed;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.anim.addStatusListener(_onStatus);
+  }
+
+  @override
+  void didUpdateWidget(_MasonryEntry old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.anim, widget.anim)) {
+      old.anim.removeStatusListener(_onStatus);
+      widget.anim.addStatusListener(_onStatus);
+      _settled = widget.anim.status == AnimationStatus.completed;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.anim.removeStatusListener(_onStatus);
+    super.dispose();
+  }
+
+  void _onStatus(AnimationStatus status) {
+    final next = status == AnimationStatus.completed;
+    if (next == _settled || !mounted) return;
+    setState(() => _settled = next);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final box = SizedBox(
+      key: _childKey,
+      width: double.infinity,
+      child: widget.child,
+    );
+    if (_settled) return box;
     // Under reduced motion only the fade is kept: the space opens and closes
     // at once, and nothing grows.
     if (MediaQuery.disableAnimationsOf(context)) {
-      return FadeTransition(opacity: anim, child: child);
+      return FadeTransition(opacity: widget.anim, child: box);
     }
     // The height as well as the opacity, and the height is the important one:
     // it is what makes the cards below flow into the space rather than close
@@ -261,18 +309,18 @@ final class _MasonryEntry extends StatelessWidget {
     // where the grid put it.
     return SizeTransition(
       alignment: Alignment.topCenter,
-      sizeFactor: anim,
+      sizeFactor: widget.anim,
       child: FadeTransition(
-        opacity: anim,
+        opacity: widget.anim,
         // Just enough to read as arriving. A card is a big object; scaling one
         // up from nothing would be the only thing on screen while it happened.
         child: ScaleTransition(
-          scale: Tween(begin: 0.94, end: 1.0).animate(anim),
+          scale: Tween(begin: 0.94, end: 1.0).animate(widget.anim),
           // The width of the slot it was given, not of whatever is in it:
           // [SizeTransition] is an `Align`, which loosens what it passes down,
           // so a card would otherwise shrink-wrap — and a card that grows out
           // of the grid would stop at the width of its old column.
-          child: SizedBox(width: double.infinity, child: child),
+          child: box,
         ),
       ),
     );
@@ -474,6 +522,7 @@ final class _RenderMasonryFlow extends RenderBox
 
   Ticker? _ticker;
   Duration _lastTick = Duration.zero;
+  double _lastContentHeight = 0.0;
 
   @override
   void setupParentData(RenderObject child) {
@@ -642,8 +691,9 @@ final class _RenderMasonryFlow extends RenderBox
       at++;
     }
 
+    _lastContentHeight = _contentHeight(heights);
     size = constraints.constrain(
-      Size(width, math.max(_contentHeight(heights), drawnBottom)),
+      Size(width, math.max(_lastContentHeight, drawnBottom)),
     );
     _startTickingIfNeeded();
   }
@@ -692,6 +742,7 @@ final class _RenderMasonryFlow extends RenderBox
     final factor = tau <= 0 ? 1.0 : 1 - math.exp(-dtMicros / tau);
 
     var moving = false;
+    var drawnBottom = 0.0;
     var child = firstChild;
     while (child != null) {
       final pd = child.parentData! as _MasonryParentData;
@@ -704,15 +755,24 @@ final class _RenderMasonryFlow extends RenderBox
         moving = true;
       }
       pd.offset = pd.current!;
+      if (child.size.height > 0) {
+        drawnBottom = math.max(drawnBottom, pd.offset.dy + child.size.height);
+      }
       child = pd.nextSibling;
     }
 
     if (!moving) _ticker?.stop();
-    // Layout, not paint. Where the cards are drawn is part of how tall this
-    // is — see [performLayout] — so a frame that moves them is a frame that
-    // resizes it, and a grid that shrank while a card was still on its way up
-    // has to give that height back as the card arrives.
-    markNeedsLayout();
+    // Only re-run full grid layout when the animated cards actually change the
+    // overall box height; pure in-bounds translation only needs a repaint.
+    final nextHeight = constraints.constrainHeight(
+      math.max(_lastContentHeight, drawnBottom),
+    );
+    if ((nextHeight - size.height).abs() > _kEpsilon) {
+      markNeedsLayout();
+    } else {
+      markNeedsPaint();
+      if (!moving) markNeedsSemanticsUpdate();
+    }
   }
 
   /// The children in the order they are painted: the one growing out of the
@@ -738,13 +798,31 @@ final class _RenderMasonryFlow extends RenderBox
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    // Cull cards completely outside the visible paint clip bounds so scrolling
+    // only submits on-screen cards to the GPU rasterizer.
+    final bounds = context.estimatedBounds;
+    if (bounds.isEmpty) return;
+    final cull = bounds.width.isFinite && bounds.height.isFinite
+        ? bounds.inflate(64)
+        : null;
     if (_expandedAt < 0 || _expansion <= 0) {
-      defaultPaint(context, offset);
+      var child = firstChild;
+      while (child != null) {
+        final pd = child.parentData! as _MasonryParentData;
+        final childOffset = pd.offset + offset;
+        if (cull == null || (childOffset & child.size).overlaps(cull)) {
+          context.paintChild(child, childOffset);
+        }
+        child = pd.nextSibling;
+      }
       return;
     }
     for (final child in _painted) {
       final pd = child.parentData! as _MasonryParentData;
-      context.paintChild(child, pd.offset + offset);
+      final childOffset = pd.offset + offset;
+      if (cull == null || (childOffset & child.size).overlaps(cull)) {
+        context.paintChild(child, childOffset);
+      }
     }
   }
 

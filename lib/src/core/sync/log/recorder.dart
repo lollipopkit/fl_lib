@@ -296,6 +296,7 @@ abstract final class SyncRecorder {
     }
     _db.execute('DELETE FROM kv WHERE store = ? AND key = ?;', [store.name, store.lastUpdateTsKey]);
     _db.execute('DELETE FROM sync_record WHERE c = ?;', [kvOf(store)]);
+    SqliteStore.invalidateAllCaches();
   });
 
   /// Forgets what was read, for a test's fresh database.
