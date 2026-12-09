@@ -273,6 +273,11 @@ abstract final class SqliteDb {
       }
 
       db.execute('PRAGMA journal_mode = WAL;');
+      // Deliberate WAL trade-off: NORMAL preserves database integrity and
+      // app-crash durability while avoiding an fsync on every commit (only an
+      // OS crash or sudden power loss can roll back the latest un-checkpointed
+      // WAL transaction).
+      db.execute('PRAGMA synchronous = NORMAL;');
       db.execute('PRAGMA foreign_keys = ON;');
       db.execute('''
 CREATE TABLE IF NOT EXISTS kv (
@@ -424,6 +429,10 @@ class SqliteStore extends KvStore {
       store._stmts.clear();
       store._stmtsFor = null;
     }
+    if (identical(_sharedCacheDb, db)) {
+      _sharedCacheDb = null;
+      _sharedCaches.clear();
+    }
   }
 
   Database get _db => SqliteDb.instance;
@@ -441,6 +450,56 @@ class SqliteStore extends KvStore {
   /// statements along with it, so the old ones are already gone and disposing
   /// them a second time would throw. A store outlives any number of
   /// open/close cycles, which is why this cannot assume one database for ever.
+  /// Sentinel marking a key confirmed absent in SQLite so repeated reads of
+  /// unset optional settings do not hit FFI + ChaCha20 decryption every frame.
+  static const _kAbsent = Object();
+
+  /// Monotonic generation bumped on transaction rollback or direct SQL writes
+  /// to `kv` so every [SqliteStore] drops stale entries automatically.
+  static int _cacheGeneration = 0;
+
+  /// Current cache generation, exposed for auxiliary SQLite stores that keep
+  /// in-memory caches and must invalidate on rollback or global invalidation.
+  static int get cacheGeneration => _cacheGeneration;
+
+  /// Process-wide cache shared across all [SqliteStore] instances that address
+  /// the same `(Database, store.name)` pair — so a migration or helper holding
+  /// a fresh `SqliteStore('setting')` never leaves `Stores.setting` stale.
+  static Database? _sharedCacheDb;
+  static int _sharedCacheGen = -1;
+  static final Map<String, Map<String, Object?>> _sharedCaches = {};
+
+  /// Invalidates in-memory caches across all [SqliteStore] instances.
+  ///
+  /// Call after writing or deleting rows in `kv` via raw SQL outside
+  /// [SqliteStore] methods (for example during schema migrations or restore).
+  static void invalidateAllCaches() {
+    _cacheGeneration++;
+    _sharedCaches.clear();
+  }
+
+  Map<String, Object?> _ensureCache() {
+    final db = _db;
+    if (!identical(db, _sharedCacheDb) || _sharedCacheGen != _cacheGeneration) {
+      _sharedCaches.clear();
+      _sharedCacheDb = db;
+      _sharedCacheGen = _cacheGeneration;
+    }
+    return _sharedCaches.putIfAbsent(name, () => {});
+  }
+
+  /// Stores [encoded] JSON or an immutable scalar directly so collections are
+  /// freshly decoded per read (preventing caller mutation from poisoning the
+  /// cache) while booleans, numbers, and strings avoid `json.decode` entirely.
+  static Object? _cacheEntryForDecoded(Object? decoded, String encoded) =>
+      decoded == null ||
+          decoded is bool ||
+          decoded is int ||
+          decoded is double ||
+          decoded is String
+      ? decoded
+      : _CachedJson(encoded);
+
   final Map<String, PreparedStatement> _stmts = {};
   Database? _stmtsFor;
 
@@ -487,15 +546,35 @@ class SqliteStore extends KvStore {
 
   @override
   T? get<T extends Object>(String key, {StoreFromObj<T>? fromObj}) {
-    final rows = _stmt(_sqlGet).select([name, key]);
-    if (rows.isEmpty) return null;
-
+    final cache = _ensureCache();
     final Object? val;
-    try {
-      val = json.decode(rows.first['value'] as String);
-    } catch (e) {
-      dprintWarn('get("$key")', 'stored value is not JSON: $e');
-      return null;
+    if (cache.containsKey(key)) {
+      final entry = cache[key];
+      if (identical(entry, _kAbsent)) return null;
+      if (entry is _CachedJson) {
+        try {
+          val = json.decode(entry.raw);
+        } catch (e) {
+          dprintWarn('get("$key")', 'stored value is not JSON: $e');
+          return null;
+        }
+      } else {
+        val = entry;
+      }
+    } else {
+      final rows = _stmt(_sqlGet).select([name, key]);
+      if (rows.isEmpty) {
+        cache[key] = _kAbsent;
+        return null;
+      }
+      final raw = rows.first['value'] as String;
+      try {
+        val = json.decode(raw);
+      } catch (e) {
+        dprintWarn('get("$key")', 'stored value is not JSON: $e');
+        return null;
+      }
+      cache[key] = _cacheEntryForDecoded(val, raw);
     }
 
     if (val is T) return val;
@@ -521,8 +600,24 @@ class SqliteStore extends KvStore {
     StoreToObj<T>? toObj,
     bool? updateLastUpdateTsOnSet,
   }) {
-    updateLastUpdateTsOnSet ??= this.updateLastUpdateTsOnSet;
+    final shouldRecord = updateLastUpdateTsOnSet ?? this.updateLastUpdateTsOnSet;
+    return _setSingle(
+      key,
+      val,
+      toObj: toObj,
+      recordEdit: shouldRecord,
+      stampLastUpdateTs: shouldRecord,
+    );
+  }
 
+  bool _setSingle<T extends Object>(
+    String key,
+    T val, {
+    StoreToObj<T>? toObj,
+    required bool recordEdit,
+    required bool stampLastUpdateTs,
+    bool notify = true,
+  }) {
     final Object? raw;
     if (toObj != null) {
       raw = toObj(val);
@@ -544,16 +639,22 @@ class SqliteStore extends KvStore {
 
     try {
       _write(
-        () => _stmt(_sqlSet).execute([name, key, encoded, SyncClock.now()]),
-        updateLastUpdateTsOnSet ? {key: encoded} : const {},
+        () {
+          _stmt(_sqlSet).execute([name, key, encoded, SyncClock.now()]);
+          // Publish cache immediately after SQL mutation and before `_edited`
+          // so hook-driven reads see the new value and nested writes remain
+          // authoritative. Transaction rollback invalidates caches in `transact`.
+          _ensureCache()[key] = _cacheEntryForDecoded(raw, encoded);
+        },
+        recordEdit ? {key: encoded} : const {},
       );
     } catch (e) {
       dprintWarn('set("$key")', 'write failed: $e');
       return false;
     }
 
-    if (updateLastUpdateTsOnSet) updateLastUpdateTs(key: key);
-    _listeners.notify(key);
+    if (stampLastUpdateTs) updateLastUpdateTs(key: key);
+    if (notify) _listeners.notify(key);
     return true;
   }
 
@@ -574,20 +675,47 @@ class SqliteStore extends KvStore {
     StoreToObj<T>? toObj,
     bool? updateLastUpdateTsOnSet,
   }) {
-    updateLastUpdateTsOnSet ??= this.updateLastUpdateTsOnSet;
-    for (final entry in map.entries) {
-      final res = set(
+    if (map.isEmpty) return true;
+    final shouldRecord = updateLastUpdateTsOnSet ?? this.updateLastUpdateTsOnSet;
+    if (map.length == 1) {
+      final entry = map.entries.first;
+      return set(
         entry.key,
         entry.value,
         toObj: toObj,
-        updateLastUpdateTsOnSet: updateLastUpdateTsOnSet,
+        updateLastUpdateTsOnSet: shouldRecord,
       );
-      if (!res) {
-        dprintWarn('setAll()', 'failed to set ${entry.key}');
-        return false;
-      }
     }
-    return true;
+    final writtenKeys = <String>[];
+    final ok = transact(() {
+      for (final entry in map.entries) {
+        final res = _setSingle(
+          entry.key,
+          entry.value,
+          toObj: toObj,
+          recordEdit: shouldRecord,
+          stampLastUpdateTs: false,
+          notify: false,
+        );
+        if (!res) {
+          dprintWarn('setAll()', 'failed to set ${entry.key}');
+          return false;
+        }
+        writtenKeys.add(entry.key);
+      }
+      return true;
+    });
+    if (writtenKeys.isNotEmpty) {
+      if (shouldRecord) {
+        final ts = SyncClock.now();
+        updateLastUpdateTsOf({for (final k in writtenKeys) k: ts});
+      }
+      // Deliver notifications only after the savepoint has been released so
+      // rolled-back writes never notify, while committed earlier entries in a
+      // partial batch still notify.
+      writtenKeys.forEach(_listeners.notify);
+    }
+    return ok;
   }
 
   @override
@@ -609,7 +737,10 @@ class SqliteStore extends KvStore {
     updateLastUpdateTsOnRemove ??= this.updateLastUpdateTsOnRemove;
     try {
       _write(
-        () => _stmt(_sqlRemove).execute([name, key]),
+        () {
+          _stmt(_sqlRemove).execute([name, key]);
+          _ensureCache()[key] = _kAbsent;
+        },
         updateLastUpdateTsOnRemove ? {key: null} : const {},
       );
     } catch (e) {
@@ -644,10 +775,16 @@ class SqliteStore extends KvStore {
           // key in between is then recorded after its removal, not before.
           try {
             _write(
-              () => _db.execute(
-                'DELETE FROM kv WHERE store = ? AND key IN ($placeholders);',
-                [name, ...cleared],
-              ),
+              () {
+                _db.execute(
+                  'DELETE FROM kv WHERE store = ? AND key IN ($placeholders);',
+                  [name, ...cleared],
+                );
+                final cache = _ensureCache();
+                for (final key in cleared) {
+                  cache[key] = _kAbsent;
+                }
+              },
               shouldUpdateLastUpdateTs ? {for (final key in cleared) key: null} : const {},
             );
           } catch (e) {
@@ -749,6 +886,7 @@ class SqliteStore extends KvStore {
         // Some errors make SQLite roll the whole transaction back on their
         // own, taking the savepoint with it. Nothing left to undo.
       }
+      invalidateAllCaches();
       rethrow;
     } finally {
       _transactDepth--;
@@ -925,6 +1063,11 @@ class _StoreListenerManager {
   }
 }
 
+class _CachedJson {
+  const _CachedJson(this.raw);
+  final String raw;
+}
+
 class SqlitePropListenable<T extends Object> extends ValueListenable<T?> {
   SqlitePropListenable(this.prop, this.key);
 
@@ -941,6 +1084,19 @@ class SqlitePropListenable<T extends Object> extends ValueListenable<T?> {
 
   @override
   T? get value => prop.get();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other.runtimeType == runtimeType &&
+          other is SqlitePropListenable<T> &&
+          identical(other.prop.store, prop.store) &&
+          other.key == key &&
+          other.prop.fromObj == prop.fromObj;
+
+  @override
+  int get hashCode =>
+      Object.hash(runtimeType, identityHashCode(prop.store), key, prop.fromObj);
 }
 
 class SqlitePropDefaultListenable<T extends Object> extends ValueListenable<T> {
@@ -960,4 +1116,23 @@ class SqlitePropDefaultListenable<T extends Object> extends ValueListenable<T> {
 
   @override
   T get value => prop.get();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other.runtimeType == runtimeType &&
+          other is SqlitePropDefaultListenable<T> &&
+          identical(other.prop.store, prop.store) &&
+          other.key == key &&
+          other.defaultValue == defaultValue &&
+          other.prop.fromObj == prop.fromObj;
+
+  @override
+  int get hashCode => Object.hash(
+    runtimeType,
+    identityHashCode(prop.store),
+    key,
+    defaultValue,
+    prop.fromObj,
+  );
 }

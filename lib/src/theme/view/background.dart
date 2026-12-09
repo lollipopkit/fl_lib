@@ -58,7 +58,7 @@ class AppBackground extends StatelessWidget {
           child: Opacity(
             opacity: visible ? 1 : 0,
             child: root == null
-                ? layer
+                ? RepaintBoundary(child: layer)
                 : _WindowAligned(
                     root: root,
                     navigator: Navigator.maybeOf(context),
@@ -295,11 +295,24 @@ class BackgroundLayer extends StatelessWidget {
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
       );
     } else {
-      image = Image.file(
-        File(path),
+      final size = MediaQuery.maybeSizeOf(context);
+      final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+      final targetPx = size != null && size.longestSide > 0
+          ? (((size.longestSide * dpr) / 256).ceil() * 256).clamp(512, 2048)
+          : 2048;
+      // Keyed by file path so switching backgrounds resets image state instead
+      // of showing the previous file, while `gaplessPlayback` keeps the
+      // previous frame on screen during resize-only `targetPx` updates.
+      image = Image(
+        key: ValueKey(path),
+        gaplessPlayback: true,
+        image: ResizeImage(
+          FileImage(File(path)),
+          width: targetPx,
+          height: targetPx,
+          policy: ResizeImagePolicy.fit,
+        ),
         fit: BoxFit.cover,
-        cacheWidth: 4096,
-        cacheHeight: 4096,
         errorBuilder: (_, _, _) => const SizedBox.shrink(),
       );
     }
