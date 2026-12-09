@@ -1088,14 +1088,15 @@ class SqlitePropListenable<T extends Object> extends ValueListenable<T?> {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is SqlitePropListenable<T> &&
+      other.runtimeType == runtimeType &&
+          other is SqlitePropListenable<T> &&
           identical(other.prop.store, prop.store) &&
           other.key == key &&
           other.prop.fromObj == prop.fromObj;
 
   @override
   int get hashCode =>
-      Object.hash(identityHashCode(prop.store), key, prop.fromObj);
+      Object.hash(runtimeType, identityHashCode(prop.store), key, prop.fromObj);
 }
 
 class SqlitePropDefaultListenable<T extends Object> extends ValueListenable<T> {
@@ -1119,7 +1120,8 @@ class SqlitePropDefaultListenable<T extends Object> extends ValueListenable<T> {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is SqlitePropDefaultListenable<T> &&
+      other.runtimeType == runtimeType &&
+          other is SqlitePropDefaultListenable<T> &&
           identical(other.prop.store, prop.store) &&
           other.key == key &&
           other.defaultValue == defaultValue &&
@@ -1127,6 +1129,7 @@ class SqlitePropDefaultListenable<T extends Object> extends ValueListenable<T> {
 
   @override
   int get hashCode => Object.hash(
+    runtimeType,
     identityHashCode(prop.store),
     key,
     defaultValue,
