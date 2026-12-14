@@ -82,8 +82,10 @@ void main() {
       final changed = await Mergeable.mergeStore(
         backupData: <String, Object?>{
           'key1': 'value1',
+          'stampedKey': 'value2',
           'deletedLocally': 'stale',
           internalKey: 'internal_val',
+          store.lastUpdateTsKey: {'stampedKey': 1500},
         },
         store: store,
         force: false,
@@ -91,6 +93,9 @@ void main() {
 
       expect(changed, isTrue);
       expect(store.get('key1'), 'value1');
+      expect(store.lastUpdateTs?['key1'], greaterThan(0));
+      expect(store.get('stampedKey'), 'value2');
+      expect(store.lastUpdateTs?['stampedKey'], 1500);
       expect(store.get('deletedLocally'), isNull);
       expect(store.get(internalKey), isNull);
     });

@@ -209,19 +209,43 @@ void main() {
       await PrefStore.shared.set(name, key);
     }
 
+    Future<void> seedExistingDb(String legacyPrefName) async {
+      await SecureStoreProps.hivePwd.write(key);
+      final opened = await SqliteDb.open(dir.path);
+      opened.execute(
+        "INSERT INTO kv (store, key, value, updated_at) VALUES ('setting', 'sentinel', '\"ok\"', 1);",
+      );
+      await SqliteDb.close();
+      FlutterSecureStorage.setMockInitialValues({});
+      await legacy(legacyPrefName);
+    }
+
+    String? readSentinel(Database opened) {
+      final rows = opened.select(
+        "SELECT value FROM kv WHERE store = 'setting' AND key = 'sentinel';",
+      );
+      return rows.isEmpty ? null : rows.single['value'] as String?;
+    }
+
     for (final name in ['hive_key', 'flutter.hive_key']) {
       test('moves to the vault and leaves preferences ($name)', () async {
-        await legacy(name);
-        await SqliteDb.open(dir.path);
+        await seedExistingDb(name);
+        final migrated = await SqliteDb.open(dir.path);
+        expect(readSentinel(migrated), '"ok"');
         expect(await SecureStoreProps.hivePwd.read(), key);
         expect(PrefStore.shared.get<String>(name), isNull);
+
+        await SqliteDb.close();
+        final reopened = await SqliteDb.open(dir.path);
+        expect(readSentinel(reopened), '"ok"');
       });
     }
 
     test('is removed when the vault already holds the key and open succeeds', () async {
-      await legacy('hive_key');
+      await seedExistingDb('hive_key');
       await SecureStoreProps.hivePwd.write(key);
-      await SqliteDb.open(dir.path);
+      final opened = await SqliteDb.open(dir.path);
+      expect(readSentinel(opened), '"ok"');
       expect(PrefStore.shared.get<String>('hive_key'), isNull);
     });
 
@@ -234,16 +258,18 @@ void main() {
     });
 
     test('is kept when vault write fails to persist during migration', () async {
-      await legacy('hive_key');
+      await seedExistingDb('hive_key');
       FlutterSecureStoragePlatform.instance = _DroppingWriteVault();
-      await expectLater(SqliteDb.open(dir.path), throwsStateError);
+      final e = await openFails();
+      expect(e.reason, StoreUnreadableReason.vaultFailed);
       expect(PrefStore.shared.get<String>('hive_key'), key);
     });
 
     test('skips an empty hive_key and migrates flutter.hive_key', () async {
+      await seedExistingDb('flutter.hive_key');
       await PrefStore.shared.set('hive_key', '');
-      await legacy('flutter.hive_key');
-      await SqliteDb.open(dir.path);
+      final opened = await SqliteDb.open(dir.path);
+      expect(readSentinel(opened), '"ok"');
       expect(await SecureStoreProps.hivePwd.read(), key);
       expect(PrefStore.shared.get<String>('hive_key'), isNull);
       expect(PrefStore.shared.get<String>('flutter.hive_key'), isNull);

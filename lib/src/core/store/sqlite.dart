@@ -1,5 +1,14 @@
 part of 'iface.dart';
 
+final class _VaultWriteException implements Exception {
+  const _VaultWriteException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// The 32 random bytes every encrypted store on this device is keyed with.
 ///
 /// One secret for the whole app, held by the platform's vault. It is read
@@ -79,7 +88,9 @@ abstract final class _StoreSecret {
     // Verified before trusting the vault copy; legacy removal still waits until
     // [SqliteDb._open] proves the database actually opens with this key.
     if (await SecureStoreProps.hivePwd.read(limited: false) != fromPrefs) {
-      throw StateError('Failed to persist the migrated store encryption key');
+      throw const _VaultWriteException(
+        'Failed to persist the migrated store encryption key',
+      );
     }
     return prefBytes;
   }

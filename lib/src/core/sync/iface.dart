@@ -202,7 +202,10 @@ abstract class Mergeable {
             final value = backupData[key];
             if (value != null) {
               await store.set(key, value, updateLastUpdateTsOnSet: false);
-              await store.updateLastUpdateTs(ts: bakTs, key: key);
+              await store.updateLastUpdateTs(
+                ts: bakTs > 0 ? bakTs : SyncClock.now(),
+                key: key,
+              );
               if (!store.isInternalKey(key)) {
                 hasChanges = true;
               }

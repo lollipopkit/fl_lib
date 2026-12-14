@@ -906,7 +906,7 @@ final class ThemeAppearance {
   }
 
   Future<void> _onTapAppColor() async {
-    var selectedHex = Color(_setting.colorSeed.fetch()).toHex;
+    var selectedColor = Color(_setting.colorSeed.fetch());
     await context.showSheet(
       title: libL10n.primaryColorSeed,
       child: StatefulBuilder(
@@ -946,8 +946,8 @@ final class ThemeAppearance {
           if (!_setting.useSystemPrimaryColor.fetch()) {
             children.add(
               ColorPicker(
-                color: Color(_setting.colorSeed.fetch()),
-                onColorChanged: (c) => selectedHex = c.toHex,
+                color: selectedColor,
+                onColorChanged: (c) => selectedColor = c,
               ),
             );
           }
@@ -956,7 +956,7 @@ final class ThemeAppearance {
       ),
       actions: [
         Btn.cancel(),
-        Btn.ok(onTap: () => _onSaveColor(selectedHex)),
+        Btn.ok(onTap: () => _onSaveColor(selectedColor.toHex)),
       ],
     );
   }
