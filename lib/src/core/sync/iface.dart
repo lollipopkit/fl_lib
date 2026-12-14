@@ -117,7 +117,7 @@ abstract class Mergeable {
   Future<void> merge({bool force = false});
 
   /// Merge store with backup data.
-  /// 
+  ///
   /// Returns true if any changes were made to the store.
   static Future<bool> mergeStore({
     required Map<String, Object?> backupData,
@@ -137,15 +137,28 @@ abstract class Mergeable {
           lastModTimeMap = Map<String, dynamic>.from(decoded);
         } else {
           final tsInt = int.tryParse(rawLastModTs) ?? 0;
-          lastModTimeMap = <String, dynamic>{for (final k in backupData.keys.where((k) => k != store.lastUpdateTsKey)) k: tsInt};
+          lastModTimeMap = <String, dynamic>{
+            for (final k in backupData.keys.where(
+              (k) => k != store.lastUpdateTsKey,
+            ))
+              k: tsInt,
+          };
         }
       } catch (_) {
         final tsInt = int.tryParse(rawLastModTs) ?? 0;
-        lastModTimeMap = <String, dynamic>{for (final k in backupData.keys.where((k) => k != store.lastUpdateTsKey)) k: tsInt};
+        lastModTimeMap = <String, dynamic>{
+          for (final k in backupData.keys.where(
+            (k) => k != store.lastUpdateTsKey,
+          ))
+            k: tsInt,
+        };
       }
     } else if (rawLastModTs is int) {
       lastModTimeMap = <String, dynamic>{
-        for (final k in backupData.keys.where((k) => k != store.lastUpdateTsKey)) k: rawLastModTs
+        for (final k in backupData.keys.where(
+          (k) => k != store.lastUpdateTsKey,
+        ))
+          k: rawLastModTs,
       };
     } else if (rawLastModTs is Map) {
       lastModTimeMap = Map<String, dynamic>.from(rawLastModTs);
@@ -157,8 +170,12 @@ abstract class Mergeable {
     final curLastModTimeMap = store.lastUpdateTs ?? <String, int>{};
 
     // Get current and backup keys (excluding timestamp key)
-    final curKeys = (await store.keys(includeInternalKeys: true)).where((key) => key != store.lastUpdateTsKey).toSet();
-    final bakKeys = backupData.keys.where((key) => key != store.lastUpdateTsKey).toSet();
+    final curKeys = (await store.keys(includeInternalKeys: true))
+        .where((key) => key != store.lastUpdateTsKey)
+        .toSet();
+    final bakKeys = backupData.keys
+        .where((key) => key != store.lastUpdateTsKey)
+        .toSet();
 
     final processedKeys = <String>{};
 
@@ -170,7 +187,9 @@ abstract class Mergeable {
         // absent from one.
         if (store.isDeviceLocalKey(key)) continue;
 
-        final bakTs = lastModTimeMap[key] is int ? lastModTimeMap[key] as int : 0;
+        final bakTs = lastModTimeMap[key] is int
+            ? lastModTimeMap[key] as int
+            : 0;
         final curTs = curLastModTimeMap[key] ?? 0;
 
         final bakHasKey = bakKeys.contains(key);
@@ -190,7 +209,10 @@ abstract class Mergeable {
         } else if (!bakHasKey && curHasKey) {
           if (force || bakTs > curTs) {
             await store.remove(key, updateLastUpdateTsOnRemove: false);
-            await store.updateLastUpdateTs(ts: curTs, key: key);
+            await store.updateLastUpdateTs(
+              ts: bakTs > curTs ? bakTs : curTs,
+              key: key,
+            );
             if (!store.isInternalKey(key)) {
               hasChanges = true;
             }
@@ -200,16 +222,22 @@ abstract class Mergeable {
             final bakValue = backupData[key];
             final curValue = store.get(key);
 
-            if (bakValue != curValue) {
+            if (!_deepEquals(bakValue, curValue)) {
               if (bakValue != null) {
                 await store.set(key, bakValue, updateLastUpdateTsOnSet: false);
+                await store.updateLastUpdateTs(ts: bakTs, key: key);
               } else {
                 await store.remove(key, updateLastUpdateTsOnRemove: false);
+                await store.updateLastUpdateTs(
+                  ts: bakTs > curTs ? bakTs : curTs,
+                  key: key,
+                );
               }
-              await store.updateLastUpdateTs(ts: bakTs, key: key);
               if (!store.isInternalKey(key)) {
                 hasChanges = true;
               }
+            } else if (bakTs > curTs && !store.isInternalKey(key)) {
+              await store.updateLastUpdateTs(ts: bakTs, key: key);
             }
           }
         }
@@ -235,4 +263,33 @@ abstract class Mergeable {
 
     return hasChanges;
   }
+}
+
+bool _deepEquals(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_deepEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key) ||
+          !_deepEquals(entry.value, b[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a is Set && b is Set) {
+    if (a.length != b.length) return false;
+    for (final v in a) {
+      if (!b.any((other) => _deepEquals(v, other))) return false;
+    }
+    return true;
+  }
+  return a == b;
 }
