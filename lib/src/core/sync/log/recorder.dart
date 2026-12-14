@@ -163,15 +163,16 @@ abstract final class SyncRecorder {
   /// Each record's stamp, for the ones [ids] names: what an incoming op is
   /// compared against.
   static Map<(String, String), String> stampsOf(Iterable<(String, String)> ids) {
-    final byKind = <String, List<String>>{};
+    final byKind = <String, Set<String>>{};
     for (final (c, id) in ids) {
-      (byKind[c] ??= []).add(id);
+      (byKind[c] ??= <String>{}).add(id);
     }
     final out = <(String, String), String>{};
     // A statement per kind and chunk, not per record: under SQLite's 999
     // bound parameters, with one taken by the kind.
     const chunk = 500;
-    for (final MapEntry(key: c, value: all) in byKind.entries) {
+    for (final MapEntry(key: c, value: idSet) in byKind.entries) {
+      final all = idSet.toList(growable: false);
       for (var i = 0; i < all.length; i += chunk) {
         final part = all.sublist(i, i + chunk > all.length ? all.length : i + chunk);
         final marks = List.filled(part.length, '?').join(',');

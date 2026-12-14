@@ -53,7 +53,7 @@ All key-value stores extend `sealed class KvStore` (`get`, `set`, `setAll`, `key
 ### `SecureStore` & `SecureProp`
 - `SecureStore.storage` — local device keychain (`resetOnError: false` on Android; `first_unlock_this_device` on Apple).
 - `SecureStore.synced` — iCloud Keychain on Apple (`synchronizable: true`), local elsewhere.
-- `SecureStoreProps`: `bakPwd` (`synced` + `legacy: storage`), `hivePwd` (also SQLite master key), `webdavPwd`, `githubToken`, `lkcToken`.
+- `SecureStoreProps`: `bakPwd` (`synced` + `legacy: storage`), `hivePwd` (also SQLite master key), `webdavPwd`, `lkcToken`.
 - `SecureProp.read({bool limited = true})` / `write(val, {bool limited = true})`:
   - **Rate limit pitfall**: default `limited: true` enforces 60 reads / 10 writes per 30s (`RateLimitExceededException`). Pass `limited: false` on background sync paths.
 - `SecureStore.reset()` explicitly wipes corrupted Android Keystore entries.

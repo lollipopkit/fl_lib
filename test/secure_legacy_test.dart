@@ -12,7 +12,15 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await PrefStore.shared.init();
     // One instance for the run: the mock's reset does not reach it.
-    await PrefStore.shared.remove('gist_dropped');
+    for (final key in const [
+      'gist_dropped',
+      'github_token',
+      'gist_id',
+      'gist_sync',
+      'webdav_pwd',
+    ]) {
+      await PrefStore.shared.remove(key, updateLastUpdateTsOnRemove: false);
+    }
     FlutterSecureStorage.setMockInitialValues({});
     SecureProp.resetRateLimits();
   });
@@ -32,9 +40,14 @@ void main() {
 
     await SecureStoreProps.migrateLegacyPrefs();
 
-    for (final key in ['github_token', 'gist_id', 'gist_sync']) {
-      expect(PrefStore.shared.get<Object>(key), isNull, reason: key);
-    }
+    expect(PrefStore.shared.get<String>('github_token'), isNull);
+    expect(PrefStore.shared.get<String>('gist_id'), isNull);
+    expect(PrefStore.shared.get<bool>('gist_sync'), isNull);
+    expect(
+      PrefStore.shared.keys(),
+      isNot(containsAll(['github_token', 'gist_id', 'gist_sync'])),
+    );
+    expect(PrefStore.shared.get<bool>('gist_dropped'), isTrue);
     expect(await const SecureProp('githubToken').read(), isNull);
   });
 }

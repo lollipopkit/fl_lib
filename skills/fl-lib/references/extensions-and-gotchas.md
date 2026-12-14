@@ -58,7 +58,7 @@
 | `PromptSheet` | **Legacy alias** | `SheetScaffold` |
 | `HiveStore` | **Legacy (TODO remove)** | `SqliteStore` / `SqliteDb` |
 | `Cryptor` (`LKFL_ENC`) | **Legacy read-compat** | `AgeCryptor` |
-| `PrefProps.webdavPwd`, `githubToken`, `bakPwd` | **Deprecated/legacy** | `SecureStoreProps.*` |
+| `PrefProps.webdavPwd`, `bakPwd` | **Deprecated/legacy** | `SecureStoreProps.*` |
 
 Note: `AdaptiveReorderableList<T>` still exists and is exported.
 

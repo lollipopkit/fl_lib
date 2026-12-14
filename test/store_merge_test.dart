@@ -76,13 +76,23 @@ void main() {
     });
 
     test('an entry this device never had is taken even without a timestamp', () async {
-      await Mergeable.mergeStore(
-        backupData: <String, Object?>{'key1': 'value1'},
+      const internalKey = '${StoreDefaults.prefixKey}untracked';
+      await store.updateLastUpdateTs(ts: 2000, key: 'deletedLocally');
+
+      final changed = await Mergeable.mergeStore(
+        backupData: <String, Object?>{
+          'key1': 'value1',
+          'deletedLocally': 'stale',
+          internalKey: 'internal_val',
+        },
         store: store,
         force: false,
       );
 
+      expect(changed, isTrue);
       expect(store.get('key1'), 'value1');
+      expect(store.get('deletedLocally'), isNull);
+      expect(store.get(internalKey), isNull);
     });
 
     test('备份有但当前没有 - 备份时间戳旧（应忽略）', () async {

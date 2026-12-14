@@ -198,7 +198,7 @@ abstract class Mergeable {
           // Nothing here to protect when this device has no stamp for it:
           // never written, never deleted. `0 > 0` dropped every entry of a
           // backup that carries no timestamps.
-          if (force || curTs == 0 || bakTs > curTs) {
+          if (force || (!store.isInternalKey(key) && curTs == 0) || bakTs > curTs) {
             final value = backupData[key];
             if (value != null) {
               await store.set(key, value, updateLastUpdateTsOnSet: false);

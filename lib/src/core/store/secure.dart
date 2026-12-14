@@ -107,11 +107,20 @@ abstract final class SecureStoreProps {
   static Future<void> _dropGist() async {
     const done = PrefPropDefault('gist_dropped', false, updateLastUpdateTsOnSetProp: false);
     if (done.get()) return;
+    final existing = PrefStore.shared.keys();
+    var allRemoved = true;
     for (final key in const ['github_token', 'gist_id', 'gist_sync']) {
-      if (PrefStore.shared.get<Object>(key) != null) await PrefStore.shared.remove(key);
+      if (!existing.contains(key)) continue;
+      final removed = await PrefStore.shared.remove(
+        key,
+        updateLastUpdateTsOnRemove: false,
+      );
+      if (!removed) allRemoved = false;
     }
     await const SecureProp('githubToken').write(null, limited: false);
-    await done.set(true);
+    if (allRemoved) {
+      await done.set(true);
+    }
   }
 
   static Future<void> _migrateLegacyPref(

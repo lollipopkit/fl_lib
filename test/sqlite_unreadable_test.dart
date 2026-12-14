@@ -27,6 +27,19 @@ class _FailingVault extends TestFlutterSecureStoragePlatform {
   }
 }
 
+class _DroppingWriteVault extends TestFlutterSecureStoragePlatform {
+  _DroppingWriteVault() : super({});
+
+  @override
+  Future<void> write({
+    required String key,
+    required String value,
+    required Map<String, String> options,
+  }) async {
+    // Simulate a platform keystore that silently drops the write.
+  }
+}
+
 /// `SqliteDb.open` on a file its key does not open (ServerBox #1780).
 ///
 /// The SQLite under test has no cipher, so the "wrong key" is a file that is
@@ -48,6 +61,9 @@ void main() {
 
   tearDown(() async {
     await SqliteDb.close();
+    for (final key in const ['hive_key', 'flutter.hive_key']) {
+      await PrefStore.shared.remove(key, updateLastUpdateTsOnRemove: false);
+    }
     dir.deleteSync(recursive: true);
   });
 
@@ -202,11 +218,35 @@ void main() {
       });
     }
 
-    test('is removed when the vault already holds the key', () async {
+    test('is removed when the vault already holds the key and open succeeds', () async {
       await legacy('hive_key');
       await SecureStoreProps.hivePwd.write(key);
       await SqliteDb.open(dir.path);
       expect(PrefStore.shared.get<String>('hive_key'), isNull);
+    });
+
+    test('is kept when the vault key does not open the database', () async {
+      await legacy('hive_key');
+      await SecureStoreProps.hivePwd.write('B' * 43 + '=');
+      writeGarbage();
+      expect((await openFails()).reason, StoreUnreadableReason.keyRejected);
+      expect(PrefStore.shared.get<String>('hive_key'), key);
+    });
+
+    test('is kept when vault write fails to persist during migration', () async {
+      await legacy('hive_key');
+      FlutterSecureStoragePlatform.instance = _DroppingWriteVault();
+      await expectLater(SqliteDb.open(dir.path), throwsStateError);
+      expect(PrefStore.shared.get<String>('hive_key'), key);
+    });
+
+    test('skips an empty hive_key and migrates flutter.hive_key', () async {
+      await PrefStore.shared.set('hive_key', '');
+      await legacy('flutter.hive_key');
+      await SqliteDb.open(dir.path);
+      expect(await SecureStoreProps.hivePwd.read(), key);
+      expect(PrefStore.shared.get<String>('hive_key'), isNull);
+      expect(PrefStore.shared.get<String>('flutter.hive_key'), isNull);
     });
   });
 }
