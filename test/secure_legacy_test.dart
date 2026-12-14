@@ -49,5 +49,20 @@ void main() {
     );
     expect(PrefStore.shared.get<bool>('gist_dropped'), isTrue);
     expect(await const SecureProp('githubToken').read(), isNull);
+
+    // An untimestamped legacy backup cannot resurrect retired Gist keys.
+    final changed = await Mergeable.mergeStore(
+      backupData: const <String, Object?>{
+        'github_token': 'plain',
+        'gist_id': 'g1',
+        'gist_sync': true,
+      },
+      store: PrefStore.shared,
+      force: false,
+    );
+    expect(changed, isFalse);
+    expect(PrefStore.shared.get<String>('github_token'), isNull);
+    expect(PrefStore.shared.get<String>('gist_id'), isNull);
+    expect(PrefStore.shared.get<bool>('gist_sync'), isNull);
   });
 }

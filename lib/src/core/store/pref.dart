@@ -66,6 +66,21 @@ final class PrefStore extends KvStore {
   /// - The [prefix] is `''`.
   static final shared = PrefStore();
 
+  /// Plaintext secret and retired migration preferences that belong strictly
+  /// to this device and must never be synced or resurrected from a backup.
+  static const _deviceLocalKeys = {
+    'github_token',
+    'gist_id',
+    'gist_sync',
+    'gist_dropped',
+    'hive_key',
+    'flutter.hive_key',
+    'webdav_pwd',
+  };
+
+  @override
+  bool isDeviceLocalKey(String key) => _deviceLocalKeys.contains(key);
+
   SharedPreferences? _instance;
 
   /// Initialize the store.

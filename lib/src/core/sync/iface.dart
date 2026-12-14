@@ -197,8 +197,12 @@ abstract class Mergeable {
         if (bakHasKey && !curHasKey) {
           // Nothing here to protect when this device has no stamp for it:
           // never written, never deleted. `0 > 0` dropped every entry of a
-          // backup that carries no timestamps.
-          if (force || (!store.isInternalKey(key) && curTs == 0) || bakTs > curTs) {
+          // backup that carries no timestamps; checking `containsKey` still
+          // respects any local deletion marker (even one stamped 0).
+          if (force ||
+              (!store.isInternalKey(key) &&
+                  !curLastModTimeMap.containsKey(key)) ||
+              bakTs > curTs) {
             final value = backupData[key];
             if (value != null) {
               await store.set(key, value, updateLastUpdateTsOnSet: false);
@@ -214,8 +218,9 @@ abstract class Mergeable {
         } else if (!bakHasKey && curHasKey) {
           if (force || bakTs > curTs) {
             await store.remove(key, updateLastUpdateTsOnRemove: false);
+            final deleteTs = bakTs > curTs ? bakTs : curTs;
             await store.updateLastUpdateTs(
-              ts: bakTs > curTs ? bakTs : curTs,
+              ts: deleteTs > 0 ? deleteTs : SyncClock.now(),
               key: key,
             );
             if (!store.isInternalKey(key)) {
@@ -233,8 +238,9 @@ abstract class Mergeable {
                 await store.updateLastUpdateTs(ts: bakTs, key: key);
               } else {
                 await store.remove(key, updateLastUpdateTsOnRemove: false);
+                final deleteTs = bakTs > curTs ? bakTs : curTs;
                 await store.updateLastUpdateTs(
-                  ts: bakTs > curTs ? bakTs : curTs,
+                  ts: deleteTs > 0 ? deleteTs : SyncClock.now(),
                   key: key,
                 );
               }
