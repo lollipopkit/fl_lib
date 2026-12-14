@@ -369,5 +369,77 @@ void main() {
       expect(store.lastUpdateTs?['absentKey'], 3000);
       expect(store.lastUpdateTs?['nullKey'], 4000);
     });
+
+    test('force deletion with positive maxBakTs preserves higher deletion timestamps against older restores', () async {
+      await store.setWithTimestamp('absentKey', 'v1', 4000);
+      await store.setWithTimestamp('nullKey', 'v2', 4500);
+      await store.setWithTimestamp('keptKey', 'old', 500);
+
+      final changed = await Mergeable.mergeStore(
+        backupData: {
+          'nullKey': null,
+          'keptKey': 'restored',
+          store.lastUpdateTsKey: {
+            'absentKey': 1000,
+            'nullKey': 1000,
+            'keptKey': 1000,
+          },
+        },
+        store: store,
+        force: true,
+      );
+
+      expect(changed, isTrue);
+      expect(store.get('absentKey'), isNull);
+      expect(store.get('nullKey'), isNull);
+      expect(store.get('keptKey'), 'restored');
+      expect(store.lastUpdateTs?['absentKey'], 4000);
+      expect(store.lastUpdateTs?['nullKey'], 4500);
+      expect(store.lastUpdateTs?['keptKey'], 1000);
+
+      // A later normal backup carrying the old values at 2000 must not
+      // resurrect the deleted keys.
+      final resurrected = await Mergeable.mergeStore(
+        backupData: {
+          'absentKey': 'stale',
+          'nullKey': 'stale',
+          store.lastUpdateTsKey: {'absentKey': 2000, 'nullKey': 2000},
+        },
+        store: store,
+        force: false,
+      );
+      expect(resurrected, isFalse);
+      expect(store.get('absentKey'), isNull);
+      expect(store.get('nullKey'), isNull);
+    });
+
+    test('Set deep comparison matches each element distinctly', () async {
+      await store.setWithTimestamp('setKey', {
+        [1],
+        [2],
+      }, 1000);
+
+      final changed = await Mergeable.mergeStore(
+        backupData: {
+          'setKey': {
+            [1],
+            [1],
+          },
+          store.lastUpdateTsKey: {'setKey': 2500},
+        },
+        store: store,
+        force: false,
+      );
+
+      expect(changed, isTrue);
+      expect(store.get<Set<Object?>>('setKey'), hasLength(2));
+      expect(
+        store
+            .get<Set<Object?>>('setKey')!
+            .every((e) => e is List && e.length == 1 && e.first == 1),
+        isTrue,
+      );
+      expect(store.lastUpdateTs?['setKey'], 2500);
+    });
   });
 }

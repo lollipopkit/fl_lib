@@ -256,8 +256,13 @@ abstract class Mergeable {
       });
 
       if (maxBakTs > 0) {
-        await store.updateLastUpdateTs(ts: maxBakTs, key: null);
-        hasChanges = true;
+        final tracked = store.lastUpdateTs ?? const <String, int>{};
+        for (final entry in tracked.entries) {
+          if (entry.value < maxBakTs) {
+            await store.updateLastUpdateTs(ts: maxBakTs, key: entry.key);
+            hasChanges = true;
+          }
+        }
       }
     }
 
@@ -286,8 +291,11 @@ bool _deepEquals(Object? a, Object? b) {
   }
   if (a is Set && b is Set) {
     if (a.length != b.length) return false;
+    final unmatched = b.toList();
     for (final v in a) {
-      if (!b.any((other) => _deepEquals(v, other))) return false;
+      final index = unmatched.indexWhere((other) => _deepEquals(v, other));
+      if (index < 0) return false;
+      unmatched.removeAt(index);
     }
     return true;
   }
