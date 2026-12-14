@@ -905,62 +905,60 @@ final class ThemeAppearance {
     );
   }
 
-  void _onTapAppColor() {
-    withTextFieldController((ctrl) async {
-      ctrl.text = Color(_setting.colorSeed.fetch()).toHex;
-      await context.showSheet(
-        title: libL10n.primaryColorSeed,
-        child: StatefulBuilder(
-          builder: (context, setState) {
-            final children = <Widget>[
-              if (!isIOS)
-                DynamicColorBuilder(
-                  builder: (light, dark) {
-                    final supported = light != null || dark != null;
-                    if (!supported) {
-                      if (_setting.useSystemPrimaryColor.fetch()) {
-                        _setting.useSystemPrimaryColor.put(false);
-                        WidgetsBinding.instance.addPostFrameCallback((_) {
-                          setState(() {});
-                        });
-                      }
-                      return const SizedBox.shrink();
+  Future<void> _onTapAppColor() async {
+    var selectedColor = Color(_setting.colorSeed.fetch());
+    await context.showSheet(
+      title: libL10n.primaryColorSeed,
+      child: StatefulBuilder(
+        builder: (context, setState) {
+          final children = <Widget>[
+            if (!isIOS)
+              DynamicColorBuilder(
+                builder: (light, dark) {
+                  final supported = light != null || dark != null;
+                  if (!supported) {
+                    if (_setting.useSystemPrimaryColor.fetch()) {
+                      _setting.useSystemPrimaryColor.put(false);
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        setState(() {});
+                      });
                     }
-                    return ListTile(
-                      title: Text(libL10n.followSystem),
-                      trailing: StoreSwitch(
-                        prop: _setting.useSystemPrimaryColor,
-                        callback: (_) {
-                          _setting.appThemePaletteEnabled.put(false);
-                          if (_setting.appThemePreset.fetch() ==
-                              ThemePackages.customPreset) {
-                            _saveCustomTheme();
-                          }
-                          RNodes.app.notify();
-                          setState(() {});
-                        },
-                      ),
-                    );
-                  },
-                ),
-            ];
-            if (!_setting.useSystemPrimaryColor.fetch()) {
-              children.add(
-                ColorPicker(
-                  color: Color(_setting.colorSeed.fetch()),
-                  onColorChanged: (c) => ctrl.text = c.toHex,
-                ),
-              );
-            }
-            return Column(mainAxisSize: MainAxisSize.min, children: children);
-          },
-        ),
-        actions: [
-          Btn.cancel(),
-          Btn.ok(onTap: () => _onSaveColor(ctrl.text)),
-        ],
-      );
-    });
+                    return const SizedBox.shrink();
+                  }
+                  return ListTile(
+                    title: Text(libL10n.followSystem),
+                    trailing: StoreSwitch(
+                      prop: _setting.useSystemPrimaryColor,
+                      callback: (_) {
+                        _setting.appThemePaletteEnabled.put(false);
+                        if (_setting.appThemePreset.fetch() ==
+                            ThemePackages.customPreset) {
+                          _saveCustomTheme();
+                        }
+                        RNodes.app.notify();
+                        setState(() {});
+                      },
+                    ),
+                  );
+                },
+              ),
+          ];
+          if (!_setting.useSystemPrimaryColor.fetch()) {
+            children.add(
+              ColorPicker(
+                color: selectedColor,
+                onColorChanged: (c) => selectedColor = c,
+              ),
+            );
+          }
+          return Column(mainAxisSize: MainAxisSize.min, children: children);
+        },
+      ),
+      actions: [
+        Btn.cancel(),
+        Btn.ok(onTap: () => _onSaveColor(selectedColor.toHex)),
+      ],
+    );
   }
 
   void _onSaveColor(String s) {

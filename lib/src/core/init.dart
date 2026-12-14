@@ -28,7 +28,7 @@ abstract final class Inits {
     await Paths.init(appName, bakName: bakName); // Keep this first.
     await PrefStore.shared.init();
     await SecureStoreProps.migrateLegacyPrefs();
-    await Future.wait([GistRs.initShared(), Webdav.initShared()]);
+    await Webdav.initShared();
     await Hive.initFlutter();
 
     for (final adapter in hiveAdapters) {

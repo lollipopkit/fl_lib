@@ -163,10 +163,26 @@ abstract final class SyncRecorder {
   /// Each record's stamp, for the ones [ids] names: what an incoming op is
   /// compared against.
   static Map<(String, String), String> stampsOf(Iterable<(String, String)> ids) {
-    final out = <(String, String), String>{};
+    final byKind = <String, Set<String>>{};
     for (final (c, id) in ids) {
-      final rows = _db.select('SELECT hlc FROM sync_record WHERE c = ? AND id = ?;', [c, id]);
-      if (rows.isNotEmpty) out[(c, id)] = rows.first['hlc'] as String;
+      (byKind[c] ??= <String>{}).add(id);
+    }
+    final out = <(String, String), String>{};
+    // A statement per kind and chunk, not per record: under SQLite's 999
+    // bound parameters, with one taken by the kind.
+    const chunk = 500;
+    for (final MapEntry(key: c, value: idSet) in byKind.entries) {
+      final all = idSet.toList(growable: false);
+      for (var i = 0; i < all.length; i += chunk) {
+        final part = all.sublist(i, i + chunk > all.length ? all.length : i + chunk);
+        final marks = List.filled(part.length, '?').join(',');
+        for (final row in _db.select(
+          'SELECT id, hlc FROM sync_record WHERE c = ? AND id IN ($marks);',
+          [c, ...part],
+        )) {
+          out[(c, row['id'] as String)] = row['hlc'] as String;
+        }
+      }
     }
     return out;
   }

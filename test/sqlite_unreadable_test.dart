@@ -27,6 +27,19 @@ class _FailingVault extends TestFlutterSecureStoragePlatform {
   }
 }
 
+class _DroppingWriteVault extends TestFlutterSecureStoragePlatform {
+  _DroppingWriteVault() : super({});
+
+  @override
+  Future<void> write({
+    required String key,
+    required String value,
+    required Map<String, String> options,
+  }) async {
+    // Simulate a platform keystore that silently drops the write.
+  }
+}
+
 /// `SqliteDb.open` on a file its key does not open (ServerBox #1780).
 ///
 /// The SQLite under test has no cipher, so the "wrong key" is a file that is
@@ -43,10 +56,14 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await PrefStore.shared.init();
     FlutterSecureStorage.setMockInitialValues({});
+    SecureProp.resetRateLimits();
   });
 
   tearDown(() async {
     await SqliteDb.close();
+    for (final key in const ['hive_key', 'flutter.hive_key']) {
+      await PrefStore.shared.remove(key, updateLastUpdateTsOnRemove: false);
+    }
     dir.deleteSync(recursive: true);
   });
 
@@ -183,5 +200,79 @@ void main() {
     await expectLater(SqliteDb.open(dir.path), throwsA(isA<SqliteException>()));
     expect(SqliteDb.isOpen, isFalse);
     expect(db.existsSync(), isTrue);
+  });
+
+  group('the key an older build kept in preferences', () {
+    const key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+    Future<void> legacy(String name) async {
+      await PrefStore.shared.set(name, key);
+    }
+
+    Future<void> seedExistingDb(String legacyPrefName) async {
+      await SecureStoreProps.hivePwd.write(key);
+      final opened = await SqliteDb.open(dir.path);
+      opened.execute(
+        "INSERT INTO kv (store, key, value, updated_at) VALUES ('setting', 'sentinel', '\"ok\"', 1);",
+      );
+      await SqliteDb.close();
+      FlutterSecureStorage.setMockInitialValues({});
+      await legacy(legacyPrefName);
+    }
+
+    String? readSentinel(Database opened) {
+      final rows = opened.select(
+        "SELECT value FROM kv WHERE store = 'setting' AND key = 'sentinel';",
+      );
+      return rows.isEmpty ? null : rows.single['value'] as String?;
+    }
+
+    for (final name in ['hive_key', 'flutter.hive_key']) {
+      test('moves to the vault and leaves preferences ($name)', () async {
+        await seedExistingDb(name);
+        final migrated = await SqliteDb.open(dir.path);
+        expect(readSentinel(migrated), '"ok"');
+        expect(await SecureStoreProps.hivePwd.read(), key);
+        expect(PrefStore.shared.get<String>(name), isNull);
+
+        await SqliteDb.close();
+        final reopened = await SqliteDb.open(dir.path);
+        expect(readSentinel(reopened), '"ok"');
+      });
+    }
+
+    test('is removed when the vault already holds the key and open succeeds', () async {
+      await seedExistingDb('hive_key');
+      await SecureStoreProps.hivePwd.write(key);
+      final opened = await SqliteDb.open(dir.path);
+      expect(readSentinel(opened), '"ok"');
+      expect(PrefStore.shared.get<String>('hive_key'), isNull);
+    });
+
+    test('is kept when the vault key does not open the database', () async {
+      await legacy('hive_key');
+      await SecureStoreProps.hivePwd.write('B' * 43 + '=');
+      writeGarbage();
+      expect((await openFails()).reason, StoreUnreadableReason.keyRejected);
+      expect(PrefStore.shared.get<String>('hive_key'), key);
+    });
+
+    test('is kept when vault write fails to persist during migration', () async {
+      await seedExistingDb('hive_key');
+      FlutterSecureStoragePlatform.instance = _DroppingWriteVault();
+      final e = await openFails();
+      expect(e.reason, StoreUnreadableReason.vaultFailed);
+      expect(PrefStore.shared.get<String>('hive_key'), key);
+    });
+
+    test('skips an empty hive_key and migrates flutter.hive_key', () async {
+      await seedExistingDb('flutter.hive_key');
+      await PrefStore.shared.set('hive_key', '');
+      final opened = await SqliteDb.open(dir.path);
+      expect(readSentinel(opened), '"ok"');
+      expect(await SecureStoreProps.hivePwd.read(), key);
+      expect(PrefStore.shared.get<String>('hive_key'), isNull);
+      expect(PrefStore.shared.get<String>('flutter.hive_key'), isNull);
+    });
   });
 }

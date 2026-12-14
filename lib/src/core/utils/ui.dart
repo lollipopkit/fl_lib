@@ -182,16 +182,3 @@ abstract final class SystemUIs {
     WindowFrameConfig.setShowCaption(hideTitleBar);
   }
 }
-
-void withTextFieldController(
-  Future<void> Function(TextEditingController) callback,
-) async {
-  final controller = TextEditingController();
-  try {
-    await callback(controller);
-    // Wait a moment to ensure any UI updates are processed
-    await Future.delayed(const Duration(seconds: 3));
-  } finally {
-    controller.dispose();
-  }
-}

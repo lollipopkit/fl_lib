@@ -75,6 +75,57 @@ void main() {
       expect(store.lastUpdateTs?['key2'], 2000);
     });
 
+    test('an entry this device never had is taken even without a timestamp', () async {
+      const internalKey = '${StoreDefaults.prefixKey}untracked';
+      await store.updateLastUpdateTs(ts: 2000, key: 'deletedLocally');
+      await store.updateLastUpdateTs(ts: 0, key: 'zeroMarkerDeleted');
+
+      final changed = await Mergeable.mergeStore(
+        backupData: <String, Object?>{
+          'key1': 'value1',
+          'stampedKey': 'value2',
+          'deletedLocally': 'stale',
+          'zeroMarkerDeleted': 'stale',
+          internalKey: 'internal_val',
+          store.lastUpdateTsKey: {'stampedKey': 1500},
+        },
+        store: store,
+        force: false,
+      );
+
+      expect(changed, isTrue);
+      expect(store.get('key1'), 'value1');
+      expect(store.lastUpdateTs?['key1'], greaterThan(0));
+      expect(store.get('stampedKey'), 'value2');
+      expect(store.lastUpdateTs?['stampedKey'], 1500);
+      expect(store.get('deletedLocally'), isNull);
+      expect(store.get('zeroMarkerDeleted'), isNull);
+      expect(store.get(internalKey), isNull);
+    });
+
+    test('force deletion of an untimestamped key leaves a positive tombstone blocking untimestamped resurrection', () async {
+      await store.set('legacyKey', 'local', updateLastUpdateTsOnSet: false);
+
+      final deleted = await Mergeable.mergeStore(
+        backupData: const <String, Object?>{},
+        store: store,
+        force: true,
+      );
+
+      expect(deleted, isTrue);
+      expect(store.get('legacyKey'), isNull);
+      expect(store.lastUpdateTs?['legacyKey'], greaterThan(0));
+
+      final resurrected = await Mergeable.mergeStore(
+        backupData: const <String, Object?>{'legacyKey': 'stale'},
+        store: store,
+        force: false,
+      );
+
+      expect(resurrected, isFalse);
+      expect(store.get('legacyKey'), isNull);
+    });
+
     test('备份有但当前没有 - 备份时间戳旧（应忽略）', () async {
       // 先设置当前 store 的时间戳
       store.updateLastUpdateTs(ts: 3000, key: 'key1');

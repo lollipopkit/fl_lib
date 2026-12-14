@@ -7,7 +7,7 @@ Simple apps with default paths can call `await Inits.initFlLibMain(appName: '...
 2. `Paths.init(appName, bakName: bakName)`
 3. `PrefStore.shared.init()`
 4. `SecureStoreProps.migrateLegacyPrefs()`
-5. `GistRs.initShared()` & `Webdav.initShared()`
+5. `Webdav.initShared()`
 6. `Hive.initFlutter()`
 
 **Important**: `initFlLibMain` does **not** initialize `FlRust`, `SqliteStore`, `CrashLog`, `SyncKeyring`, or `SyncRecorder`. Also `Paths` fields are `static late final` — if your app passes custom `Paths.init(...)` arguments (`dirs`, `fileInUserDocuments`, `iosFilesApp`), do **not** call `initFlLibMain`; initialize manually in this exact order:
@@ -48,12 +48,12 @@ All key-value stores extend `sealed class KvStore` (`get`, `set`, `setAll`, `key
 - Singleton `PrefStore.shared` (`await PrefStore.shared.init(prefix: ...)`).
 - Uses `AtomicFilePrefs` on Windows/Linux (temp file + flush + atomic rename; isolates corrupt JSON as `.corrupt-<ts>`).
 - Properties: `PrefProp<T>` and `PrefPropDefault<T>` with `.listenable()`.
-- Built-in `PrefProps`: `lastVer`, `imeSuggestions`, `webdavUrl`, `webdavUser`, `webdavSync`, `icloudSync`, `gistId`, `gistSync`, `syncAppSettings`. (`webdavPwd`, `githubToken`, `bakPwd` are legacy — use `SecureStoreProps`.)
+- Built-in `PrefProps`: `lastVer`, `imeSuggestions`, `webdavUrl`, `webdavUser`, `webdavSync`, `icloudSync`, `syncAppSettings`. (`webdavPwd` and `bakPwd` are legacy — use `SecureStoreProps`.)
 
 ### `SecureStore` & `SecureProp`
 - `SecureStore.storage` — local device keychain (`resetOnError: false` on Android; `first_unlock_this_device` on Apple).
 - `SecureStore.synced` — iCloud Keychain on Apple (`synchronizable: true`), local elsewhere.
-- `SecureStoreProps`: `bakPwd` (`synced` + `legacy: storage`), `hivePwd` (also SQLite master key), `webdavPwd`, `githubToken`, `lkcToken`.
+- `SecureStoreProps`: `bakPwd` (`synced` + `legacy: storage`), `hivePwd` (also SQLite master key), `webdavPwd`, `lkcToken`.
 - `SecureProp.read({bool limited = true})` / `write(val, {bool limited = true})`:
   - **Rate limit pitfall**: default `limited: true` enforces 60 reads / 10 writes per 30s (`RateLimitExceededException`). Pass `limited: false` on background sync paths.
 - `SecureStore.reset()` explicitly wipes corrupted Android Keystore entries.
@@ -76,7 +76,7 @@ All key-value stores extend `sealed class KvStore` (`get`, `set`, `setAll`, `key
 - Errors mapped via `syncCall`: `SyncPasswordMismatch`, `SyncKeyNotHere`, `SyncPasswordMissing`, `SyncLogTooNew`, `SyncRefused`, `SyncError`.
 
 ### Snapshot Sync (`sync/base.dart`)
-- `SyncIface<T extends Mergeable, I>` + `RemoteStorage<I>` (`Webdav`, `ICloud`, `GistRs`, `LkcRemoteStorage`) for full-snapshot backup/merge.
+- `SyncIface<T extends Mergeable, I>` + `RemoteStorage<I>` (`Webdav`, `ICloud`, `LkcRemoteStorage`) for full-snapshot backup/merge.
 
 ### `LkcClient` & `LkcTeamAccount`
 - OIDC sign-in via `flutter_appauth` (iOS/Android/macOS) or loopback PKCE (Linux/Windows); Rust `LkcSession` owns all token refresh/revoke.

@@ -1,5 +1,14 @@
 part of 'iface.dart';
 
+final class _VaultWriteException implements Exception {
+  const _VaultWriteException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// The 32 random bytes every encrypted store on this device is keyed with.
 ///
 /// One secret for the whole app, held by the platform's vault. It is read
@@ -21,7 +30,7 @@ abstract final class _StoreSecret {
   /// if the vault is only unavailable this once (a keyring not yet unlocked).
   static Future<Uint8List?> read({required bool generate}) async {
     final existing = await _stored();
-    if (existing != null) return base64Url.decode(existing);
+    if (existing != null) return existing;
     if (!generate) return null;
 
     // `Random.secure()` rather than a counter or a hash of anything on the
@@ -30,7 +39,10 @@ abstract final class _StoreSecret {
     final generated = Uint8List.fromList(
       List<int>.generate(32, (_) => Random.secure().nextInt(256)),
     );
-    await SecureStoreProps.hivePwd.write(base64UrlEncode(generated));
+    await SecureStoreProps.hivePwd.write(
+      base64UrlEncode(generated),
+      limited: false,
+    );
 
     // Read back rather than returning `generated`: a write that silently did
     // not land would otherwise produce a database nothing can ever open again.
@@ -38,20 +50,68 @@ abstract final class _StoreSecret {
     if (confirmed == null) {
       throw StateError('Failed to persist the store encryption key');
     }
-    return base64Url.decode(confirmed);
+    return confirmed;
   }
 
-  static Future<String?> _stored() async {
-    final fromVault = await SecureStoreProps.hivePwd.read();
-    if (fromVault != null) return fromVault;
+  static Uint8List? _decodeKey(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final bytes = base64Url.decode(raw);
+      return bytes.length == 32 ? bytes : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<Uint8List?> _stored() async {
+    final fromVault = await SecureStoreProps.hivePwd.read(limited: false);
+    final vaultBytes = _decodeKey(fromVault);
+    if (vaultBytes != null) {
+      return vaultBytes;
+    }
 
     // Installs that predate the vault kept it in preferences. Move it across
     // on sight, so this branch stops being reachable for that device.
-    final fromPrefs =
-        PrefStore.shared.get<String>(_legacyPrefKey) ??
-        PrefStore.shared.get<String>('flutter.$_legacyPrefKey');
-    if (fromPrefs != null) await SecureStoreProps.hivePwd.write(fromPrefs);
-    return fromPrefs;
+    String? fromPrefs;
+    Uint8List? prefBytes;
+    for (final key in const [_legacyPrefKey, 'flutter.$_legacyPrefKey']) {
+      final candidate = PrefStore.shared.get<String>(key);
+      final decoded = _decodeKey(candidate);
+      if (decoded != null) {
+        fromPrefs = candidate;
+        prefBytes = decoded;
+        break;
+      }
+    }
+    if (fromPrefs == null || prefBytes == null) return null;
+    await SecureStoreProps.hivePwd.write(fromPrefs, limited: false);
+    // Verified before trusting the vault copy; legacy removal still waits until
+    // [SqliteDb._open] proves the database actually opens with this key.
+    if (await SecureStoreProps.hivePwd.read(limited: false) != fromPrefs) {
+      throw const _VaultWriteException(
+        'Failed to persist the migrated store encryption key',
+      );
+    }
+    return prefBytes;
+  }
+
+  /// Removes plaintext copies of the database master key left in preferences
+  /// by older builds. Call only after [SqliteDb._open] has opened the database
+  /// with the vault key so a mismatched vault entry never discards a working
+  /// legacy copy.
+  ///
+  /// TODO: remove with [HiveStore], once no install can still hold the key in
+  /// preferences.
+  static Future<void> removeLegacy() async {
+    try {
+      final existing = PrefStore.shared.keys();
+      for (final key in const [_legacyPrefKey, 'flutter.$_legacyPrefKey']) {
+        if (!existing.contains(key)) continue;
+        await PrefStore.shared.remove(key, updateLastUpdateTsOnRemove: false);
+      }
+    } catch (e) {
+      Loggers.store.warning('Removing legacy store key from preferences', e);
+    }
   }
 }
 
@@ -235,6 +295,7 @@ abstract final class SqliteDb {
 
     _db = db;
     _path = path;
+    await _StoreSecret.removeLegacy();
     return db;
   }
 
@@ -899,6 +960,21 @@ class SqliteStore extends KvStore {
   /// them, not the database. Nothing else can reach the rows, so that is every
   /// write — but it is worth knowing which of the two this is.
   Stream<String> watch() => _listeners.stream;
+
+  /// Tells [keys]' listeners they changed after dropping any cached entries
+  /// for those keys: for rows written to `kv` outside this store (a merge's
+  /// own SQL).
+  void notifyKeys(Iterable<String> keys) {
+    final list = keys.toList(growable: false);
+    if (list.isEmpty) return;
+    final cache = _sharedCaches[name];
+    if (cache != null) {
+      for (final key in list) {
+        cache.remove(key);
+      }
+    }
+    list.forEach(_listeners.notify);
+  }
 
   /// A property of the [SqliteStore].
   SqliteProp<T> property<T extends Object>(

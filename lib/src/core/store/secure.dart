@@ -81,8 +81,6 @@ abstract final class SecureStoreProps {
   /// Password used to authenticate to WebDAV.
   static const webdavPwd = SecureProp('webdavPwd');
 
-  /// GitHub token used for Gist access.
-  static const githubToken = SecureProp('githubToken');
 
   /// LK Cloud's IdP tokens, see [LkcClient].
   static const lkcToken = SecureProp('lkcToken');
@@ -96,10 +94,32 @@ abstract final class SecureStoreProps {
       dprint('Failed to migrate WebDAV password: $e');
     }
     try {
-      // ignore: deprecated_member_use_from_same_package
-      await _migrateLegacyPref(PrefProps.githubToken, githubToken);
+      await _dropGist();
     } catch (e) {
-      dprint('Failed to migrate GitHub token: $e');
+      dprint('Failed to remove the retired Gist sync: $e');
+    }
+  }
+
+  /// What the retired GitHub Gist sync kept: its token in plain text (older
+  /// builds) and in the vault, the gist and the switch. Once per install.
+  ///
+  /// TODO: remove once no install can still hold them.
+  static Future<void> _dropGist() async {
+    const done = PrefPropDefault('gist_dropped', false, updateLastUpdateTsOnSetProp: false);
+    if (done.get()) return;
+    final existing = PrefStore.shared.keys();
+    var allRemoved = true;
+    for (final key in const ['github_token', 'gist_id', 'gist_sync']) {
+      if (!existing.contains(key)) continue;
+      final removed = await PrefStore.shared.remove(
+        key,
+        updateLastUpdateTsOnRemove: false,
+      );
+      if (!removed) allRemoved = false;
+    }
+    await const SecureProp('githubToken').write(null, limited: false);
+    if (allRemoved) {
+      await done.set(true);
     }
   }
 
@@ -107,14 +127,14 @@ abstract final class SecureStoreProps {
     PrefProp<String> legacy,
     SecureProp secure,
   ) async {
-    final secured = await secure.read();
-    if (secured != null) {
+    // Asked of preferences first, which are in memory: the vault is a
+    // platform call, and on nearly every launch there is nothing to move.
+    final value = legacy.get();
+    if (value == null) return;
+    if (await secure.read() != null) {
       await legacy.remove();
       return;
     }
-
-    final value = legacy.get();
-    if (value == null) return;
     await secure.write(value);
     if (await secure.read() != value) {
       throw StateError('Failed to verify migrated secret ${legacy.key}');

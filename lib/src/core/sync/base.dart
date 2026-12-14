@@ -1,19 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 
 import 'package:crypto/crypto.dart';
-import 'package:dio/dio.dart';
 import 'package:icloud_storage_plus/icloud_storage.dart';
 import 'package:webdav_client_plus/webdav_client_plus.dart';
 
 part 'webdav.dart';
 part 'icloud.dart';
 part 'iface.dart';
-part 'gist.dart';
 part 'lkc.dart';
 
 /// Impl this interface to provide a backup service.
@@ -68,6 +65,17 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// Null disables [_skippable], which is what an implementer with no cheap
   /// answer should return.
   FutureOr<String?> get localVersionTag => null;
+
+  /// Asked once a sync is due, past [runPaused], the delay, the throttle and
+  /// the queue, before anything is read from [rs]: false ends the sync there.
+  /// An implementer sets [lastFailure] itself when the reason is one to show.
+  FutureOr<bool> prepare(RemoteStorage<I> rs) => true;
+
+  /// The remote of the sync running now, null between syncs. What [fromFile]
+  /// and [backup] read with, rather than [remoteStorage]: a sync may be given
+  /// another remote than the configured one (one being switched to).
+  RemoteStorage<I>? get cycleRemote => _cycleRemote;
+  RemoteStorage<I>? _cycleRemote;
 
   /// Whether [downloaded], just merged, lacks something this device holds —
   /// written over by a device that synced less (an older build, settings not
@@ -287,8 +295,19 @@ abstract class SyncIface<T extends Mergeable, I> {
       Loggers.app.warning('No remote storage available');
       return;
     }
+    // Before [lastFailure] is cleared: a sync that does not start leaves the
+    // last one's reason standing.
+    if (!await prepare(rs)) return;
     lastFailure.value = null;
+    _cycleRemote = rs;
+    try {
+      await _syncWith(rs);
+    } finally {
+      _cycleRemote = null;
+    }
+  }
 
+  Future<void> _syncWith(RemoteStorage<I> rs) async {
     // The common case, and the reason this check comes first: a sync runs on
     // every launch, and most launches changed nothing on either side. What
     // used to happen then was a full download, a decrypt, a merge that wrote
