@@ -1,5 +1,33 @@
+import 'dart:async';
+
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _RecordingMockStore extends MockStore {
+  int lastUpdateTsWrites = 0;
+  Future<void> Function(int writeIndex)? onBeforeLastUpdateTsWrite;
+
+  @override
+  Future<bool> set<T extends Object>(
+    String key,
+    T val, {
+    StoreToObj<T>? toObj,
+    bool? updateLastUpdateTsOnSet,
+  }) async {
+    if (key == lastUpdateTsKey) {
+      final index = ++lastUpdateTsWrites;
+      if (onBeforeLastUpdateTsWrite != null) {
+        await onBeforeLastUpdateTsWrite!(index);
+      }
+    }
+    return super.set(
+      key,
+      val,
+      toObj: toObj,
+      updateLastUpdateTsOnSet: updateLastUpdateTsOnSet,
+    );
+  }
+}
 
 extension on MockStore {
   Future<void> setWithTimestamp(String key, Object value, int timestamp) async {
@@ -440,6 +468,99 @@ void main() {
         isTrue,
       );
       expect(store.lastUpdateTs?['setKey'], 2500);
+    });
+
+    test('force finalizer batches timestamp advances into a single write and skips no-ops', () async {
+      final recorded = _RecordingMockStore();
+      await recorded.setWithTimestamp('a', 'v1', 100);
+      await recorded.setWithTimestamp('b', 'v2', 200);
+      await recorded.setWithTimestamp('c', 'v3', 300);
+      await recorded.setWithTimestamp('newer', 'v4', 5000);
+      recorded.lastUpdateTsWrites = 0;
+
+      final backupData = <String, Object?>{
+        'a': 'v1',
+        'b': 'v2',
+        'c': 'v3',
+        'newer': 'v4',
+        recorded.lastUpdateTsKey: {
+          'a': 100,
+          'b': 200,
+          'c': 300,
+          'newer': 1000,
+        },
+      };
+
+      final firstChanged = await Mergeable.mergeStore(
+        backupData: backupData,
+        store: recorded,
+        force: true,
+      );
+
+      expect(firstChanged, isTrue);
+      expect(recorded.lastUpdateTsWrites, 1);
+      expect(recorded.lastUpdateTs, {
+        'a': 1000,
+        'b': 1000,
+        'c': 1000,
+        'newer': 5000,
+      });
+
+      final secondChanged = await Mergeable.mergeStore(
+        backupData: backupData,
+        store: recorded,
+        force: true,
+      );
+
+      expect(secondChanged, isFalse);
+      expect(recorded.lastUpdateTsWrites, 1);
+    });
+
+    test('force finalizer preserves newer concurrent timestamp edits', () async {
+      final recorded = _RecordingMockStore();
+      await recorded.setWithTimestamp('a', 'v1', 100);
+      await recorded.setWithTimestamp('b', 'v2', 200);
+      await recorded.setWithTimestamp('c', 'v3', 1000);
+      recorded.lastUpdateTsWrites = 0;
+
+      final concurrentWriteEntered = Completer<void>();
+      final releaseConcurrentWrite = Completer<void>();
+      recorded.onBeforeLastUpdateTsWrite = (index) async {
+        if (index == 1) {
+          concurrentWriteEntered.complete();
+          await releaseConcurrentWrite.future;
+        }
+      };
+
+      final concurrentEdit = recorded.updateLastUpdateTs(ts: 5000, key: 'a');
+      await concurrentWriteEntered.future;
+
+      final mergeFuture = Mergeable.mergeStore(
+        backupData: {
+          'a': 'v1',
+          'b': 'v2',
+          'c': 'v3',
+          recorded.lastUpdateTsKey: {'a': 100, 'b': 200, 'c': 1000},
+        },
+        store: recorded,
+        force: true,
+      );
+
+      // Yield so mergeStore reaches advanceLastUpdateTs while concurrentEdit
+      // still holds the timestamp mutation queue.
+      await Future<void>.delayed(Duration.zero);
+      releaseConcurrentWrite.complete();
+
+      await concurrentEdit;
+      final changed = await mergeFuture;
+
+      expect(changed, isTrue);
+      expect(recorded.lastUpdateTsWrites, 2);
+      expect(recorded.lastUpdateTs, {
+        'a': 5000,
+        'b': 1000,
+        'c': 1000,
+      });
     });
   });
 }

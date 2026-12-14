@@ -255,14 +255,8 @@ abstract class Mergeable {
         }
       });
 
-      if (maxBakTs > 0) {
-        final tracked = store.lastUpdateTs ?? const <String, int>{};
-        for (final entry in tracked.entries) {
-          if (entry.value < maxBakTs) {
-            await store.updateLastUpdateTs(ts: maxBakTs, key: entry.key);
-            hasChanges = true;
-          }
-        }
+      if (maxBakTs > 0 && await store.advanceLastUpdateTs(maxBakTs)) {
+        hasChanges = true;
       }
     }
 
