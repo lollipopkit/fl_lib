@@ -181,19 +181,19 @@ class _StoreFieldState<T extends Object> extends State<StoreField<T>> {
     }
   }
 
-  void _openEditSheet({required String initial}) {
-    // `withTextFieldController` keeps the controller alive a while after the
-    // sheet answers: disposing it on return, as this did, pulled it out from
-    // under the sheet's exit animation, which still builds the field.
-    withTextFieldController((ctrl) async {
-      ctrl.text = initial;
-      // Closed through the sheet's own context. This field's can be gone by
-      // the time a button is pressed — the settings page closed under the
-      // sheet — and `context` then fails a null check. `pop` from the
-      // field's context was also the page's navigator, not the sheet's.
-      final result = await context.showSheet<String>(
-        title: widget.label,
-        childBuilder: (sheet) => Input(
+  Future<void> _openEditSheet({required String initial}) async {
+    // Owned by the sheet's body, and freed with it: the exit animation still
+    // builds the field after the sheet answers.
+    final ctrl = TextEditingController(text: initial);
+    // Closed through the sheet's own context. This field's can be gone by
+    // the time a button is pressed — the settings page closed under the
+    // sheet — and `context` then fails a null check. `pop` from the
+    // field's context was also the page's navigator, not the sheet's.
+    final result = await context.showSheet<String>(
+      title: widget.label,
+      childBuilder: (sheet) => DisposeWith(
+        notifiers: [ctrl],
+        child: Input(
           controller: ctrl,
           hint: widget.hint,
           maxLength: widget.maxLength,
@@ -204,14 +204,14 @@ class _StoreFieldState<T extends Object> extends State<StoreField<T>> {
           noWrap: true,
           onSubmitted: sheet.pop,
         ),
-        actionsBuilder: (sheet) => [
-          TextButton(onPressed: sheet.pop, child: Text(libL10n.cancel)),
-          TextButton(onPressed: () => sheet.pop(ctrl.text), child: Text(libL10n.ok)),
-        ],
-      );
-      if (result == null) return;
-      await _handleSubmit(result);
-    });
+      ),
+      actionsBuilder: (sheet) => [
+        TextButton(onPressed: sheet.pop, child: Text(libL10n.cancel)),
+        TextButton(onPressed: () => sheet.pop(ctrl.text), child: Text(libL10n.ok)),
+      ],
+    );
+    if (result == null) return;
+    await _handleSubmit(result);
   }
 
   Widget _buildDisplayText(String strVal) {

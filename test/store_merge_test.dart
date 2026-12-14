@@ -75,6 +75,16 @@ void main() {
       expect(store.lastUpdateTs?['key2'], 2000);
     });
 
+    test('an entry this device never had is taken even without a timestamp', () async {
+      await Mergeable.mergeStore(
+        backupData: <String, Object?>{'key1': 'value1'},
+        store: store,
+        force: false,
+      );
+
+      expect(store.get('key1'), 'value1');
+    });
+
     test('备份有但当前没有 - 备份时间戳旧（应忽略）', () async {
       // 先设置当前 store 的时间戳
       store.updateLastUpdateTs(ts: 3000, key: 'key1');

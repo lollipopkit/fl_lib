@@ -43,6 +43,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await PrefStore.shared.init();
     FlutterSecureStorage.setMockInitialValues({});
+    SecureProp.resetRateLimits();
   });
 
   tearDown(() async {
@@ -183,5 +184,29 @@ void main() {
     await expectLater(SqliteDb.open(dir.path), throwsA(isA<SqliteException>()));
     expect(SqliteDb.isOpen, isFalse);
     expect(db.existsSync(), isTrue);
+  });
+
+  group('the key an older build kept in preferences', () {
+    const key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+    Future<void> legacy(String name) async {
+      await PrefStore.shared.set(name, key);
+    }
+
+    for (final name in ['hive_key', 'flutter.hive_key']) {
+      test('moves to the vault and leaves preferences ($name)', () async {
+        await legacy(name);
+        await SqliteDb.open(dir.path);
+        expect(await SecureStoreProps.hivePwd.read(), key);
+        expect(PrefStore.shared.get<String>(name), isNull);
+      });
+    }
+
+    test('is removed when the vault already holds the key', () async {
+      await legacy('hive_key');
+      await SecureStoreProps.hivePwd.write(key);
+      await SqliteDb.open(dir.path);
+      expect(PrefStore.shared.get<String>('hive_key'), isNull);
+    });
   });
 }

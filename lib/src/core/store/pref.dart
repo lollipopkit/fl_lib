@@ -29,16 +29,6 @@ abstract final class PrefProps {
   /// iCloud sync
   static const icloudSync = PrefPropDefault('icloud_sync', false, updateLastUpdateTsOnSetProp: false);
 
-  /// GitHub token used for Gist access
-  @Deprecated('Use SecureStoreProps.githubToken')
-  static const githubToken = PrefProp<String>('github_token');
-
-  /// Gist id holding backup file(s)
-  static const gistId = PrefProp<String>('gist_id');
-
-  /// Enable GitHub Gist sync
-  static const gistSync = PrefPropDefault('gist_sync', false, updateLastUpdateTsOnSetProp: false);
-
   /// Whether automatic backup sync should include app settings. On unless
   /// turned off: settings are the person's, like the rest of what syncs.
   static const syncAppSettings = PrefPropDefault('sync_app_settings', true, updateLastUpdateTsOnSetProp: false);

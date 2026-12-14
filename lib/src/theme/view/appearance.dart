@@ -905,11 +905,14 @@ final class ThemeAppearance {
     );
   }
 
-  void _onTapAppColor() {
-    withTextFieldController((ctrl) async {
-      ctrl.text = Color(_setting.colorSeed.fetch()).toHex;
-      await context.showSheet(
-        title: libL10n.primaryColorSeed,
+  Future<void> _onTapAppColor() async {
+    final ctrl = TextEditingController(
+      text: Color(_setting.colorSeed.fetch()).toHex,
+    );
+    await context.showSheet(
+      title: libL10n.primaryColorSeed,
+      child: DisposeWith(
+        notifiers: [ctrl],
         child: StatefulBuilder(
           builder: (context, setState) {
             final children = <Widget>[
@@ -955,12 +958,12 @@ final class ThemeAppearance {
             return Column(mainAxisSize: MainAxisSize.min, children: children);
           },
         ),
-        actions: [
-          Btn.cancel(),
-          Btn.ok(onTap: () => _onSaveColor(ctrl.text)),
-        ],
-      );
-    });
+      ),
+      actions: [
+        Btn.cancel(),
+        Btn.ok(onTap: () => _onSaveColor(ctrl.text)),
+      ],
+    );
   }
 
   void _onSaveColor(String s) {

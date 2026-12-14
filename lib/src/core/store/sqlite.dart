@@ -43,15 +43,36 @@ abstract final class _StoreSecret {
 
   static Future<String?> _stored() async {
     final fromVault = await SecureStoreProps.hivePwd.read();
-    if (fromVault != null) return fromVault;
+    if (fromVault != null) {
+      // The copy an older build left in preferences, gone once the vault
+      // holds the key: it is the key to every store, in plain text.
+      await _removeLegacy();
+      return fromVault;
+    }
 
     // Installs that predate the vault kept it in preferences. Move it across
     // on sight, so this branch stops being reachable for that device.
     final fromPrefs =
         PrefStore.shared.get<String>(_legacyPrefKey) ??
         PrefStore.shared.get<String>('flutter.$_legacyPrefKey');
-    if (fromPrefs != null) await SecureStoreProps.hivePwd.write(fromPrefs);
+    if (fromPrefs == null) return null;
+    await SecureStoreProps.hivePwd.write(fromPrefs);
+    // Removed only once the vault answers it back: a write that did not land
+    // would otherwise lose the one copy.
+    if (await SecureStoreProps.hivePwd.read() != fromPrefs) {
+      throw StateError('Failed to persist the migrated store encryption key');
+    }
+    await _removeLegacy();
     return fromPrefs;
+  }
+
+  /// TODO: remove with [HiveStore], once no install can still hold the key in
+  /// preferences.
+  static Future<void> _removeLegacy() async {
+    for (final key in const [_legacyPrefKey, 'flutter.$_legacyPrefKey']) {
+      if (PrefStore.shared.get<String>(key) == null) continue;
+      await PrefStore.shared.remove(key);
+    }
   }
 }
 
@@ -899,6 +920,11 @@ class SqliteStore extends KvStore {
   /// them, not the database. Nothing else can reach the rows, so that is every
   /// write — but it is worth knowing which of the two this is.
   Stream<String> watch() => _listeners.stream;
+
+  /// Tells [keys]' listeners they changed: for rows written to `kv` outside
+  /// this store (a merge's own SQL), once [invalidateAllCaches] has dropped
+  /// what was cached of them.
+  void notifyKeys(Iterable<String> keys) => keys.forEach(_listeners.notify);
 
   /// A property of the [SqliteStore].
   SqliteProp<T> property<T extends Object>(

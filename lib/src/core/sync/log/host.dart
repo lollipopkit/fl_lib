@@ -237,7 +237,8 @@ final class SyncHost {
         _ when identical(d, SyncRecords.unread) => const {'unread': true},
         _ when identical(d, SyncRecords.silent) => const {'silent': true},
         null => const {'gone': true},
-        _ => {'v': SyncRecords.plain(d)},
+        // Encoded once, by the reply: a copy through JSON here was a second.
+        _ => {'v': d},
       });
     }
     return out;
