@@ -222,6 +222,37 @@ sealed class KvStore {
         return await set(lastUpdateTsKey, map, updateLastUpdateTsOnSet: false);
       });
 
+  /// Advances every tracked timestamp in [lastUpdateTs] below [minTs] up to
+  /// [minTs], preserving entries already at or above [minTs].
+  ///
+  /// Runs as one serialized metadata mutation so concurrent edits are not
+  /// overwritten and all raised entries are persisted in a single write.
+  /// Returns `true` if at least one tracked timestamp was raised and persisted.
+  Future<bool> advanceLastUpdateTs(int minTs) =>
+      _serializeLastUpdateTsMutation(() async {
+        Map<String, int>? current;
+        try {
+          current = lastUpdateTs;
+        } catch (_) {}
+        if (current == null || current.isEmpty) return false;
+
+        final updated = Map<String, int>.of(current);
+        var changed = false;
+        for (final MapEntry(:key, :value) in current.entries) {
+          if (isDeviceLocalKey(key) || isInternalKey(key)) continue;
+          if (value < minTs) {
+            updated[key] = minTs;
+            changed = true;
+          }
+        }
+        if (!changed) return false;
+        return await set(
+          lastUpdateTsKey,
+          updated,
+          updateLastUpdateTsOnSet: false,
+        );
+      });
+
   /// Get the last update timestamp.
   ///
   /// {@macro store_last_update_ts}
