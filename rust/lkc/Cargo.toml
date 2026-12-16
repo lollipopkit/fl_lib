@@ -25,7 +25,7 @@ age = { version = "0.13", default-features = false, features = ["armor", "legacy
 # file's mtime (the registry's unpack time): a reproducible build needs it fixed.
 rust-embed = { version = "8.13", default-features = false, features = ["deterministic-timestamps"] }
 bech32 = "0.9"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.3"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
