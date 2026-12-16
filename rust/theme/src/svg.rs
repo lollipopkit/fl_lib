@@ -41,7 +41,7 @@ pub fn check(bytes: &[u8]) -> Result<()> {
             // `Decl`, a node of its own.
             Event::PI(_) if depth == 0 => return fail("Unsupported SVG content"),
             Event::Text(t) if depth == 0 => {
-                if !t.iter().all(u8::is_ascii_whitespace) {
+                if !t.as_bytes().iter().all(u8::is_ascii_whitespace) {
                     return fail("Invalid SVG document");
                 }
             }
@@ -59,7 +59,7 @@ pub fn check(bytes: &[u8]) -> Result<()> {
 
 fn element(e: &BytesStart<'_>, depth: usize, rooted: &mut bool) -> Result<()> {
     let name = e.local_name();
-    let local = String::from_utf8_lossy(name.as_ref()).into_owned();
+    let local = name.as_ref();
     if depth == 0 {
         // One root, and it is the drawing.
         if *rooted {
@@ -80,7 +80,7 @@ fn element(e: &BytesStart<'_>, depth: usize, rooted: &mut bool) -> Result<()> {
         let Ok(value) = attribute.normalized_value(quick_xml::XmlVersion::default()) else {
             return fail("Invalid SVG document");
         };
-        if attribute.key.local_name().as_ref() == b"href" && !value.starts_with('#') {
+        if attribute.key.local_name().as_ref() == "href" && !value.starts_with('#') {
             return fail("Unsupported SVG content");
         }
         if has_foreign_url(&value) {
