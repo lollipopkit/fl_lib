@@ -34,9 +34,9 @@ use std::str::FromStr;
 use age::secrecy::{ExposeSecret, SecretString};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bech32::{ToBase32, Variant};
+use bech32::{Bech32, Hrp};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// What every key, secret and MAC is.
 pub const KEY_LEN: usize = 32;
@@ -86,9 +86,8 @@ pub(crate) fn random32() -> Zeroizing<[u8; KEY_LEN]> {
 
 /// An age X25519 identity of 32 secret bytes.
 fn x25519_identity(secret: &[u8; KEY_LEN]) -> age::x25519::Identity {
-    let mut encoded = bech32::encode("age-secret-key-", secret.to_base32(), Variant::Bech32).expect("a valid HRP");
-    let upper = Zeroizing::new(encoded.to_uppercase());
-    encoded.zeroize();
+    const HRP: Hrp = Hrp::parse_unchecked("age-secret-key-");
+    let upper = Zeroizing::new(bech32::encode_upper::<Bech32>(HRP, secret).expect("a valid HRP"));
     age::x25519::Identity::from_str(&upper).expect("32 bytes are an identity")
 }
 
