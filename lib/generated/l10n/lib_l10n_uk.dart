@@ -164,10 +164,6 @@ class LibLocalizationsUk extends LibLocalizations {
   String get defaultLabel => 'За замовчуванням';
 
   @override
-  String get customCmdDocUrl =>
-      'https://github.com/lollipopkit/flutter_server_box/wiki#custom-commands';
-
-  @override
   String get cut => 'Вирізати';
 
   @override

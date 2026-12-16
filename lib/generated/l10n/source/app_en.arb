@@ -214,10 +214,6 @@
   "@defaultLabel": {
     "description": "The choice left as it came, such as the default theme."
   },
-  "customCmdDocUrl": "https://github.com/lollipopkit/flutter_server_box/wiki#custom-commands",
-  "@customCmdDocUrl": {
-    "description": "URL for custom cmd doc url."
-  },
   "cut": "Cut",
   "@cut": {
     "description": "Label for cut."
