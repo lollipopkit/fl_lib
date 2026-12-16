@@ -164,10 +164,6 @@ class LibLocalizationsTr extends LibLocalizations {
   String get defaultLabel => 'Varsayılan';
 
   @override
-  String get customCmdDocUrl =>
-      'https://github.com/lollipopkit/flutter_server_box/wiki#özel-komutlar';
-
-  @override
   String get cut => 'Kes';
 
   @override

@@ -421,12 +421,6 @@ abstract class LibLocalizations {
   /// **'Default'**
   String get defaultLabel;
 
-  /// URL for custom cmd doc url.
-  ///
-  /// In en, this message translates to:
-  /// **'https://github.com/lollipopkit/flutter_server_box/wiki#custom-commands'**
-  String get customCmdDocUrl;
-
   /// Label for cut.
   ///
   /// In en, this message translates to:

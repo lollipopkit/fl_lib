@@ -164,10 +164,6 @@ class LibLocalizationsNl extends LibLocalizations {
   String get defaultLabel => 'Standaard';
 
   @override
-  String get customCmdDocUrl =>
-      'https://github.com/lollipopkit/flutter_server_box/wiki#custom-commands';
-
-  @override
   String get cut => 'Knippen';
 
   @override
