@@ -244,10 +244,7 @@ impl Client {
     pub fn with(issuer: &str, client_id: &str, api: &str) -> Result<Self, Error> {
         let loopback = is_loopback(issuer) && is_loopback(api);
         let builder = || -> Result<reqwest::ClientBuilder, Error> {
-            // `rustls` >= 0.23.48 deprecated `ring::default_provider()` in favor of
-            // `aws-lc-rs` for PQ key exchange; keep `ring` to avoid native C/CMake builds.
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
             let tls = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
