@@ -15,7 +15,7 @@ blake3 = "1"
 # `rustls-no-provider`: the aws-lc-rs provider is passed where the client is built,
 # so a tree that depends on this keeps one crypto implementation.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
