@@ -14,7 +14,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 sha2 = "0.11"
-quick-xml = "0.41"
+quick-xml = "0.42"
 imagesize = "0.15"
 material-colors = "0.5"
 url = "2"

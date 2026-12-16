@@ -24,9 +24,9 @@ age = { version = "0.13", default-features = false, features = ["armor", "legacy
 # age embeds its translations with rust-embed, which otherwise records each
 # file's mtime (the registry's unpack time): a reproducible build needs it fixed.
 rust-embed = { version = "8.13", default-features = false, features = ["deterministic-timestamps"] }
-bech32 = "0.9"
+bech32 = "0.12"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
-getrandom = "0.3"
+getrandom = "0.4"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
 [dev-dependencies]
