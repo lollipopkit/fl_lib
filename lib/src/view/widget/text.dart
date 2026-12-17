@@ -1,6 +1,7 @@
 import 'package:fl_lib/src/core/ext/ctx/sheet.dart';
 import 'package:fl_lib/src/res/l10n.dart';
 import 'package:fl_lib/src/res/ui.dart';
+import 'package:fl_lib/src/view/widget/bounded_flex_row.dart';
 import 'package:fl_lib/src/view/widget/btn/btn.dart';
 import 'package:fl_lib/src/view/widget/markdown.dart';
 import 'package:material_ui/material_ui.dart';
@@ -28,36 +29,19 @@ final class TipText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textWidget = Text(
-      text,
-      style: textStyle,
-    );
-
-    return LayoutBuilder(
-      builder: (context, cons) {
-        final width = cons.maxWidth;
-        // Unbounded when this is a row's non-flexible child — a tile's title
-        // beside a trailing widget, say. There is no width to fill or to hold
-        // the text back to, so the row is just as wide as what is in it;
-        // taking `width` on faith made `SizedBox` and `ConstrainedBox` both
-        // infinite and the layout threw.
-        final bounded = width.isFinite;
-        final row = Row(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.start,
-          children: [
-            if (bounded)
-              ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: width - 13 - 23),
-                  child: textWidget)
-            else
-              textWidget,
-            UIs.width13,
-            TipButton(tip, isMarkdown: isMarkdown),
-          ],
-        );
-        return bounded ? SizedBox(width: width, child: row) : row;
-      },
+    return BoundedFlexRow(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.start,
+      children: [
+        Flexible(
+          child: Text(
+            text,
+            style: textStyle,
+          ),
+        ),
+        UIs.width13,
+        TipButton(tip, isMarkdown: isMarkdown),
+      ],
     );
   }
 }

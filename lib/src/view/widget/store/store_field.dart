@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:fl_lib/fl_lib.dart';
+import 'package:fl_lib/src/view/widget/bounded_flex_row.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// A text field widget that integrates with a [StorePropDefault].
@@ -108,19 +109,20 @@ class _StoreFieldState<T extends Object> extends State<StoreField<T>> {
         }
 
         // Tap-to-edit mode: show text then open a sheet to edit
-        Widget text = _buildDisplayText(strVal);
+        final display = _buildDisplayText(strVal);
+        Widget text = display;
         if (isBusy) {
-          text = Row(
+          text = BoundedFlexRow(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Expanded(child: text),
+              Flexible(child: display),
               const SizedBox(width: 7),
               SizedLoading.small,
             ],
           );
         } else if (wasRecentlyBusy) {
           wasRecentlyBusy = false;
-          text = FadeIn(child: text);
+          text = FadeIn(child: display);
         }
 
         final child = InkWell(
