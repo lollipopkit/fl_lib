@@ -78,7 +78,8 @@ dependencies:
   # Theme packages and the store are read in Rust (`rust/`, `hook/build.dart`).
   flutter_rust_bridge: 2.13.0
   flutter_rust_bridge_hooks: 2.13.0
-  hooks: ^2.0.2
+  code_assets: ^2.2.0
+  hooks: ^2.2.0
   flutter_appauth: ^13.0.0
 
 dev_dependencies:
