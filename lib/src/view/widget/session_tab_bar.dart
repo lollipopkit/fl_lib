@@ -168,6 +168,7 @@ final class SessionTabBar extends StatelessWidget implements PreferredSizeWidget
             leading: SizedBox(
               width: _numberWidth,
               child: Center(
+                heightFactor: 1,
                 child: switch (leadingIcon) {
                   final icon? => Icon(icon, size: _iconSize),
                   null => null,

@@ -1,4 +1,5 @@
 import 'package:fl_lib/src/res/ui.dart';
+import 'package:fl_lib/src/view/widget/bounded_flex_row.dart';
 import 'package:material_ui/material_ui.dart';
 
 final class KvRow extends StatelessWidget {
@@ -23,17 +24,24 @@ final class KvRow extends StatelessWidget {
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(
+        child: BoundedFlexRow(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             kBuilder?.call() ?? Text(k, style: UIs.text12),
             UIs.width7,
-            vBuilder?.call() ??
-                Text(
-                  v,
-                  style: UIs.text11Grey,
-                  overflow: TextOverflow.ellipsis,
-                ),
+            () {
+              final custom = vBuilder?.call();
+              if (custom is Flexible) return custom;
+              return Flexible(
+                child: custom ??
+                    Text(
+                      v,
+                      style: UIs.text11Grey,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+              );
+            }(),
             if (onTap != null) UIs.width7,
             if (onTap != null) const Icon(Icons.keyboard_arrow_right, size: 16),
           ],
