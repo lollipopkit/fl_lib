@@ -10,7 +10,7 @@ class LibLocalizationsRu extends LibLocalizations {
   LibLocalizationsRu([String locale = 'ru']) : super(locale);
 
   @override
-  String get about => 'О';
+  String get about => 'О приложении';
 
   @override
   String actionAndAction(Object action1, Object action2) {
@@ -39,7 +39,7 @@ class LibLocalizationsRu extends LibLocalizations {
 
   @override
   String get anonLoseDataTip =>
-      'В настоящее время выполнен анонимный вход, продолжение операций приведет к потере данных.';
+      'Выполнен анонимный вход — продолжение приведёт к потере данных.';
 
   @override
   String get apiEndpoint => 'Базовый URL';
@@ -71,7 +71,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get authRequired => 'Требуется аутентификация';
 
   @override
-  String get auto => 'авто';
+  String get auto => 'Авто';
 
   @override
   String get available => 'Доступно';
@@ -158,7 +158,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get current => 'Текущий';
 
   @override
-  String get custom => 'Настроить';
+  String get custom => 'Свой';
 
   @override
   String get defaultLabel => 'По умолчанию';
@@ -167,7 +167,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get cut => 'Вырезать';
 
   @override
-  String get dark => 'Темный';
+  String get dark => 'Тёмный';
 
   @override
   String get day => 'Дни';
@@ -199,7 +199,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get device => 'Устройство';
 
   @override
-  String get disabled => 'отключено';
+  String get disabled => 'Отключено';
 
   @override
   String get enabled => 'Включено';
@@ -220,7 +220,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get dontShowAgain => 'Больше не показывать';
 
   @override
-  String get download => 'скачать';
+  String get download => 'Скачать';
 
   @override
   String get duration => 'Длительность';
@@ -253,7 +253,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get exit => 'Выйти';
 
   @override
-  String get exitConfirmTip => 'Нажмите назад еще раз, чтобы выйти';
+  String get exitConfirmTip => 'Нажмите «Назад» ещё раз, чтобы выйти';
 
   @override
   String get exitDirectly => 'Выйти сразу';
@@ -274,7 +274,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get file => 'Файл';
 
   @override
-  String get fold => 'Складывать';
+  String get fold => 'Свернуть';
 
   @override
   String get folder => 'Папка';
@@ -328,7 +328,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get image => 'Изображение';
 
   @override
-  String get import => 'Импортировать';
+  String get import => 'Импорт';
 
   @override
   String get inactive => 'Неактивен';
@@ -340,7 +340,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get inner => 'Встроенный';
 
   @override
-  String get install => 'установить';
+  String get install => 'Установить';
 
   @override
   String get invalid => 'Недействительно';
@@ -355,7 +355,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get key => 'Ключ';
 
   @override
-  String get language => 'язык';
+  String get language => 'Язык';
 
   @override
   String get license => 'Лицензия';
@@ -588,7 +588,7 @@ class LibLocalizationsRu extends LibLocalizations {
       'Срок выдачи должен заканчиваться в будущем';
 
   @override
-  String get lkcReasonManualProvider => 'Manual не является провайдером';
+  String get lkcReasonManualProvider => 'Ручной режим не является провайдером';
 
   @override
   String get lkcReasonNoCustomer => 'Нет подписки для управления';
@@ -693,7 +693,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get location => 'Местоположение';
 
   @override
-  String get log => 'лог';
+  String get log => 'Журнал';
 
   @override
   String get login => 'Войти';
@@ -714,7 +714,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get manage => 'Управление';
 
   @override
-  String get manual => 'Руководство';
+  String get manual => 'Вручную';
 
   @override
   String get max => 'Максимум';
@@ -803,7 +803,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get note => 'Заметка';
 
   @override
-  String get ok => 'Хорошо';
+  String get ok => 'ОК';
 
   @override
   String get opacity => 'Прозрачность';
@@ -851,7 +851,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get process => 'Процесс';
 
   @override
-  String get prune => 'Обрезать';
+  String get prune => 'Очистить';
 
   @override
   String get pwd => 'Пароль';
@@ -861,7 +861,7 @@ class LibLocalizationsRu extends LibLocalizations {
       'Длина от 6 до 32 символов, может содержать английские буквы, цифры и знаки препинания';
 
   @override
-  String get read => 'Читать';
+  String get read => 'Чтение';
 
   @override
   String get ready => 'Готов';
@@ -900,7 +900,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get restart => 'Перезапустить';
 
   @override
-  String get restore => 'Восстановление';
+  String get restore => 'Восстановить';
 
   @override
   String get result => 'Результат';
@@ -945,7 +945,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get server => 'Сервер';
 
   @override
-  String get servers => 'серверов';
+  String get servers => 'Серверы';
 
   @override
   String get setting => 'Настройки';
@@ -965,10 +965,10 @@ class LibLocalizationsRu extends LibLocalizations {
   }
 
   @override
-  String get snippet => 'Фрагмент';
+  String get snippet => 'Сниппет';
 
   @override
-  String get softWrap => 'Мягкий перенос';
+  String get softWrap => 'Перенос строк';
 
   @override
   String get sort => 'Сортировка';
@@ -983,7 +983,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get speed => 'Скорость';
 
   @override
-  String get start => 'Начать';
+  String get start => 'Запустить';
 
   @override
   String get stat => 'Статистика';
@@ -998,13 +998,13 @@ class LibLocalizationsRu extends LibLocalizations {
   String get stopped => 'Остановлено';
 
   @override
-  String get storage => 'Хранение';
+  String get storage => 'Хранилище';
 
   @override
   String get success => 'Успех';
 
   @override
-  String get sudoPassword => 'пароль sudo';
+  String get sudoPassword => 'Пароль sudo';
 
   @override
   String sudoPwdTitle(Object pwd) {
@@ -1015,13 +1015,13 @@ class LibLocalizationsRu extends LibLocalizations {
   String get suspend => 'Приостановить';
 
   @override
-  String get switch_ => 'Переключатель';
+  String get switch_ => 'Переключить';
 
   @override
   String get switcher => 'Переключатель';
 
   @override
-  String get sync => 'Синхронизировать';
+  String get sync => 'Синхронизация';
 
   @override
   String get system => 'Система';
@@ -1048,7 +1048,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get theme => 'Тема';
 
   @override
-  String get themeMode => 'режим темы';
+  String get themeMode => 'Режим темы';
 
   @override
   String get thinking => 'Думаю';
@@ -1069,7 +1069,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get total => 'Всего';
 
   @override
-  String get totalAttempts => 'Общее';
+  String get totalAttempts => 'Всего';
 
   @override
   String get traffic => 'Трафик';
@@ -1132,7 +1132,7 @@ class LibLocalizationsRu extends LibLocalizations {
   String get viewErr => 'Просмотр ошибок';
 
   @override
-  String get write => 'Записывать';
+  String get write => 'Запись';
 
   @override
   String get yesterday => 'Вчера';
@@ -1212,7 +1212,7 @@ class LibLocalizationsRu extends LibLocalizations {
 
   @override
   String themeStoreDeleteTheme(String name) {
-    return 'Удалить «$name»? Его файлы будут удалены с этого устройства. Если это используемая тема, приложение вернётся к теме по умолчанию.';
+    return 'Удалить «$name»? Её файлы будут удалены с этого устройства. Если это используемая тема, приложение вернётся к теме по умолчанию.';
   }
 
   @override
