@@ -383,7 +383,6 @@ final class Btn extends StatelessWidget {
       dprint('[icon] can\'t be null if [type] == [BtnType.tile].');
     }
 
-    final isRTL = Directionality.of(context) == TextDirection.rtl;
     final icon_ = icon ?? _kPlaceholderIcon;
     final gap_ = SizedBox(width: gap ?? _kGap);
     // Flexible, so a label longer than the room it is given ends in an
@@ -397,7 +396,7 @@ final class Btn extends StatelessWidget {
         overflow: single ? TextOverflow.ellipsis : null,
       ),
     );
-    final children = isRTL ? [text_, gap_, icon_] : [icon_, gap_, text_];
+    final children = [icon_, gap_, text_];
 
     Widget child = BoundedFlexRow(
       mainAxisAlignment: mainAxisAlignment ?? MainAxisAlignment.start,
@@ -423,7 +422,6 @@ final class Btn extends StatelessWidget {
   }
 
   Widget _elevated(BuildContext context) {
-    final isRTL = Directionality.of(context) == TextDirection.rtl;
     final btnStyle = ButtonStyle(
       padding: WidgetStateProperty.resolveWith(
         (states) =>
@@ -442,30 +440,37 @@ final class Btn extends StatelessWidget {
         );
       }),
     );
-    final text_ = Text(text, style: textStyle);
 
     if (icon != null) {
       final gap_ = SizedBox(width: gap ?? _kGap);
-      final children = isRTL ? [text_, gap_, icon!] : [icon!, gap_, text_];
+      final label_ = Flexible(
+        child: Text(
+          text,
+          style: textStyle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      );
 
-      final child = ElevatedButton(
+      return ElevatedButton(
         onPressed: _resolveOnTap(context),
         onLongPress: onLongTap,
         style: btnStyle,
-        child: Row(
+        child: BoundedFlexRow(
           mainAxisAlignment: mainAxisAlignment ?? MainAxisAlignment.start,
           mainAxisSize: mainAxisSize ?? MainAxisSize.max,
-          children: children,
+          // BoundedFlexRow forwards the effective TextDirection to RenderFlex,
+          // which reverses children in RTL automatically.
+          children: [icon!, gap_, label_],
         ),
       );
-      return child;
     }
 
     return ElevatedButton(
       onPressed: _resolveOnTap(context),
       onLongPress: onLongTap,
       style: btnStyle,
-      child: text_,
+      child: Text(text, style: textStyle),
     );
   }
 }
