@@ -449,8 +449,10 @@ mod tests {
         assert_eq!(parse_recipient(&pq_pub).unwrap().to_string(), pq_pub);
 
         // Classical X25519 and malformed / wrong-case PQ inputs must be rejected.
-        assert!(parse_recipient("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p").is_err());
-        assert!(parse_identity("AGE-SECRET-KEY-1QYQSZQGZQYQSZQGZQYQSZQGZQYQSZQGZQYQSZQGZQYQSZQGZQYQS8V3G3E").is_err());
+        let classic_pub = bech32::encode::<Bech32>(Hrp::parse_unchecked("age"), &[0x11; 32]).unwrap();
+        let classic_sec = bech32::encode_upper::<Bech32>(Hrp::parse_unchecked("age-secret-key-"), &[0x11; 32]).unwrap();
+        assert!(parse_recipient(&classic_pub).is_err());
+        assert!(parse_identity(&classic_sec).is_err());
         assert!(parse_identity("AGE-SECRET-KEY-PQ-bad").is_err());
         assert!(parse_identity(&pq_text.to_lowercase()).is_err());
         assert!(parse_recipient("age1pq1bad").is_err());
