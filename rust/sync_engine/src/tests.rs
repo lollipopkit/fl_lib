@@ -1154,6 +1154,52 @@ async fn segment_rotate_refuses_while_remote_segment_is_pending() {
 }
 
 #[tokio::test]
+async fn segment_rotate_refuses_while_remote_segment_gap_is_unresolved() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let kb = b.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    a.host.edit("k", "1", Some(json!(1)));
+    sa.sync().await.unwrap();
+    a.host.edit("k", "2", Some(json!(2)));
+    sa.sync().await.unwrap();
+
+    // Remove seg-1 with no snapshot covering A, leaving only seg-2 listed.
+    let seg1 = files.names().into_iter().find(|n| n.starts_with("seg-") && n.ends_with("-1.age")).unwrap();
+    let seg1_bytes = files.get_blob(seg1.clone()).await.unwrap().unwrap();
+    files.delete_blob(seg1.clone()).await.unwrap();
+
+    let sb = b.segments(&files, &file).await;
+    let rekeys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = rekeys.clone();
+    let kb_ref = kb.clone();
+    let err = sb
+        .rotate(async move {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            kb_ref.rotate().await
+        })
+        .await;
+    assert!(matches!(err, Err(Error::Pending(_))));
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Once seg-1 arrives, rotation imports both segments and succeeds.
+    files.put_blob(seg1, seg1_bytes).await.unwrap();
+    let r2 = rekeys.clone();
+    sb.rotate(async move {
+        r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        kb.rotate().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.host.value("k", "1"), Some(json!(1)));
+    assert_eq!(b.host.value("k", "2"), Some(json!(2)));
+}
+
+#[tokio::test]
 async fn segment_rotate_failed_rekey_clears_intent_and_retries() {
     let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
     let a = Device::new("pw");

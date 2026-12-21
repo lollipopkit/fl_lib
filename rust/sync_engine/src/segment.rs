@@ -215,7 +215,6 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
 
     async fn read(&self, run: &Run<'_>, listed: &Listing) -> Result<bool> {
         let mine = self.mine().await?;
-        let mut complete = true;
         let mut read: HashSet<String> = {
             let done = self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner());
             // Unchanged only by a time the store says: without one, read again.
@@ -243,8 +242,6 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
             // One no key here opens is read again next time.
             if self.read_snapshot(run, &next, &mine).await? {
                 self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner()).insert(next.clone(), listed.snapshots[&next]);
-            } else {
-                complete = false;
             }
         }
         let mut unusable_snapshots: HashSet<(String, String)> = HashSet::new();
@@ -255,14 +252,22 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
             let mut n = self.cursor(device).await? + 1;
             while let Some(at) = ns.get(&n) {
                 if !self.read_segment(run, listed, device, &mine, n, *at, &mut unusable_snapshots).await? {
-                    complete = false;
                     break;
                 }
                 // Re-read cursor so a snapshot fallback advances past covered segments.
                 n = self.cursor(device).await?.max(n) + 1;
             }
         }
-        Ok(complete)
+        for (device, ns) in &listed.segments {
+            if *device == mine {
+                continue;
+            }
+            let cursor = self.cursor(device).await?;
+            if ns.keys().any(|&n| n > cursor) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether [device]'s snapshot was applied (or is absent / unparseable).
