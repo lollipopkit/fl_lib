@@ -22,6 +22,7 @@ indexmap = "2"
 serde = "1.0"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 url = "2"
+zeroize = "1.9"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

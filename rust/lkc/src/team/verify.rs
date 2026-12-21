@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use super::chain::{Chain, Chains};
-use super::crypto::{self, InviteSecret, KEY_LEN, NO_KEY, TeamKey};
+use super::crypto::{self, InviteSecret, KEY_LEN, NO_KEY, TeamIdentity, TeamKey};
 use super::identity::AccountKey;
 use super::trust::{Seen, Trust};
 use super::{EpochRecord, InviteView, KeyState, Member, TeamError, WireWrap, b64, canonical, manages, team_bytes, unb64};
@@ -211,8 +211,9 @@ pub struct Keyring {
     epoch: i64,
     migrated_epoch: i64,
     keys: BTreeMap<i64, TeamKey>,
-    /// [keys]' identities, the newest first: what [Keyring::open] tries.
-    identities: Vec<age::x25519::Identity>,
+    /// [keys]' identities (PQ and legacy X25519), the newest epoch first: what
+    /// [Keyring::open] tries.
+    identities: Vec<TeamIdentity>,
     /// Every epoch's record, checked: who may write under it.
     records: BTreeMap<i64, EpochRecord>,
     unkeyed: Vec<String>,
@@ -383,7 +384,11 @@ impl Keyring {
         trust.see(&canonical, Seen { epoch: state.epoch, key_id: b64(&key_id) });
         let recipient = key.recipient();
         let stale_own = state.wraps.iter().any(|w| keys.contains_key(&w.epoch) && w.recipient != recipient);
-        let identities = keys.values().rev().map(TeamKey::identity).collect();
+        let identities = keys
+            .values()
+            .rev()
+            .flat_map(|k| [TeamIdentity::Pq(k.pq_identity()), TeamIdentity::X25519(k.identity())])
+            .collect();
         let records = ids.values().map(|(_, r)| (r.epoch, (*r).clone())).collect();
         Ok(Self {
             team,
@@ -476,7 +481,7 @@ impl Keyring {
 
     /// [sealed] opened with whichever key held it is sealed under.
     pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, TeamError> {
-        let refs: Vec<&dyn age::Identity> = self.identities.iter().map(|i| i as &dyn age::Identity).collect();
+        let refs: Vec<&dyn age::Identity> = self.identities.iter().map(TeamIdentity::as_age).collect();
         Ok(crypto::open_with(sealed, &refs)?.to_vec())
     }
 }
@@ -496,13 +501,23 @@ pub(super) fn invite_key(view: &InviteView, secret: &InviteSecret) -> Result<(i6
         return Err(bad("signed under a key other than the link's"));
     }
     let key_id = raw32(key_id, "key_id")?;
-    let recipient = secret.recipient();
-    if view.recipient.as_deref() != Some(&recipient) {
-        return Err(bad("not wrapped to this link"));
-    }
+    let pq_id = secret.pq_identity();
+    let pq_recipient = pq_id.to_public().to_string();
+    let (recipient, identity) = match view.recipient.as_deref() {
+        Some(r) if r == pq_recipient => (pq_recipient, TeamIdentity::Pq(pq_id)),
+        Some(r) => {
+            let legacy_id = secret.identity();
+            let legacy_recipient = legacy_id.to_public().to_string();
+            if r != legacy_recipient {
+                return Err(bad("not wrapped to this link"));
+            }
+            (legacy_recipient, TeamIdentity::X25519(legacy_id))
+        }
+        None => return Err(bad("not wrapped to this link")),
+    };
     let message = crypto::invite_message(&team, view.epoch, &key_id, by, &recipient);
     crypto::verify(&secret.signer, &message, &unb64(signature, "signature")?, "an invite signature")?;
-    let k = TeamKey::unwrap(&unb64(wrap, "wrap")?, &[&secret.identity()])?;
+    let k = TeamKey::unwrap(&unb64(wrap, "wrap")?, &[identity.as_age()])?;
     if k.id() != key_id {
         return Err(bad("a key other than the signed one"));
     }

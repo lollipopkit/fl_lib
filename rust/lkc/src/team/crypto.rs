@@ -7,8 +7,11 @@
 //! names `v1`; a change of any of it is a `v2`.
 //!
 //! - An epoch's key `K` is 32 random bytes. What the team syncs is age,
-//!   sealed to the X25519 identity [`TeamKey::identity`] derives from it.
-//! - A wrap is `K` sealed (age) to a member's recipient.
+//!   sealed to the hybrid PQ (`mlkem768x25519`) identity [`TeamKey::pq_identity`]
+//!   derives from it (while [`TeamKey::identity`] stays readable for legacy X25519
+//!   data sealed before PQ migration).
+//! - A wrap is `K` sealed (age) to a member's recipient (`age1pq1...`, or
+//!   legacy `age1...` during migration).
 //! - An attestation is a keyed blake3 under `K` of a member's recipient and
 //!   signing key: only one holding `K` can make one.
 //! - A commit MAC is a keyed blake3 under the previous epoch's `K` of the new
@@ -42,10 +45,12 @@ use zeroize::Zeroizing;
 pub const KEY_LEN: usize = 32;
 
 const CTX_IDENTITY: &str = "lkc team v1 identity";
+const CTX_IDENTITY_PQ: &str = "lkc team v2 identity";
 const CTX_ID: &str = "lkc team v1 id";
 const CTX_ATTEST: &str = "lkc team v1 attest";
 const CTX_COMMIT_MAC: &str = "lkc team v1 commit";
 const CTX_INVITE: &str = "lkc team v1 invite";
+const CTX_INVITE_PQ: &str = "lkc team v2 invite";
 const CTX_FINGERPRINT: &str = "lkc team v1 fingerprint";
 
 const TAG_COMMIT: &[u8] = b"lkc team v1 commit\0";
@@ -84,7 +89,16 @@ pub(crate) fn random32() -> Zeroizing<[u8; KEY_LEN]> {
     b
 }
 
-/// An age X25519 identity of 32 secret bytes.
+/// An age hybrid PQ (`mlkem768x25519`) identity of 32 secret bytes.
+fn pq_identity(secret: &[u8; KEY_LEN]) -> age::pq::Identity {
+    const HRP: Hrp = Hrp::parse_unchecked("age-secret-key-pq-");
+    let upper = Zeroizing::new(bech32::encode_upper::<Bech32>(HRP, secret).expect("a valid HRP"));
+    age::pq::Identity::from_str(&upper).expect("32 bytes are a PQ identity")
+}
+
+/// A legacy age X25519 identity of 32 secret bytes.
+// TODO: remove once legacy X25519 team data and invites are retired.
+#[allow(deprecated)]
 fn x25519_identity(secret: &[u8; KEY_LEN]) -> age::x25519::Identity {
     const HRP: Hrp = Hrp::parse_unchecked("age-secret-key-");
     let upper = Zeroizing::new(bech32::encode_upper::<Bech32>(HRP, secret).expect("a valid HRP"));
@@ -94,7 +108,7 @@ fn x25519_identity(secret: &[u8; KEY_LEN]) -> age::x25519::Identity {
 /// [plain] sealed (binary age) to [recipients].
 pub(crate) fn seal_to(plain: &[u8], recipients: &[&dyn age::Recipient]) -> Result<Vec<u8>, CryptoError> {
     let encryptor = age::Encryptor::with_recipients(recipients.iter().copied()).map_err(|e| CryptoError::Malformed(e.to_string()))?;
-    let mut out = Vec::with_capacity(plain.len() + 256);
+    let mut out = Vec::with_capacity(plain.len() + 2048);
     let mut w = encryptor.wrap_output(&mut out).map_err(|e| CryptoError::Malformed(e.to_string()))?;
     w.write_all(plain).and_then(|_| w.finish()).map_err(|e| CryptoError::Malformed(e.to_string()))?;
     Ok(out)
@@ -114,10 +128,108 @@ pub(crate) fn open_with(sealed: &[u8], identities: &[&dyn age::Identity]) -> Res
     Ok(out)
 }
 
-// TODO: migrate team recipients from classic x25519 to age::pq once older clients are retired.
-#[allow(deprecated)]
-pub fn parse_recipient(r: &str) -> Result<age::x25519::Recipient, CryptoError> {
-    age::x25519::Recipient::from_str(r).map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
+/// Either a hybrid post-quantum (`mlkem768x25519`) identity or a legacy X25519
+/// identity kept readable during migration.
+// TODO: remove `X25519` once legacy team keys and invites are retired.
+#[derive(Clone)]
+pub enum TeamIdentity {
+    Pq(age::pq::Identity),
+    #[allow(deprecated)]
+    X25519(age::x25519::Identity),
+}
+
+impl TeamIdentity {
+    pub fn generate() -> Self {
+        Self::Pq(age::pq::Identity::generate())
+    }
+
+    pub fn parse(text: &str) -> Result<Self, CryptoError> {
+        let s = text.trim();
+        if s.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("AGE-SECRET-KEY-PQ-")) {
+            age::pq::Identity::from_str(s)
+                .map(Self::Pq)
+                .map_err(|e| CryptoError::Malformed(format!("identity: {e}")))
+        } else {
+            #[allow(deprecated)]
+            age::x25519::Identity::from_str(s)
+                .map(Self::X25519)
+                .map_err(|e| CryptoError::Malformed(format!("identity: {e}")))
+        }
+    }
+
+    pub fn to_public(&self) -> TeamRecipient {
+        match self {
+            Self::Pq(id) => TeamRecipient::Pq(id.to_public()),
+            Self::X25519(id) => TeamRecipient::X25519(id.to_public()),
+        }
+    }
+
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::Pq(_))
+    }
+
+    pub fn to_text(&self) -> Zeroizing<String> {
+        match self {
+            Self::Pq(id) => Zeroizing::new(id.to_string().expose_secret().to_string()),
+            Self::X25519(id) => Zeroizing::new(id.to_string().expose_secret().to_string()),
+        }
+    }
+
+    pub fn as_age(&self) -> &dyn age::Identity {
+        match self {
+            Self::Pq(id) => id,
+            Self::X25519(id) => id,
+        }
+    }
+}
+
+/// Either a hybrid post-quantum (`age1pq1...`) recipient or a legacy X25519
+/// (`age1...`) recipient kept supported during migration.
+// TODO: remove `X25519` once legacy team account keys are retired.
+#[derive(Clone)]
+pub enum TeamRecipient {
+    Pq(age::pq::Recipient),
+    #[allow(deprecated)]
+    X25519(age::x25519::Recipient),
+}
+
+impl TeamRecipient {
+    pub fn parse(r: &str) -> Result<Self, CryptoError> {
+        if r.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("age1pq1")) {
+            age::pq::Recipient::from_str(r)
+                .map(Self::Pq)
+                .map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
+        } else {
+            #[allow(deprecated)]
+            age::x25519::Recipient::from_str(r)
+                .map(Self::X25519)
+                .map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
+        }
+    }
+
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::Pq(_))
+    }
+
+    pub fn as_age(&self) -> &dyn age::Recipient {
+        match self {
+            Self::Pq(r) => r,
+            Self::X25519(r) => r,
+        }
+    }
+}
+
+impl std::fmt::Display for TeamRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pq(r) => r.fmt(f),
+            Self::X25519(r) => r.fmt(f),
+        }
+    }
+}
+
+pub fn parse_recipient(r: &str) -> Result<TeamRecipient, CryptoError> {
+    TeamRecipient::parse(r)
 }
 
 /// An epoch's key.
@@ -150,24 +262,38 @@ impl TeamKey {
         blake3::derive_key(CTX_ID, self.0.as_ref())
     }
 
+    /// Hybrid PQ (`mlkem768x25519`) identity derived from this epoch key.
+    pub fn pq_identity(&self) -> age::pq::Identity {
+        pq_identity(&Zeroizing::new(blake3::derive_key(CTX_IDENTITY_PQ, self.0.as_ref())))
+    }
+
+    /// Legacy X25519 identity derived from this epoch key (kept readable for
+    /// data sealed before PQ migration).
+    // TODO: remove once legacy X25519 team data is retired.
+    #[allow(deprecated)]
     pub fn identity(&self) -> age::x25519::Identity {
         x25519_identity(&Zeroizing::new(blake3::derive_key(CTX_IDENTITY, self.0.as_ref())))
     }
 
-    /// What the team's files and batches are sealed to.
+    /// What the team's files and batches are sealed to (hybrid PQ).
     pub fn recipient(&self) -> String {
+        self.pq_identity().to_public().to_string()
+    }
+
+    /// Legacy X25519 recipient derived from this epoch key.
+    pub fn legacy_recipient(&self) -> String {
         self.identity().to_public().to_string()
     }
 
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let r = self.identity().to_public();
+        let r = self.pq_identity().to_public();
         seal_to(plain, &[&r])
     }
 
     /// This key sealed to [recipient]: a wrap.
     pub fn wrap(&self, recipient: &str) -> Result<Vec<u8>, CryptoError> {
         let r = parse_recipient(recipient)?;
-        seal_to(self.0.as_ref(), &[&r])
+        seal_to(self.0.as_ref(), &[r.as_age()])
     }
 
     pub fn unwrap(wrap: &[u8], identities: &[&dyn age::Identity]) -> Result<Self, CryptoError> {
@@ -176,7 +302,7 @@ impl TeamKey {
 
     /// [user_id]'s [recipient] and [signing_key] attested under this key.
     pub fn attest(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
-        let key = blake3::derive_key(CTX_ATTEST, self.0.as_ref());
+        let key = Zeroizing::new(blake3::derive_key(CTX_ATTEST, self.0.as_ref()));
         let mut m = Message::new(team, epoch);
         m.str(user_id).str(recipient).raw(signing_key);
         *blake3::keyed_hash(&key, &m.0).as_bytes()
@@ -189,7 +315,7 @@ impl TeamKey {
     /// The commit MAC of an epoch's [commit] message ([commit_message]),
     /// this the key of the epoch before.
     pub fn commit_mac(&self, commit: &[u8]) -> [u8; KEY_LEN] {
-        let key = blake3::derive_key(CTX_COMMIT_MAC, self.0.as_ref());
+        let key = Zeroizing::new(blake3::derive_key(CTX_COMMIT_MAC, self.0.as_ref()));
         *blake3::keyed_hash(&key, commit).as_bytes()
     }
 
@@ -387,11 +513,23 @@ impl InviteSecret {
         URL_SAFE_NO_PAD.encode(b.as_slice())
     }
 
+    /// Hybrid PQ identity derived from this invite secret.
+    pub fn pq_identity(&self) -> age::pq::Identity {
+        pq_identity(&Zeroizing::new(blake3::derive_key(CTX_INVITE_PQ, self.secret.as_ref())))
+    }
+
+    /// Legacy X25519 identity derived from this invite secret.
+    // TODO: remove once legacy X25519 invites expire.
+    #[allow(deprecated)]
     pub fn identity(&self) -> age::x25519::Identity {
         x25519_identity(&Zeroizing::new(blake3::derive_key(CTX_INVITE, self.secret.as_ref())))
     }
 
     pub fn recipient(&self) -> String {
+        self.pq_identity().to_public().to_string()
+    }
+
+    pub fn legacy_recipient(&self) -> String {
         self.identity().to_public().to_string()
     }
 }
@@ -401,13 +539,13 @@ pub fn signing_key(seed: &[u8; KEY_LEN]) -> SigningKey {
     SigningKey::from_bytes(seed)
 }
 
-/// [identity]'s text (`AGE-SECRET-KEY-1…`).
-pub fn identity_text(identity: &age::x25519::Identity) -> Zeroizing<String> {
-    Zeroizing::new(identity.to_string().expose_secret().to_string())
+/// [identity]'s text (`AGE-SECRET-KEY-PQ-1…` or legacy `AGE-SECRET-KEY-1…`).
+pub fn identity_text(identity: &TeamIdentity) -> Zeroizing<String> {
+    identity.to_text()
 }
 
-pub fn parse_identity(text: &str) -> Result<age::x25519::Identity, CryptoError> {
-    age::x25519::Identity::from_str(text.trim()).map_err(|e| CryptoError::Malformed(format!("identity: {e}")))
+pub fn parse_identity(text: &str) -> Result<TeamIdentity, CryptoError> {
+    TeamIdentity::parse(text)
 }
 
 /// [plain] sealed with [passphrase] (age scrypt, `log2(N)` [work]).
@@ -435,18 +573,59 @@ mod tests {
         let k = TeamKey::from_bytes(&[1; 32]).unwrap();
         // Pinned: a change here is a format change (a `v2`).
         assert_eq!(hex(&k.id()), hex(&blake3::derive_key("lkc team v1 id", &[1; 32])));
-        assert!(k.recipient().starts_with("age1"));
+        assert!(k.recipient().starts_with("age1pq1"));
+        assert_eq!(k.recipient().len(), 1959);
+        assert!(k.legacy_recipient().starts_with("age1") && !k.legacy_recipient().starts_with("age1pq1"));
         assert_eq!(k.recipient(), TeamKey::from_bytes(&[1; 32]).unwrap().recipient());
         assert_ne!(k.recipient(), TeamKey::from_bytes(&[2; 32]).unwrap().recipient());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn identity_and_recipient_parsing_handles_pq_and_legacy() {
+        let pq = TeamIdentity::generate();
+        let pq_text = pq.to_text();
+        let pq_pub = pq.to_public().to_string();
+        assert!(TeamIdentity::parse(&pq_text).unwrap().is_post_quantum());
+        assert!(TeamRecipient::parse(&pq_pub).unwrap().is_post_quantum());
+
+        let legacy = age::x25519::Identity::generate();
+        let legacy_text = legacy.to_string();
+        let legacy_pub = legacy.to_public().to_string();
+        assert!(!TeamIdentity::parse(legacy_text.expose_secret()).unwrap().is_post_quantum());
+        assert!(!TeamRecipient::parse(&legacy_pub).unwrap().is_post_quantum());
+
+        // Malformed or wrong-case PQ strings must fail cleanly without falling back to X25519.
+        assert!(TeamIdentity::parse("AGE-SECRET-KEY-PQ-bad").is_err());
+        assert!(TeamIdentity::parse(&pq_text.to_lowercase()).is_err());
+        assert!(TeamIdentity::parse("Age-Secret-Key-Pq-1bad").is_err());
+        assert!(TeamRecipient::parse("age1pq1bad").is_err());
+        assert!(TeamRecipient::parse(&pq_pub.to_uppercase()).is_err());
+        assert!(TeamRecipient::parse("age1Pq1bad").is_err());
     }
 
     #[test]
     fn seal_and_wrap_round_trip() {
         let k = TeamKey::generate();
         let sealed = k.seal(b"hello").unwrap();
-        assert!(sealed.starts_with(b"age-encryption.org/v1\n"));
-        assert_eq!(&open_with(&sealed, &[&k.identity()]).unwrap()[..], b"hello");
+        assert!(sealed.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
+        assert_eq!(&open_with(&sealed, &[&k.pq_identity()]).unwrap()[..], b"hello");
 
+        // Legacy X25519 sealed data remains decryptable via `k.identity()`.
+        let legacy_r = k.identity().to_public();
+        let legacy_sealed = seal_to(b"legacy", &[&legacy_r]).unwrap();
+        assert!(legacy_sealed.starts_with(b"age-encryption.org/v1\n-> X25519 "));
+        assert_eq!(&open_with(&legacy_sealed, &[&k.pq_identity(), &k.identity()]).unwrap()[..], b"legacy");
+
+        // PQ wrap round-trip (fits within homebase's raised 4096B cap).
+        let pq_member = TeamIdentity::generate();
+        let pq_wrap = k.wrap(&pq_member.to_public().to_string()).unwrap();
+        assert!(pq_wrap.len() <= 4096, "pq wrap len {}", pq_wrap.len());
+        assert_eq!(TeamKey::unwrap(&pq_wrap, &[pq_member.as_age()]).unwrap().id(), k.id());
+        let other_pq = TeamIdentity::generate();
+        assert!(TeamKey::unwrap(&pq_wrap, &[other_pq.as_age()]).is_err());
+
+        // Legacy X25519 wrap remains supported.
         #[allow(deprecated)]
         let member = age::x25519::Identity::generate();
         let wrap = k.wrap(&member.to_public().to_string()).unwrap();

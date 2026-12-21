@@ -19,6 +19,9 @@ abstract class LkcAccountKey implements RustOpaqueInterface {
   static LkcAccountKey fromText({required String text}) =>
       RustLib.instance.api.crateApiTeamLkcAccountKeyFromText(text: text);
 
+  /// Whether the active sealing identity uses hybrid PQ (`mlkem768x25519`).
+  bool isPostQuantum();
+
   String toText();
 
   String userId();
