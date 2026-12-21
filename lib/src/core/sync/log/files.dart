@@ -320,6 +320,18 @@ final class FileLogSync {
   /// Reads what other devices wrote, then writes what this one has.
   Future<void> sync() => _run((e) => e.run());
 
+  /// Replaces [rs]'s sync key with a fresh hybrid PQ key, pushes pending
+  /// changes, and writes a snapshot under the new key.
+  Future<void> rotateKey(RemoteStorage<Object?> rs) async {
+    if (_resetting || !SqliteDb.isOpen) return;
+    final store = _storeOf(rs, requireActive: true);
+    if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
+    await _run((engine) async {
+      final k = await _keyOfStore(store);
+      await engine.rotate(key: k);
+    }, rethrowError: true);
+  }
+
   /// Syncs and immediately writes this device's snapshot so any segment
   /// numbering gap left after a remote reset is closed for joining devices.
   /// When [rs] is provided during activation (before [on] flips true), compacts
@@ -336,7 +348,10 @@ final class FileLogSync {
     await _run((e) => e.compact());
   }
 
-  Future<void> _run(Future<void> Function(SyncSegmentEngine) action) async {
+  Future<void> _run(
+    Future<void> Function(SyncSegmentEngine) action, {
+    bool rethrowError = false,
+  }) async {
     if (_resetting || !SqliteDb.isOpen) return;
     var gen = _generation;
     final rs = on() ? remote() : null;
@@ -376,12 +391,13 @@ final class FileLogSync {
             Loggers.app.warning('File log sync: opening', e, s);
           }
         }
+        if (rethrowError) rethrow;
         return;
       }
       if (!isStillCurrent()) return;
       running.value = true;
       try {
-        await syncCall(() => action(engine));
+        await SyncKeyring.syncMismatch(() => action(engine));
         if (isStillCurrent()) {
           lastFailure.value = null;
           lastSyncAt.value = DateTime.now();
@@ -391,6 +407,7 @@ final class FileLogSync {
           lastFailure.value = e;
           if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
         }
+        if (rethrowError) rethrow;
       } finally {
         if (isStillCurrent()) {
           tooNew.value = engine.tooNew();

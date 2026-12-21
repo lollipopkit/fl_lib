@@ -157,6 +157,23 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         Ok(())
     }
 
+    /// Replaces the sync key via [rekey] after reading remote segments, then
+    /// pushes pending local changes and writes a fresh snapshot under the new key.
+    pub async fn rotate<R: Future<Output = Result<()>> + Send>(&self, rekey: R) -> Result<()> {
+        let run = self.core.run().await?;
+        self.core.begin_read();
+        let listed = Listing::of(self.files.blobs(String::new()).await?);
+        let read = self.read(&run, &listed).await;
+        self.core.reading(&run, read).await?;
+        rekey.await?;
+        let fresh = Listing::of(self.files.blobs(String::new()).await?);
+        self.push(&run, &fresh).await?;
+        if !self.write_snapshot(&run).await? {
+            return Err(Error::Host("no snapshot written".into()));
+        }
+        Ok(())
+    }
+
     /// [forget], after the run going on.
     pub async fn reset(&self) -> Result<()> {
         let _run = self.core.run().await?;
@@ -320,11 +337,12 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
     }
 
     /// Writes this device's snapshot: what it holds, and how far it read.
-    async fn write_snapshot(&self, run: &Run<'_>) -> Result<()> {
+    /// Returns `false` if skipped because a local record could not be read.
+    async fn write_snapshot(&self, run: &Run<'_>) -> Result<bool> {
         let core = &self.core;
         let Some(ops) = core.snapshot_ops(run).await? else {
             core.host.warn("Sync snapshot left: a record could not be read".into());
-            return Ok(());
+            return Ok(false);
         };
         let mine = self.mine().await?;
         let mut covers = Map::new();
@@ -342,7 +360,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         core.put(vec![(SINCE, None), (SNAPPED, Some(own.to_string()))]).await?;
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, F, S>::blob_of(&op.d).map(str::to_string)).collect();
         core.sweep_blobs(named).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Removes this device's segments the snapshots cover, all but the last

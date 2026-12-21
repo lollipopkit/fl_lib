@@ -780,7 +780,72 @@ async fn the_key_opens_on_another_device_with_the_password() {
     let (sealed, _) = file.file.lock().unwrap().clone().unwrap();
     assert!(String::from_utf8_lossy(&sealed).starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
     let plain = crate::key::open_with_password(&sealed, "pw").unwrap().unwrap();
-    assert!(String::from_utf8(plain).unwrap().starts_with("# Test sync key, epoch 0\nAGE-SECRET-KEY-1"));
+    assert!(String::from_utf8(plain).unwrap().starts_with("# Test sync key, epoch 0\nAGE-SECRET-KEY-PQ-1"));
+    assert_eq!(ka.is_post_quantum(), Some(true));
+    assert_eq!(kb.is_post_quantum(), Some(true));
+    assert!(crate::key::sealed_to_key(&ka.seal(b"hi").unwrap()));
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_legacy_x25519_key_stays_readable_and_rotates_to_pq() {
+    use age::secrecy::ExposeSecret;
+    let file = Arc::new(MemKeyFile::default());
+    let legacy = age::x25519::Identity::generate();
+    let sealed_key = crate::key::seal_with_password(
+        format!("# Test sync key, epoch 0\n{}\n", legacy.to_string().expose_secret()).as_bytes(),
+        "pw",
+    )
+    .unwrap();
+    *file.file.lock().unwrap() = Some((sealed_key, "v1".into()));
+
+    let a = Device::new("pw");
+    let ka = a.key(&file).await.unwrap();
+    assert_eq!(ka.is_post_quantum(), Some(false));
+    let old_blob = ka.seal(b"before").unwrap();
+    assert!(old_blob.starts_with(b"age-encryption.org/v1\n-> X25519 "));
+    assert!(crate::key::sealed_to_key(&old_blob));
+
+    // Rotate upgrades the active key to hybrid PQ while keeping legacy data readable.
+    ka.rotate().await.unwrap();
+    assert_eq!(ka.is_post_quantum(), Some(true));
+    assert_eq!(ka.open(&old_blob).unwrap(), b"before");
+    let new_blob = ka.seal(b"after").unwrap();
+    assert!(new_blob.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
+    assert!(crate::key::sealed_to_key(&new_blob));
+    assert_eq!(ka.open(&new_blob).unwrap(), b"after");
+
+    let b = Device::new("pw");
+    let kb = b.key(&file).await.unwrap();
+    assert_eq!(kb.is_post_quantum(), Some(true));
+    assert_eq!(kb.open(&old_blob).unwrap(), b"before");
+    assert_eq!(kb.open(&new_blob).unwrap(), b"after");
+    assert!(crate::key::SyncIdentity::parse("AGE-SECRET-KEY-PQ-bad").is_err());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn concurrent_first_key_adopts_legacy_remote_without_splicing_pq() {
+    use age::secrecy::ExposeSecret;
+    let file = Arc::new(MemKeyFile::default());
+    let legacy = age::x25519::Identity::generate();
+    let sealed_key = crate::key::seal_with_password(
+        format!("# Test sync key, epoch 0\n{}\n", legacy.to_string().expose_secret()).as_bytes(),
+        "pw",
+    )
+    .unwrap();
+    *file.file.lock().unwrap() = Some((sealed_key, "v1".into()));
+
+    // Simulate a device that kept a freshly generated PQ key before opening the legacy remote.
+    let a = Device::new("pw");
+    let local_pq = age::pq::Identity::generate();
+    a.secrets.kept.lock().unwrap().insert("account".into(), local_pq.to_string().expose_secret().to_string());
+    let ka = a.key(&file).await.unwrap();
+    assert_eq!(ka.is_post_quantum(), Some(false));
+    assert_eq!(a.ring.algorithms().borrow().get("account"), Some(&false));
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    assert!(!plain.contains("AGE-SECRET-KEY-PQ-"), "{plain}");
 }
 
 #[tokio::test]
@@ -974,6 +1039,7 @@ async fn none_is_made_where_one_may_only_not_have_arrived() {
 #[test]
 fn a_key_sealed_file_is_told_from_a_password_sealed_one() {
     assert!(crate::key::sealed_to_key(b"age-encryption.org/v1\n-> X25519 abc"));
+    assert!(crate::key::sealed_to_key(b"age-encryption.org/v1\n-> mlkem768x25519 abc"));
     assert!(!crate::key::sealed_to_key(b"age-encryption.org/v1\n-> scrypt abc"));
 }
 

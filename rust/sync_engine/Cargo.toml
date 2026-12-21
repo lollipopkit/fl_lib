@@ -14,6 +14,7 @@ flate2 = "1"
 age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 getrandom = "0.4"
 tokio = { version = "1.53", default-features = false, features = ["sync", "time"] }
+zeroize = "1.9"
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["full"] }

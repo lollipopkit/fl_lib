@@ -132,7 +132,11 @@ final class LkcLogSync {
     return true;
   }
 
-  Future<void> _run(Future<void> Function(SyncLogEngine) run, {bool force = false}) async {
+  Future<void> _run(
+    Future<void> Function(SyncLogEngine) run, {
+    bool force = false,
+    bool rethrowError = false,
+  }) async {
     bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
     if (!allowed()) return;
     final gen = _generation;
@@ -154,12 +158,13 @@ final class LkcLogSync {
             Loggers.app.warning('LK Cloud log sync: opening', e, s);
           }
         }
+        if (rethrowError) rethrow;
         return;
       }
       if (!isStillCurrent()) return;
       running.value = true;
       try {
-        await syncCall(() => run(engine));
+        await SyncKeyring.syncMismatch(() => run(engine));
         if (isStillCurrent()) {
           lastFailure.value = null;
           lastSyncAt.value = DateTime.now();
@@ -171,6 +176,7 @@ final class LkcLogSync {
             Loggers.app.warning('LK Cloud log sync', e, s);
           }
         }
+        if (rethrowError) rethrow;
       } finally {
         if (isStillCurrent()) {
           tooNew.value = engine.tooNew();
@@ -206,13 +212,15 @@ final class LkcLogSync {
     return SyncKeyring.ofLkc(await client.sync(app), user.id, create: create);
   }
 
-  /// Replaces the account's sync key (a device that held it is gone): what
-  /// is written from now on is sealed to a new one.
+  /// Replaces the account's sync key with a fresh hybrid PQ key: what is
+  /// written from now on is sealed to the new one.
   Future<void> rotateKey() async {
     if (!_wanted) throw StateError('LK Cloud sync is off');
-    final engine = await (_opening ??= _open());
-    final k = await key();
-    await SyncKeyring.syncMismatch(() => engine.rotate(key: k));
+    if (_resetting || !SqliteDb.isOpen) return;
+    await _run((engine) async {
+      final k = await key();
+      await engine.rotate(key: k);
+    }, rethrowError: true);
   }
 
   /// Off, signed out or in as someone else: opened again for the next.
