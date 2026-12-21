@@ -1110,6 +1110,74 @@ async fn old_unreadable_segment_waits_for_pending_covering_snapshot() {
 }
 
 #[tokio::test]
+async fn segment_rotate_refuses_while_remote_segment_is_pending() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let kb = b.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    let big = "p".repeat(120 << 10);
+    a.host.edit("font", "big", Some(json!(big)));
+    sa.sync().await.unwrap();
+
+    // Withhold A's blob with no snapshot covering seg-1.
+    let blob = files.names().into_iter().find(|n| n.starts_with("op-")).unwrap();
+    let saved = files.get_blob(blob.clone()).await.unwrap().unwrap();
+    files.delete_blob(blob.clone()).await.unwrap();
+
+    let sb = b.segments(&files, &file).await;
+    let rekeys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = rekeys.clone();
+    let kb_ref = kb.clone();
+    let err = sb
+        .rotate(async move {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            kb_ref.rotate().await
+        })
+        .await;
+    assert!(matches!(err, Err(Error::Pending(_))));
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Once the missing blob arrives, rotation imports it and succeeds.
+    files.put_blob(blob, saved).await.unwrap();
+    let r2 = rekeys.clone();
+    sb.rotate(async move {
+        r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        kb.rotate().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(b.host.value("font", "big").as_ref().and_then(|v| v.as_str()) == Some(big.as_str()));
+}
+
+#[tokio::test]
+async fn segment_rotate_failed_rekey_clears_intent_and_retries() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let a = Device::new("pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*a.host, "dav").await.unwrap();
+    let ka = a.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    a.host.edit("k", "1", Some(json!(1)));
+    sa.compact().await.unwrap();
+
+    // First rekey fails without modifying the key; retry must still invoke rekey.
+    let err = sa.rotate(async { Err(Error::Host("transient".into())) }).await;
+    assert!(err.is_err());
+    let rekeys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = rekeys.clone();
+    sa.rotate(async move {
+        r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ka.rotate().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn another_password_syncs_nothing() {
     let file = Arc::new(MemKeyFile::default());
     let (a, b) = (Device::new("pw"), Device::new("other"));

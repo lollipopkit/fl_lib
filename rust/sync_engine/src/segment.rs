@@ -37,7 +37,7 @@ const SENT: &str = "sent";
 const JOINED: &str = "joined";
 const SINCE: &str = "since";
 const SNAPPED: &str = "snapped";
-const ROTATE_PENDING: &str = "rot_pending";
+const ROTATE_FROM: &str = "rot_from";
 const COLLECTED: &str = "collected";
 
 /// Segments read or written after which this device writes its snapshot
@@ -140,7 +140,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let run = self.core.run().await?;
         self.core.begin_read();
         let listed = Listing::of(self.files.blobs(String::new()).await?);
-        let read = self.read(&run, &listed).await;
+        let read = self.read(&run, &listed).await.map(|_| ());
         let read = self.core.reading(&run, read).await;
         self.push(&run, &listed).await?;
         read?;
@@ -157,7 +157,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let run = self.core.run().await?;
         self.core.begin_read();
         let listed = Listing::of(self.files.blobs(String::new()).await?);
-        let read = self.read(&run, &listed).await;
+        let read = self.read(&run, &listed).await.map(|_| ());
         let read = self.core.reading(&run, read).await;
         self.push(&run, &listed).await?;
         read?;
@@ -167,18 +167,33 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
 
     /// Replaces the sync key via [rekey] after reading remote segments, then
     /// pushes pending local changes and writes a fresh snapshot under the new key.
-    /// Skips [rekey] if a prior rotation has not yet published its snapshot so
-    /// repeated retries cannot evict the key for the last published snapshot.
+    /// Persists the pre-rotation key tag before invoking [rekey] so retries after
+    /// a failed snapshot or progress write never repeat a committed key change.
     pub async fn rotate<R: Future<Output = Result<()>> + Send>(&self, rekey: R) -> Result<()> {
         let run = self.core.run().await?;
         self.core.begin_read();
         let listed = Listing::of(self.files.blobs(String::new()).await?);
-        let read = self.read(&run, &listed).await;
+        let (read, complete) = match self.read(&run, &listed).await {
+            Ok(complete) => (Ok(()), complete),
+            Err(e) => (Err(e), false),
+        };
         self.core.reading(&run, read).await?;
-        let pending = self.core.get_int(ROTATE_PENDING).await? != 0;
-        if !pending {
-            rekey.await?;
-            self.core.put(vec![(ROTATE_PENDING, Some("1".into()))]).await?;
+        if !complete {
+            return Err(Error::Pending("remote segments pending before key rotation".into()));
+        }
+        let before = self.core.seal.name_of(b"snap-key");
+        let saved_from = self.core.get(ROTATE_FROM).await?;
+        let already_rekeyed = saved_from.as_deref().is_some_and(|from| from != before);
+        if !already_rekeyed {
+            if saved_from.is_none() {
+                self.core.put(vec![(ROTATE_FROM, Some(before.clone()))]).await?;
+            }
+            if let Err(e) = rekey.await {
+                if self.core.seal.name_of(b"snap-key") == before {
+                    let _ = self.core.put(vec![(ROTATE_FROM, None)]).await;
+                }
+                return Err(e);
+            }
         }
         let fresh = Listing::of(self.files.blobs(String::new()).await?);
         self.push(&run, &fresh).await?;
@@ -198,8 +213,9 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         Ok(())
     }
 
-    async fn read(&self, run: &Run<'_>, listed: &Listing) -> Result<()> {
+    async fn read(&self, run: &Run<'_>, listed: &Listing) -> Result<bool> {
         let mine = self.mine().await?;
+        let mut complete = true;
         let mut read: HashSet<String> = {
             let done = self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner());
             // Unchanged only by a time the store says: without one, read again.
@@ -227,6 +243,8 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
             // One no key here opens is read again next time.
             if self.read_snapshot(run, &next, &mine).await? {
                 self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner()).insert(next.clone(), listed.snapshots[&next]);
+            } else {
+                complete = false;
             }
         }
         let mut unusable_snapshots: HashSet<(String, String)> = HashSet::new();
@@ -237,13 +255,14 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
             let mut n = self.cursor(device).await? + 1;
             while let Some(at) = ns.get(&n) {
                 if !self.read_segment(run, listed, device, &mine, n, *at, &mut unusable_snapshots).await? {
+                    complete = false;
                     break;
                 }
                 // Re-read cursor so a snapshot fallback advances past covered segments.
                 n = self.cursor(device).await?.max(n) + 1;
             }
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// Whether [device]'s snapshot was applied (or is absent / unparseable).
@@ -460,7 +479,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         core.put(vec![
             (SINCE, None),
             (SNAPPED, Some(own.to_string())),
-            (ROTATE_PENDING, None),
+            (ROTATE_FROM, None),
         ])
         .await?;
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, F, S>::blob_of(&op.d).map(str::to_string)).collect();
