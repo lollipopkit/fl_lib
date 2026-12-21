@@ -568,7 +568,7 @@ impl SyncKey {
                     && verified.is_none_or(|v| v == old_epoch)
                 {
                     let allow_pq = old_identities.iter().any(|i| is_pq_identity_str(i))
-                        || self.lock().identities.first().is_some_and(|i| is_pq_identity_str(i));
+                        || (verified.is_some() && self.lock().identities.first().is_some_and(|i| is_pq_identity_str(i)));
                     let identities = self.merged(old_identities);
                     let to_write = for_remote(&identities, allow_pq);
                     let epoch = old_epoch + 1;
@@ -677,9 +677,17 @@ impl SyncKey {
     /// [other] first, then those kept here, at most [HISTORY] besides the
     /// newest.
     fn merged(&self, other: Vec<Zeroizing<String>>) -> Vec<Zeroizing<String>> {
-        let mut seen = std::collections::HashSet::new();
         let mine = self.lock().identities.clone();
-        other.into_iter().chain(mine).filter(|i| seen.insert(i.as_str().to_string())).take(HISTORY + 1).collect()
+        let mut out: Vec<Zeroizing<String>> = Vec::with_capacity(HISTORY + 1);
+        for i in other.into_iter().chain(mine) {
+            if out.len() > HISTORY {
+                break;
+            }
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
     }
 
     async fn use_identities(&self, identities: Vec<Zeroizing<String>>, save: bool) -> Result<()> {
@@ -754,9 +762,9 @@ impl Seal for SyncKey {
 
     /// Reads the file again: whether it held keys not here.
     async fn refresh(&self) -> Result<bool> {
-        let before: std::collections::HashSet<String> = self.lock().identities.iter().map(|i| i.as_str().to_string()).collect();
+        let before: Vec<Zeroizing<String>> = self.lock().identities.clone();
         self.check(true, true).await?;
-        Ok(!self.lock().identities.iter().all(|i| before.contains(i.as_str())))
+        Ok(!self.lock().identities.iter().all(|i| before.contains(i)))
     }
 }
 
@@ -782,7 +790,12 @@ fn lines(text: Option<&str>, comments: bool) -> Vec<Zeroizing<String>> {
 /// when [pwd] does not open it. A file with no epoch line is epoch 0.
 fn read(sealed: &[u8], pwd: &str) -> Result<Option<(i64, Vec<Zeroizing<String>>)>> {
     let Some(plain) = open_with_password(sealed, pwd)? else { return Ok(None) };
-    let text = Zeroizing::new(String::from_utf8(plain.to_vec()).map_err(|_| Error::Unreadable("identity.age is not text".into()))?);
+    let plain = Zeroizing::new(plain);
+    let text = Zeroizing::new(
+        std::str::from_utf8(&plain)
+            .map_err(|_| Error::Unreadable("identity.age is not text".into()))?
+            .to_owned(),
+    );
     let all = lines(Some(&text), true);
     let epoch = all.first().filter(|l| l.starts_with('#')).and_then(|l| epoch_of(l)).unwrap_or(0);
     let identities: Vec<Zeroizing<String>> = all.into_iter().filter(|l| !l.starts_with('#')).collect();

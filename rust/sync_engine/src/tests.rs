@@ -871,6 +871,44 @@ async fn concurrent_first_key_adopts_legacy_remote_without_splicing_pq() {
 
 #[tokio::test]
 #[allow(deprecated)]
+async fn pending_reseal_without_epoch_does_not_leak_kept_pq_to_legacy_remote() {
+    use age::secrecy::ExposeSecret;
+    let file = Arc::new(MemKeyFile::default());
+    let legacy = age::x25519::Identity::generate();
+    let sealed_key = crate::key::seal_with_password(
+        format!("# Test sync key, epoch 0\n{}\n", legacy.to_string().expose_secret()).as_bytes(),
+        "old-pw",
+    )
+    .unwrap();
+    *file.file.lock().unwrap() = Some((sealed_key, "v1".into()));
+
+    // Device has never opened the legacy remote (`epochs` empty), holds a PQ key from
+    // synced keychain, and has a pending password change from `old-pw` -> `new-pw`.
+    let a = Device::new("new-pw");
+    let local_pq = age::pq::Identity::generate();
+    let sealed_by_local_pq = age::Encryptor::with_recipients(std::iter::once(&local_pq.to_public() as &dyn age::Recipient))
+        .unwrap()
+        .wrap_output(Vec::new())
+        .and_then(|mut w| {
+            use std::io::Write;
+            w.write_all(b"synced-pq-data")?;
+            w.finish()
+        })
+        .unwrap();
+    a.secrets.kept.lock().unwrap().insert("account".into(), local_pq.to_string().expose_secret().to_string());
+    a.secrets.pending.lock().unwrap().insert("account".into(), "old-pw".into());
+
+    let ka = a.key(&file).await.unwrap();
+    assert_eq!(ka.is_post_quantum(), Some(false));
+    assert_eq!(ka.open(&sealed_by_local_pq).unwrap(), b"synced-pq-data");
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "new-pw").unwrap().unwrap()).unwrap();
+    assert!(plain.starts_with("# Test sync key, epoch 1\n"), "{plain}");
+    assert!(!plain.contains("AGE-SECRET-KEY-PQ-"), "{plain}");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
 async fn committed_kept_pq_key_is_preserved_after_restart() {
     use age::secrecy::ExposeSecret;
     let file = Arc::new(MemKeyFile::default());
