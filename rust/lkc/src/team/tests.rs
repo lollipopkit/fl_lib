@@ -1216,3 +1216,20 @@ async fn reencrypt_reads_only_apps_under_an_older_key() {
     assert_eq!(alice.teams.reencrypt(TEAM).await.unwrap(), Reencrypted::Migrated);
     assert_eq!(fake.requests(&format!("/v2/teams/{TEAM}/sync/serverbox")).len(), 1);
 }
+
+#[tokio::test]
+async fn team_space_seals_with_mlkem768x25519() {
+    let (state, _fake, alice, bob) = setup().await;
+    keyed(&state, &alice, &bob).await;
+    assert!(alice.key().recipient().starts_with("age1pq1"));
+
+    let space_a = alice.teams.space(TEAM, "serverbox").await.unwrap();
+    space_a.write("pq.bin", b"pq-body", Condition::Absent).await.unwrap();
+    {
+        let s = state.lock().unwrap();
+        let raw = &s.files["pq.bin"].1;
+        assert!(raw.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
+    }
+    let space_b = bob.teams.space(TEAM, "serverbox").await.unwrap();
+    assert_eq!(space_b.read("pq.bin").await.unwrap().unwrap().0, b"pq-body");
+}

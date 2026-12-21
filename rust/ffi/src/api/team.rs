@@ -14,6 +14,7 @@ use fl_lkc::sync::{Condition, Kind};
 use fl_lkc::team::identity::{AccountKey, AccountKeyFile};
 use fl_lkc::team::{self, InviteTerms, Reencrypted, TeamClient, TeamError, TeamLog, TeamSpace, Teams, Trust};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::api::lkc::{LkcAppended, LkcBatch, LkcSession, LkcSyncEvent, LkcSyncFile};
 use crate::frb_generated::{FLUTTER_RUST_BRIDGE_HANDLER, StreamSink};
@@ -161,6 +162,7 @@ pub struct LkcAccountKey(AccountKey);
 impl LkcAccountKey {
     #[frb(sync)]
     pub fn from_text(text: String) -> Result<LkcAccountKey, LkcTeamError> {
+        let text = Zeroizing::new(text);
         Ok(Self(AccountKey::from_text(&text).map_err(TeamError::from)?))
     }
 
@@ -310,11 +312,13 @@ impl LkcTeams {
     /// The account key opened with the LK Cloud key password; `None` before
     /// any device made one.
     pub async fn fetch_account_key(&self, passphrase: String) -> Result<Option<LkcAccountKey>, LkcTeamError> {
+        let passphrase = Zeroizing::new(passphrase);
         Ok(self.files.fetch(&passphrase).await?.map(|(k, _)| LkcAccountKey(k)))
     }
 
     /// The account key, made now if no device has, and published.
     pub async fn account_key(&self, passphrase: String) -> Result<LkcAccountKey, LkcTeamError> {
+        let passphrase = Zeroizing::new(passphrase);
         let key = self.files.load_or_create(&passphrase).await?;
         self.api().publish(&key).await?;
         Ok(LkcAccountKey(key))
@@ -323,6 +327,7 @@ impl LkcTeams {
     /// New account keys in place of these, written and published: a device
     /// lost trust. Then open them and [LkcTeamKeys::rewrap_teams].
     pub async fn rotate_account_key(&self, passphrase: String) -> Result<LkcAccountKey, LkcTeamError> {
+        let passphrase = Zeroizing::new(passphrase);
         let (old, etag) = self.files.fetch(&passphrase).await?.ok_or(TeamError::NotFound)?;
         let next = self.files.rotate(&old, &etag, &passphrase).await?;
         self.api().publish(&next).await?;
@@ -330,6 +335,7 @@ impl LkcTeams {
     }
 
     pub async fn change_key_passphrase(&self, old: String, new: String) -> Result<(), LkcTeamError> {
+        let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
         Ok(self.files.change_passphrase(&old, &new).await?)
     }
 

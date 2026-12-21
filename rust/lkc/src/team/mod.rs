@@ -38,7 +38,9 @@ pub use chain::{Chain, Chains};
 pub use trust::{Keeper, Trust};
 pub use verify::Keyring;
 
-const MAX_JSON: usize = 2 << 20;
+/// Enough for a full 20-epoch page of a 200-member team with PQ (`age1pq1...`)
+/// recipients (~8.4 MiB worst case) plus headroom.
+const MAX_JSON: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TeamError {

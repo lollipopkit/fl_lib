@@ -7,8 +7,9 @@
 //! names `v1`; a change of any of it is a `v2`.
 //!
 //! - An epoch's key `K` is 32 random bytes. What the team syncs is age,
-//!   sealed to the X25519 identity [`TeamKey::identity`] derives from it.
-//! - A wrap is `K` sealed (age) to a member's recipient.
+//!   sealed to the hybrid PQ (`mlkem768x25519`) identity [`TeamKey::identity`]
+//!   derives from it.
+//! - A wrap is `K` sealed (age) to a member's recipient (`age1pq1...`).
 //! - An attestation is a keyed blake3 under `K` of a member's recipient and
 //!   signing key: only one holding `K` can make one.
 //! - A commit MAC is a keyed blake3 under the previous epoch's `K` of the new
@@ -84,17 +85,17 @@ pub(crate) fn random32() -> Zeroizing<[u8; KEY_LEN]> {
     b
 }
 
-/// An age X25519 identity of 32 secret bytes.
-fn x25519_identity(secret: &[u8; KEY_LEN]) -> age::x25519::Identity {
-    const HRP: Hrp = Hrp::parse_unchecked("age-secret-key-");
+/// An age hybrid PQ (`mlkem768x25519`) identity of 32 secret bytes.
+fn pq_identity(secret: &[u8; KEY_LEN]) -> age::pq::Identity {
+    const HRP: Hrp = Hrp::parse_unchecked("age-secret-key-pq-");
     let upper = Zeroizing::new(bech32::encode_upper::<Bech32>(HRP, secret).expect("a valid HRP"));
-    age::x25519::Identity::from_str(&upper).expect("32 bytes are an identity")
+    age::pq::Identity::from_str(&upper).expect("32 bytes are a PQ identity")
 }
 
 /// [plain] sealed (binary age) to [recipients].
 pub(crate) fn seal_to(plain: &[u8], recipients: &[&dyn age::Recipient]) -> Result<Vec<u8>, CryptoError> {
     let encryptor = age::Encryptor::with_recipients(recipients.iter().copied()).map_err(|e| CryptoError::Malformed(e.to_string()))?;
-    let mut out = Vec::with_capacity(plain.len() + 256);
+    let mut out = Vec::with_capacity(plain.len() + 2048);
     let mut w = encryptor.wrap_output(&mut out).map_err(|e| CryptoError::Malformed(e.to_string()))?;
     w.write_all(plain).and_then(|_| w.finish()).map_err(|e| CryptoError::Malformed(e.to_string()))?;
     Ok(out)
@@ -114,10 +115,8 @@ pub(crate) fn open_with(sealed: &[u8], identities: &[&dyn age::Identity]) -> Res
     Ok(out)
 }
 
-// TODO: migrate team recipients from classic x25519 to age::pq once older clients are retired.
-#[allow(deprecated)]
-pub fn parse_recipient(r: &str) -> Result<age::x25519::Recipient, CryptoError> {
-    age::x25519::Recipient::from_str(r).map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
+pub fn parse_recipient(r: &str) -> Result<age::pq::Recipient, CryptoError> {
+    age::pq::Recipient::from_str(r).map_err(|e| CryptoError::Malformed(format!("recipient: {e}")))
 }
 
 /// An epoch's key.
@@ -150,8 +149,8 @@ impl TeamKey {
         blake3::derive_key(CTX_ID, self.0.as_ref())
     }
 
-    pub fn identity(&self) -> age::x25519::Identity {
-        x25519_identity(&Zeroizing::new(blake3::derive_key(CTX_IDENTITY, self.0.as_ref())))
+    pub fn identity(&self) -> age::pq::Identity {
+        pq_identity(&Zeroizing::new(blake3::derive_key(CTX_IDENTITY, self.0.as_ref())))
     }
 
     /// What the team's files and batches are sealed to.
@@ -176,7 +175,7 @@ impl TeamKey {
 
     /// [user_id]'s [recipient] and [signing_key] attested under this key.
     pub fn attest(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
-        let key = blake3::derive_key(CTX_ATTEST, self.0.as_ref());
+        let key = Zeroizing::new(blake3::derive_key(CTX_ATTEST, self.0.as_ref()));
         let mut m = Message::new(team, epoch);
         m.str(user_id).str(recipient).raw(signing_key);
         *blake3::keyed_hash(&key, &m.0).as_bytes()
@@ -189,7 +188,7 @@ impl TeamKey {
     /// The commit MAC of an epoch's [commit] message ([commit_message]),
     /// this the key of the epoch before.
     pub fn commit_mac(&self, commit: &[u8]) -> [u8; KEY_LEN] {
-        let key = blake3::derive_key(CTX_COMMIT_MAC, self.0.as_ref());
+        let key = Zeroizing::new(blake3::derive_key(CTX_COMMIT_MAC, self.0.as_ref()));
         *blake3::keyed_hash(&key, commit).as_bytes()
     }
 
@@ -387,8 +386,8 @@ impl InviteSecret {
         URL_SAFE_NO_PAD.encode(b.as_slice())
     }
 
-    pub fn identity(&self) -> age::x25519::Identity {
-        x25519_identity(&Zeroizing::new(blake3::derive_key(CTX_INVITE, self.secret.as_ref())))
+    pub fn identity(&self) -> age::pq::Identity {
+        pq_identity(&Zeroizing::new(blake3::derive_key(CTX_INVITE, self.secret.as_ref())))
     }
 
     pub fn recipient(&self) -> String {
@@ -401,13 +400,13 @@ pub fn signing_key(seed: &[u8; KEY_LEN]) -> SigningKey {
     SigningKey::from_bytes(seed)
 }
 
-/// [identity]'s text (`AGE-SECRET-KEY-1…`).
-pub fn identity_text(identity: &age::x25519::Identity) -> Zeroizing<String> {
+/// [identity]'s text (`AGE-SECRET-KEY-PQ-1…`).
+pub fn identity_text(identity: &age::pq::Identity) -> Zeroizing<String> {
     Zeroizing::new(identity.to_string().expose_secret().to_string())
 }
 
-pub fn parse_identity(text: &str) -> Result<age::x25519::Identity, CryptoError> {
-    age::x25519::Identity::from_str(text.trim()).map_err(|e| CryptoError::Malformed(format!("identity: {e}")))
+pub fn parse_identity(text: &str) -> Result<age::pq::Identity, CryptoError> {
+    age::pq::Identity::from_str(text.trim()).map_err(|e| CryptoError::Malformed(format!("identity: {e}")))
 }
 
 /// [plain] sealed with [passphrase] (age scrypt, `log2(N)` [work]).
@@ -435,25 +434,43 @@ mod tests {
         let k = TeamKey::from_bytes(&[1; 32]).unwrap();
         // Pinned: a change here is a format change (a `v2`).
         assert_eq!(hex(&k.id()), hex(&blake3::derive_key("lkc team v1 id", &[1; 32])));
-        assert!(k.recipient().starts_with("age1"));
+        assert!(k.recipient().starts_with("age1pq1"));
+        assert_eq!(k.recipient().len(), 1959);
         assert_eq!(k.recipient(), TeamKey::from_bytes(&[1; 32]).unwrap().recipient());
         assert_ne!(k.recipient(), TeamKey::from_bytes(&[2; 32]).unwrap().recipient());
+    }
+
+    #[test]
+    fn identity_and_recipient_parsing_requires_pq() {
+        let pq = age::pq::Identity::generate();
+        let pq_text = identity_text(&pq);
+        let pq_pub = pq.to_public().to_string();
+        assert_eq!(parse_identity(&pq_text).unwrap().to_public().to_string(), pq_pub);
+        assert_eq!(parse_recipient(&pq_pub).unwrap().to_string(), pq_pub);
+
+        // Classical X25519 and malformed / wrong-case PQ inputs must be rejected.
+        let classic_pub = bech32::encode::<Bech32>(Hrp::parse_unchecked("age"), &[0x11; 32]).unwrap();
+        let classic_sec = bech32::encode_upper::<Bech32>(Hrp::parse_unchecked("age-secret-key-"), &[0x11; 32]).unwrap();
+        assert!(parse_recipient(&classic_pub).is_err());
+        assert!(parse_identity(&classic_sec).is_err());
+        assert!(parse_identity("AGE-SECRET-KEY-PQ-bad").is_err());
+        assert!(parse_identity(&pq_text.to_lowercase()).is_err());
+        assert!(parse_recipient("age1pq1bad").is_err());
+        assert!(parse_recipient(&pq_pub.to_uppercase()).is_err());
     }
 
     #[test]
     fn seal_and_wrap_round_trip() {
         let k = TeamKey::generate();
         let sealed = k.seal(b"hello").unwrap();
-        assert!(sealed.starts_with(b"age-encryption.org/v1\n"));
+        assert!(sealed.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
         assert_eq!(&open_with(&sealed, &[&k.identity()]).unwrap()[..], b"hello");
 
-        #[allow(deprecated)]
-        let member = age::x25519::Identity::generate();
+        let member = age::pq::Identity::generate();
         let wrap = k.wrap(&member.to_public().to_string()).unwrap();
-        assert!(wrap.len() <= 1024);
+        assert!(wrap.len() <= 4096, "pq wrap len {}", wrap.len());
         assert_eq!(TeamKey::unwrap(&wrap, &[&member]).unwrap().id(), k.id());
-        #[allow(deprecated)]
-        let other = age::x25519::Identity::generate();
+        let other = age::pq::Identity::generate();
         assert!(TeamKey::unwrap(&wrap, &[&other]).is_err());
     }
 

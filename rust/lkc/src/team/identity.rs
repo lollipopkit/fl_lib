@@ -1,8 +1,8 @@
-//! The account's own key: an age X25519 identity, which every team's key is
-//! wrapped to, and an Ed25519 key, which signs what an admin's device makes
-//! of a team's. One per account for every app: in the sync space of app
-//! [`APP`] as [`FILE`], sealed with the person's LK Cloud key password (age
-//! scrypt), its public halves published on `/v2/keys`.
+//! The account's own key: an age hybrid PQ (`mlkem768x25519`) identity, which
+//! every team's key is wrapped to, and an Ed25519 key, which signs what an
+//! admin's device makes of a team's. One per account for every app: in the sync
+//! space of app [`APP`] as [`FILE`], sealed with the person's LK Cloud key
+//! password (age scrypt), its public halves published on `/v2/keys`.
 
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub struct AccountKey {
     /// The account it is of.
     user_id: String,
     /// The newest first.
-    identities: Vec<age::x25519::Identity>,
+    identities: Vec<age::pq::Identity>,
     signing: SigningKey,
     /// The public halves of the signing keys this one replaced, base64:
     /// what this account signed before is still its own.
@@ -52,7 +52,7 @@ pub struct AccountKey {
 struct Text {
     v: u32,
     user_id: String,
-    /// `AGE-SECRET-KEY-1…`, the newest first.
+    /// `AGE-SECRET-KEY-PQ-1…`, the newest first.
     age: Vec<String>,
     /// The Ed25519 seed, base64.
     signing: String,
@@ -64,10 +64,8 @@ struct Text {
 }
 
 impl AccountKey {
-    // TODO: migrate account key generation from x25519 to age::pq once older clients are retired.
-    #[allow(deprecated)]
     pub fn generate(user_id: &str) -> Self {
-        Self { user_id: user_id.to_string(), identities: vec![age::x25519::Identity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
+        Self { user_id: user_id.to_string(), identities: vec![age::pq::Identity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
     }
 
     pub fn user_id(&self) -> &str {
@@ -80,9 +78,9 @@ impl AccountKey {
             v: 1,
             user_id: self.user_id.clone(),
             age: self.identities.iter().map(|i| identity_text(i).to_string()).collect(),
-            signing: BASE64.encode(self.signing.to_bytes()),
+            signing: BASE64.encode(self.signing.as_bytes()),
             signed: self.signed.clone(),
-            previous: self.previous.as_ref().map(|k| BASE64.encode(k.to_bytes())),
+            previous: self.previous.as_ref().map(|k| BASE64.encode(k.as_bytes())),
         };
         Zeroizing::new(serde_json::to_string(&text).expect("plain JSON"))
     }
@@ -93,13 +91,13 @@ impl AccountKey {
             return Err(CryptoError::Malformed("account key: not version 1".into()));
         }
         let identities = t.age.iter().map(|i| parse_identity(i)).collect::<Result<Vec<_>, _>>()?;
-        let seed = Zeroizing::new(BASE64.decode(&t.signing).map_err(|_| CryptoError::Malformed("account key: signing".into()))?);
-        let seed: [u8; 32] = seed.as_slice().try_into().map_err(|_| CryptoError::Malformed("account key: signing".into()))?;
+        let seed_bytes = Zeroizing::new(BASE64.decode(&t.signing).map_err(|_| CryptoError::Malformed("account key: signing".into()))?);
+        let seed: Zeroizing<[u8; 32]> = Zeroizing::new(seed_bytes.as_slice().try_into().map_err(|_| CryptoError::Malformed("account key: signing".into()))?);
         let previous = match &t.previous {
             None => None,
             Some(p) => {
-                let p = Zeroizing::new(BASE64.decode(p).map_err(|_| CryptoError::Malformed("account key: previous".into()))?);
-                let p: [u8; 32] = p.as_slice().try_into().map_err(|_| CryptoError::Malformed("account key: previous".into()))?;
+                let p_bytes = Zeroizing::new(BASE64.decode(p).map_err(|_| CryptoError::Malformed("account key: previous".into()))?);
+                let p: Zeroizing<[u8; 32]> = Zeroizing::new(p_bytes.as_slice().try_into().map_err(|_| CryptoError::Malformed("account key: previous".into()))?);
                 Some(crypto::signing_key(&p))
             }
         };
@@ -156,9 +154,8 @@ impl AccountKey {
 
     /// New keys in place of these, the older identities kept to open wraps
     /// not yet rewrapped. The signing key is new too: the old may be known.
-    #[allow(deprecated)]
     pub fn rotated(&self) -> Self {
-        let mut identities = vec![age::x25519::Identity::generate()];
+        let mut identities = vec![age::pq::Identity::generate()];
         identities.extend(self.identities.iter().take(HISTORY).cloned());
         let signed = self.signing_history().collect();
         Self { user_id: self.user_id.clone(), identities, signing: crypto::signing_key(&crypto::random32()), signed, previous: Some(self.signing.clone()) }
@@ -277,6 +274,7 @@ mod tests {
     #[test]
     fn text_and_seal_round_trip() {
         let k = AccountKey::generate("u");
+        assert!(k.recipient().starts_with("age1pq1"));
         let back = AccountKey::from_text(&k.to_text()).unwrap();
         assert_eq!(back.recipient(), k.recipient());
         assert_eq!(back.signing_public(), k.signing_public());

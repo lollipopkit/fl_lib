@@ -212,7 +212,7 @@ pub struct Keyring {
     migrated_epoch: i64,
     keys: BTreeMap<i64, TeamKey>,
     /// [keys]' identities, the newest first: what [Keyring::open] tries.
-    identities: Vec<age::x25519::Identity>,
+    identities: Vec<age::pq::Identity>,
     /// Every epoch's record, checked: who may write under it.
     records: BTreeMap<i64, EpochRecord>,
     unkeyed: Vec<String>,
@@ -496,13 +496,14 @@ pub(super) fn invite_key(view: &InviteView, secret: &InviteSecret) -> Result<(i6
         return Err(bad("signed under a key other than the link's"));
     }
     let key_id = raw32(key_id, "key_id")?;
-    let recipient = secret.recipient();
+    let identity = secret.identity();
+    let recipient = identity.to_public().to_string();
     if view.recipient.as_deref() != Some(&recipient) {
         return Err(bad("not wrapped to this link"));
     }
     let message = crypto::invite_message(&team, view.epoch, &key_id, by, &recipient);
     crypto::verify(&secret.signer, &message, &unb64(signature, "signature")?, "an invite signature")?;
-    let k = TeamKey::unwrap(&unb64(wrap, "wrap")?, &[&secret.identity()])?;
+    let k = TeamKey::unwrap(&unb64(wrap, "wrap")?, &[&identity])?;
     if k.id() != key_id {
         return Err(bad("a key other than the signed one"));
     }
