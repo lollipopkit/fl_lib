@@ -126,9 +126,27 @@ final class _ThemeStorePageState extends State<ThemeStorePage> {
   }
 
   List<ThemeInstallation> _listInstalled() => switch (_kind) {
-    ThemeListingKind.theme => ThemePackages.listInstalled(),
+    ThemeListingKind.theme => _listInstalledThemes(),
     ThemeListingKind.icons => ThemeIconPacks.listInstalled(),
   };
+
+  List<ThemePackage> _listInstalledThemes() {
+    final activeId = _setting.appThemePackage.fetch();
+    final activeVariant = ThemePackages.variantOf(
+      _setting.appThemePreset.fetch(),
+    );
+    return [
+      for (final pkg in ThemePackages.listInstalled())
+        if (pkg.installationId == activeId &&
+            activeVariant != null &&
+            pkg.variant?.key != activeVariant &&
+            pkg.variants.any((v) => v.key == activeVariant))
+          ThemePackages.installed(pkg.installationId, variant: activeVariant) ??
+              pkg
+        else
+          pkg,
+    ];
+  }
 
   @override
   void dispose() {
@@ -304,7 +322,8 @@ extension on _ThemeStorePageState {
             if (rows.isEmpty)
               _buildEmpty()
             else ...[
-              for (final row in rows) _row(row),
+              for (final row in rows)
+                KeyedSubtree(key: ValueKey(row.key), child: _row(row)),
               _buildFooter(),
             ],
           ],
@@ -521,6 +540,22 @@ extension on _ThemeStorePageState {
 
   /// [tile], and under it the package's variants and the row's preview.
   Widget _withVariants(ThemeRow row, Widget tile, bool busy) {
+    final theme = row.installed;
+    final hasInlineVariants =
+        theme is ThemePackage && theme.variants.length > 1;
+    // The variant in use, or — for a package not in use — the one tapping the
+    // row applies. Validate against the installed variants so a removed or
+    // out-of-sync preset key falls back cleanly to the first variant.
+    final storedVariant = hasInlineVariants
+        ? (row.inUse
+              ? ThemePackages.variantOf(_setting.appThemePreset.fetch())
+              : theme.variant?.key)
+        : null;
+    final activeVariant = hasInlineVariants
+        ? (theme.variants.any((v) => v.key == storedVariant)
+              ? storedVariant!
+              : theme.variants.first.key)
+        : null;
     // A package of several themes: one chip each, and picking one applies it.
     // The variants are known once the package is on this device; before, the
     // row installs it and the first variant is what it applies.
@@ -543,23 +578,16 @@ extension on _ThemeStorePageState {
           ? Padding(
               key: const ValueKey(true),
               padding: const EdgeInsets.fromLTRB(13, 0, 13, 13),
-              child: _preview(row),
+              child: _preview(row, showVariants: !hasInlineVariants),
             )
           : const SizedBox(key: ValueKey(false), width: double.infinity),
     );
-    final theme = row.installed;
-    if (theme is! ThemePackage || theme.variants.isEmpty) {
+    if (!hasInlineVariants) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [tile, preview],
       ).cardx;
     }
-    // The variant in use, or — for a package not in use — the one tapping the
-    // row applies.
-    final active = row.inUse
-        ? ThemePackages.variantOf(_setting.appThemePreset.fetch()) ??
-              theme.variants.first.key
-        : theme.variant?.key ?? theme.variants.first.key;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -568,19 +596,22 @@ extension on _ThemeStorePageState {
           padding: const EdgeInsets.fromLTRB(13, 0, 13, 11),
           child: Align(
             alignment: Alignment.centerLeft,
-            child: SegmentedTabs<String>(
-              segments: [
-                for (final variant in theme.variants)
-                  SegmentedTab(value: variant.key, label: variant.name),
-              ],
-              selected: active,
-              onSelected: (key) {
-                if (busy) return;
-                _applyVariant(
-                  theme,
-                  theme.variants.firstWhere((v) => v.key == key),
-                );
-              },
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SegmentedTabs<String>(
+                segments: [
+                  for (final variant in theme.variants)
+                    SegmentedTab(value: variant.key, label: variant.name),
+                ],
+                selected: activeVariant!,
+                onSelected: (key) {
+                  if (busy) return;
+                  _applyVariant(
+                    theme,
+                    theme.variants.firstWhere((v) => v.key == key),
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -591,9 +622,9 @@ extension on _ThemeStorePageState {
 
   /// The open row's preview: the installed package, or one fetched for the
   /// purpose — checked against the listing's digest like any install.
-  Widget _preview(ThemeRow row) {
+  Widget _preview(ThemeRow row, {bool showVariants = true}) {
     if (row.installed case final installed?) {
-      return _previewOf(installed);
+      return _previewOf(installed, showVariants: showVariants);
     }
     final item = row.item!;
     // A release without a digest is refused by the install before anything
@@ -612,7 +643,11 @@ extension on _ThemeStorePageState {
       future: future,
       builder: (context, snapshot) {
         if (snapshot.data case final installed?) {
-          return _previewOf(installed, rootDirectory: root);
+          return _previewOf(
+            installed,
+            rootDirectory: root,
+            showVariants: showVariants,
+          );
         }
         if (snapshot.hasError) {
           return Padding(
@@ -636,14 +671,18 @@ extension on _ThemeStorePageState {
     );
   }
 
-  Widget _previewOf(ThemeInstallation installed, {String? rootDirectory}) =>
-      switch (installed) {
-        final ThemePackage theme => ThemeStorePreview(
-          theme: theme,
-          rootDirectory: rootDirectory,
-        ),
-        final ThemeIconPack pack => ThemeIconPackPreview(pack: pack),
-      };
+  Widget _previewOf(
+    ThemeInstallation installed, {
+    String? rootDirectory,
+    bool showVariants = true,
+  }) => switch (installed) {
+    final ThemePackage theme => ThemeStorePreview(
+      theme: theme,
+      rootDirectory: rootDirectory,
+      showVariants: showVariants,
+    ),
+    final ThemeIconPack pack => ThemeIconPackPreview(pack: pack),
+  };
 }
 
 // --- The bar's sort ---
