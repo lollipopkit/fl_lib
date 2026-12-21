@@ -109,12 +109,25 @@ abstract final class AppUpdate {
   }) async {
     // Both requests go out at once: the store lookup only says anything on
     // iOS, and must not add a round trip to the check on every other platform.
-    final releasesReq = myDio.get(
-      url,
-      options: Options(responseType: ResponseType.plain),
-    );
+    // Bound the releases fetch with a timeout + CancelToken because [myDio]
+    // configures no default timeout, so a stalled socket cannot wedge
+    // `AppUpdateIface.checking`.
+    final cancel = CancelToken();
+    final releasesReq = myDio
+        .get(
+          url,
+          options: Options(responseType: ResponseType.plain),
+          cancelToken: cancel,
+        )
+        .timeout(const Duration(seconds: 15));
     final storeReq = _fetchAppStoreBuild(storeUrl);
-    final resp = await releasesReq;
+    final Response<dynamic> resp;
+    try {
+      resp = await releasesReq;
+    } catch (_) {
+      cancel.cancel('GitHub releases fetch abandoned');
+      rethrow;
+    }
     fromGitHubReleasesStr(
       raw: resp.data.toString(),
       build: build,
