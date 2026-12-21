@@ -34,7 +34,13 @@ final class LkcLogSync {
   static const _debounce = Duration(milliseconds: 500);
 
   Future<SyncLogEngine>? _opening;
-  Future<void>? _activeRun;
+  final _activeRuns = <Future<void>>{};
+
+  Future<void> _drainActiveRuns() async {
+    while (_activeRuns.isNotEmpty) {
+      await Future.wait(_activeRuns.toList());
+    }
+  }
   Timer? _soon;
   var _generation = 0;
   var _resetting = false;
@@ -184,12 +190,12 @@ final class LkcLogSync {
         }
       }
     }();
-    final prev = _activeRun;
-    _activeRun = prev == null ? future : Future.wait([prev.catchError((Object _) {}), future]).then((_) {});
+    final tracked = future.catchError((Object _) {});
+    _activeRuns.add(tracked);
     try {
       await future;
     } finally {
-      if (identical(_activeRun, future)) _activeRun = null;
+      _activeRuns.remove(tracked);
     }
   }
 
@@ -243,12 +249,7 @@ final class LkcLogSync {
       _generation++;
       _soon?.cancel();
       running.value = false;
-      final active = _activeRun;
-      if (active != null) {
-        try {
-          await active;
-        } catch (_) {}
-      }
+      await _drainActiveRuns();
       _opening = null;
       tooNew.value = false;
       lastFailure.value = null;
@@ -276,12 +277,7 @@ final class LkcLogSync {
       _generation++;
       _soon?.cancel();
       running.value = false;
-      final active = _activeRun;
-      if (active != null) {
-        try {
-          await active;
-        } catch (_) {}
-      }
+      await _drainActiveRuns();
       final sync = await client.sync(app);
       final files = await sync.list();
       // Delete non-key files first and identity.age last so a mid-reset network

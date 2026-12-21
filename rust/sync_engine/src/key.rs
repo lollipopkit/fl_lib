@@ -404,10 +404,7 @@ impl KeyRing {
         }
         let parsed: Vec<SyncIdentity> = identities
             .iter()
-            .filter_map(|i| match SyncIdentity::parse(i) {
-                Ok(id) => Some(id),
-                Err(_) => None,
-            })
+            .filter_map(|i| SyncIdentity::parse(i).ok())
             .collect();
         if parsed.is_empty() {
             return Err(Error::Unreadable("no readable sync key kept here".into()));
@@ -567,16 +564,25 @@ impl SyncKey {
     /// with it, so the other devices read what it sealed; false when the file
     /// changed meanwhile.
     async fn take(&self, epoch: i64, remote: Vec<Zeroizing<String>>, version: String, pwd: &str) -> Result<bool> {
-        let (current, had_opened) = {
+        let (held, current, had_opened) = {
             let s = self.lock();
-            (s.identities.first().cloned(), s.opened.is_some())
+            (s.identities.clone(), s.identities.first().cloned(), s.opened.is_some())
         };
-        let remote_is_legacy = remote.first().is_some_and(|r| !r.starts_with("AGE-SECRET-KEY-PQ-"));
-        let current_is_pq = current.as_ref().is_some_and(|c| c.starts_with("AGE-SECRET-KEY-PQ-"));
+        let is_pq_key = |s: &str| s.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("AGE-SECRET-KEY-PQ-"));
+        let held_has_remote_key = remote.iter().any(|r| held.contains(r));
+        let remote_is_legacy = remote.first().is_some_and(|r| !is_pq_key(r));
+        let current_is_pq = current.as_ref().is_some_and(|c| is_pq_key(c));
+        let had_epoch = if !had_opened && !held_has_remote_key && remote_is_legacy && current_is_pq {
+            self.ring.secrets.epochs().await?.contains_key(&self.id())
+        } else {
+            false
+        };
         match current {
             // Never splice a freshly generated, never-committed PQ key into an
             // existing legacy X25519 key file: older clients reject PQ lines.
-            Some(ref current) if !had_opened && remote_is_legacy && current_is_pq => {
+            // Preserve identities committed before a restart (`had_epoch`) or
+            // synced from another device that already rotated off `remote`.
+            Some(ref current) if !had_opened && !had_epoch && !held_has_remote_key && remote_is_legacy && current_is_pq => {
                 self.use_identities(remote, true).await?;
                 self.opened_at(epoch, version, pwd).await?;
             }

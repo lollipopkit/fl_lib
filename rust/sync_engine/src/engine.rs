@@ -28,7 +28,7 @@ const BLOB_PREFIX: &str = "op-";
 
 /// A blob nothing names is removed this long after it was written: a batch
 /// being sent now may name it.
-const BLOB_GRACE_MS: i64 = 24 * 3600 * 1000;
+pub(crate) const BLOB_GRACE_MS: i64 = 24 * 3600 * 1000;
 
 /// 2: the stores beside the entities, the secrets, picked files, skills and
 /// benchmarks are records too. A build reading 1 only would compact them
@@ -44,9 +44,10 @@ pub(crate) enum Naming {
     /// By the op's stamp, keyed by the sync key: a snapshot carrying the same
     /// op names the batch's blob, so the sweep keeps what a batch names.
     Keyed,
-    /// By the stamp, its device first: only that device removes it, and it
-    /// has seen the op. Not by the key, which a merge with another device's
-    /// may replace while a segment written before still names the blob.
+    /// By the stamp, its device first, tagged by the active sealing key
+    /// (`op-<device>-<stamp>-<key>.age`): only that device removes it, and
+    /// rotating keys reseals unchanged large blobs under a new name without
+    /// overwriting older segments' blobs.
     ByDevice,
 }
 
@@ -161,7 +162,14 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
         let h = h.to_string();
         match self.naming {
             Naming::Keyed => format!("{BLOB_PREFIX}{}.age", self.seal.name_of(h.as_bytes())),
-            Naming::ByDevice => format!("{BLOB_PREFIX}{}-{}.age", &h[16..], &h[..16]),
+            // Keep originating device first for sweep ownership, and tag by the
+            // active sealing key so rotating keys reseals unchanged large blobs
+            // under a new name without overwriting older segments' blobs.
+            Naming::ByDevice => {
+                let tag = self.seal.name_of(b"blob-key");
+                let tag = tag.get(..16).unwrap_or(&tag);
+                format!("{BLOB_PREFIX}{}-{}-{tag}.age", &h[16..], &h[..16])
+            }
         }
     }
 
@@ -184,9 +192,9 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
     /// grace. A batch the snapshot covers may name one still: then its op
     /// lost to a later one of its record, which a device reading the batch
     /// reads after it, so the op is passed over ([resolve]). Best effort.
-    pub async fn sweep_blobs(&self, named: HashSet<String>) {
+    pub async fn sweep_blobs(&self, named: HashSet<String>, grace_ms: i64) {
         let swept = async {
-            let before = now_ms() - BLOB_GRACE_MS;
+            let before = now_ms() - grace_ms;
             for blob in self.blobs.blobs(self.sweep_prefix().await?).await? {
                 if named.contains(&blob.name) || blob.at.is_none_or(|at| at > before) {
                     continue;

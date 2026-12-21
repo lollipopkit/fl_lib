@@ -59,6 +59,7 @@ const CURSOR: &str = "cursor";
 const SENT: &str = "sent";
 const JOINED: &str = "joined";
 const ACCOUNT: &str = "account";
+const ROTATE_PENDING: &str = "rot_pending";
 /// Set by builds that dropped what they did not carry.
 /// TODO: remove once no install has the row.
 const PARTIAL: &str = "partial";
@@ -144,7 +145,11 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     pub async fn rotate<F: Future<Output = Result<()>> + Send>(&self, rekey: F) -> Result<()> {
         let run = self.core.run().await?;
         self.pull_in(&run).await?;
-        rekey.await?;
+        let pending = self.core.get_int(ROTATE_PENDING).await? != 0;
+        if !pending {
+            rekey.await?;
+            self.core.put(vec![(ROTATE_PENDING, Some("1".into()))]).await?;
+        }
         self.append_and_snapshot(&run).await
     }
 
@@ -331,15 +336,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             core.host.warn(format!("Sync snapshot at {cursor}: another is there already"));
             return Ok(SnapWritten::AlreadyCovered);
         }
+        core.put(vec![(ROTATE_PENDING, None)]).await?;
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, T, S>::blob_of(&op.d).map(str::to_string)).collect();
-        core.sweep_blobs(named).await;
+        core.sweep_blobs(named, engine::BLOB_GRACE_MS).await;
         Ok(SnapWritten::Written)
     }
 
     /// Forgets the log: the next sync reads it from its start and joins it
     /// again. For another account, or what is carried changing.
     pub async fn forget(host: &H) -> Result<()> {
-        host.set_state([LOG, CURSOR, SENT, JOINED, PARTIAL].iter().map(|k| (format!("{PREFIX}{k}"), None)).collect()).await?;
+        host.set_state([LOG, CURSOR, SENT, JOINED, PARTIAL, ROTATE_PENDING].iter().map(|k| (format!("{PREFIX}{k}"), None)).collect()).await?;
         host.forget_passed(PREFIX.to_string()).await
     }
 

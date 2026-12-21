@@ -849,6 +849,164 @@ async fn concurrent_first_key_adopts_legacy_remote_without_splicing_pq() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
+async fn committed_kept_pq_key_is_preserved_after_restart() {
+    use age::secrecy::ExposeSecret;
+    let file = Arc::new(MemKeyFile::default());
+    let legacy = age::x25519::Identity::generate();
+    let sealed_key = crate::key::seal_with_password(
+        format!("# Test sync key, epoch 0\n{}\n", legacy.to_string().expose_secret()).as_bytes(),
+        "pw",
+    )
+    .unwrap();
+    *file.file.lock().unwrap() = Some((sealed_key, "v1".into()));
+
+    // Simulate a device that previously committed a PQ key (`epochs` populated) and restarted.
+    let a = Device::new("pw");
+    let local_pq = age::pq::Identity::generate();
+    let pq_str = local_pq.to_string().expose_secret().to_string();
+    a.secrets.kept.lock().unwrap().insert("account".into(), pq_str.clone());
+    a.secrets.epochs.lock().unwrap().insert("account".into(), 0);
+    let ka = a.key(&file).await.unwrap();
+    let sealed_by_pq = age::Encryptor::with_recipients(std::iter::once(&local_pq.to_public() as &dyn age::Recipient))
+        .unwrap()
+        .wrap_output(Vec::new())
+        .and_then(|mut w| {
+            use std::io::Write;
+            w.write_all(b"old-pq-data")?;
+            w.finish()
+        })
+        .unwrap();
+    assert_eq!(ka.open(&sealed_by_pq).unwrap(), b"old-pq-data");
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    assert!(plain.contains(&pq_str), "{plain}");
+}
+
+#[tokio::test]
+async fn segment_rotate_retries_without_evicting_last_snapshot_key() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let a = Device::new("pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*a.host, "dav").await.unwrap();
+    let ka = a.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    a.host.edit("k", "1", Some(json!(1)));
+    sa.compact().await.unwrap();
+
+    // Block snapshot publication, then retry rotate 5 times: rekey must run only once.
+    a.host.lock().unread.insert(("k".into(), "1".into()));
+    let rekeys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..5 {
+        let rekeys = rekeys.clone();
+        let ka = ka.clone();
+        let err = sa
+            .rotate(async move {
+                rekeys.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ka.rotate().await
+            })
+            .await;
+        assert!(err.is_err());
+    }
+    assert_eq!(rekeys.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Once readable again, rotate finishes the snapshot under K1 and clears pending state.
+    a.host.lock().unread.clear();
+    let ka2 = ka.clone();
+    sa.rotate(async move { ka2.rotate().await }).await.unwrap();
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    // Initial key K0 plus single rotated key K1 = 2 lines besides comment.
+    assert_eq!(plain.lines().skip(1).count(), 2, "{plain}");
+
+    // A subsequent rotate advances normally to K2.
+    let ka3 = ka.clone();
+    sa.rotate(async move { ka3.rotate().await }).await.unwrap();
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    assert_eq!(plain.lines().skip(1).count(), 3, "{plain}");
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn synced_kept_pq_key_containing_legacy_remote_is_preserved_without_epoch() {
+    use age::secrecy::ExposeSecret;
+    let file = Arc::new(MemKeyFile::default());
+    let legacy = age::x25519::Identity::generate();
+    let legacy_str = legacy.to_string().expose_secret().to_string();
+    let sealed_key = crate::key::seal_with_password(
+        format!("# Test sync key, epoch 0\n{legacy_str}\n").as_bytes(),
+        "pw",
+    )
+    .unwrap();
+    *file.file.lock().unwrap() = Some((sealed_key, "v1".into()));
+
+    // Simulate a fresh install with synced keychain containing [pq_new, legacy_old] and no local epoch.
+    let a = Device::new("pw");
+    let local_pq = age::pq::Identity::generate();
+    let pq_str = local_pq.to_string().expose_secret().to_string();
+    a.secrets.kept.lock().unwrap().insert("account".into(), format!("{pq_str}\n{legacy_str}"));
+    a.key(&file).await.unwrap();
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    assert!(plain.contains(&pq_str), "{plain}");
+    assert!(plain.contains(&legacy_str), "{plain}");
+}
+
+#[tokio::test]
+async fn rotate_after_peer_rotation_still_rekeys() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let ka = a.key(&file).await.unwrap();
+    let kb = b.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    let sb = b.segments(&files, &file).await;
+    a.host.edit("k", "1", Some(json!(1)));
+    sa.compact().await.unwrap();
+
+    // Peer B rotates K0 -> K1; A calling rotate must still rotate K1 -> K2.
+    sb.rotate(async { kb.rotate().await }).await.unwrap();
+    sa.rotate(async { ka.rotate().await }).await.unwrap();
+    let (body, _) = file.file.lock().unwrap().clone().unwrap();
+    let plain = String::from_utf8(crate::key::open_with_password(&body, "pw").unwrap().unwrap()).unwrap();
+    assert_eq!(plain.lines().skip(1).count(), 3, "{plain}");
+}
+
+#[tokio::test]
+async fn segment_rotate_reseals_large_blobs_across_more_than_history_rotations() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let ka = a.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    let big = "z".repeat(120 << 10);
+    a.host.edit("font", "big", Some(json!(big)));
+    sa.compact().await.unwrap();
+    let initial_blob = files.names().into_iter().find(|n| n.starts_with("op-")).unwrap();
+
+    // Rotate 5 times (> HISTORY + 1 = 4) without modifying the large record.
+    for _ in 0..5 {
+        let ka = ka.clone();
+        sa.rotate(async move { ka.rotate().await }).await.unwrap();
+    }
+    assert!(files.names().contains(&initial_blob), "old blob stays preserved");
+
+    // Write a second segment, then remove seg-1 to match collect_in leaving the latest segment.
+    a.host.edit("k", "after", Some(json!(1)));
+    sa.compact().await.unwrap();
+    let seg1 = files.names().into_iter().find(|n| n.starts_with("seg-") && n.ends_with("-1.age")).unwrap();
+    files.delete_blob(seg1).await.unwrap();
+    // A joining device holding only the remote key file (K0 evicted) still reads the big record.
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert!(b.host.value("font", "big").as_ref().and_then(|v| v.as_str()) == Some(big.as_str()));
+}
+
+#[tokio::test]
 async fn another_password_syncs_nothing() {
     let file = Arc::new(MemKeyFile::default());
     let (a, b) = (Device::new("pw"), Device::new("other"));
