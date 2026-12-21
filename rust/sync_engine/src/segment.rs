@@ -4,7 +4,8 @@
 //! - `seg-<device>-<n>.age`: a batch of ops, n from 1 up, never written again.
 //! - `snap-<device>.age`: the device's state, and how far it had read each
 //!   device's segments (`covers`).
-//! - `op-<device>-<stamp>.age`: the record of a large op the device stamped.
+//! - `op-<device>-<stamp>-<key>.age`: the record of a large op the device
+//!   stamped, tagged with the active sealing key.
 //!
 //! A device reads each other device's segments after the last it read; one
 //! gone (removed once covered), or not there yet while later ones are, is read
@@ -36,6 +37,7 @@ const SENT: &str = "sent";
 const JOINED: &str = "joined";
 const SINCE: &str = "since";
 const SNAPPED: &str = "snapped";
+const ROTATE_KEY: &str = "rot_key";
 const COLLECTED: &str = "collected";
 
 /// Segments read or written after which this device writes its snapshot
@@ -68,6 +70,12 @@ fn snapshot_name(device: &str) -> String {
 
 fn is_device(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+enum SnapshotRead {
+    Applied,
+    Pending,
+    Unavailable,
 }
 
 /// A folder's files, by kind.
@@ -118,6 +126,10 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         self.core.too_new.subscribe()
     }
 
+    pub fn seal(&self) -> &Arc<S> {
+        &self.core.seal
+    }
+
     async fn mine(&self) -> Result<String> {
         Ok(format!("{:016x}", self.core.device().await?))
     }
@@ -132,7 +144,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let run = self.core.run().await?;
         self.core.begin_read();
         let listed = Listing::of(self.files.blobs(String::new()).await?);
-        let read = self.read(&run, &listed).await;
+        let read = self.read(&run, &listed).await.map(|_| ());
         let read = self.core.reading(&run, read).await;
         self.push(&run, &listed).await?;
         read?;
@@ -149,11 +161,44 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let run = self.core.run().await?;
         self.core.begin_read();
         let listed = Listing::of(self.files.blobs(String::new()).await?);
-        let read = self.read(&run, &listed).await;
+        let read = self.read(&run, &listed).await.map(|_| ());
         let read = self.core.reading(&run, read).await;
         self.push(&run, &listed).await?;
         read?;
         self.write_snapshot(&run).await?;
+        Ok(())
+    }
+
+    /// Replaces the sync key via [rekey] after reading remote segments, then
+    /// pushes pending local changes and writes a fresh snapshot under the new key.
+    /// Persists the committed post-rotation key tag after [rekey] succeeds so
+    /// retries after a failed push or snapshot write never repeat a committed key
+    /// change, while a failed [rekey] (even after a peer rotation) still retries.
+    pub async fn rotate<R: Future<Output = Result<()>> + Send>(&self, rekey: R) -> Result<()> {
+        let run = self.core.run().await?;
+        self.core.begin_read();
+        let listed = Listing::of(self.files.blobs(String::new()).await?);
+        let (read, complete) = match self.read(&run, &listed).await {
+            Ok(complete) => (Ok(()), complete),
+            Err(e) => (Err(e), false),
+        };
+        self.core.reading(&run, read).await?;
+        if !complete {
+            return Err(Error::Pending("remote segments pending before key rotation".into()));
+        }
+        self.core.seal.refresh().await?;
+        let current = self.core.seal.name_of(b"snap-key");
+        let already_rekeyed = self.core.get(ROTATE_KEY).await?.as_deref() == Some(current.as_str());
+        if !already_rekeyed {
+            rekey.await?;
+            let after = self.core.seal.name_of(b"snap-key");
+            self.core.put(vec![(ROTATE_KEY, Some(after))]).await?;
+        }
+        let fresh = Listing::of(self.files.blobs(String::new()).await?);
+        self.push(&run, &fresh).await?;
+        if !self.write_snapshot(&run).await? {
+            return Err(Error::Host("no snapshot written".into()));
+        }
         Ok(())
     }
 
@@ -167,7 +212,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         Ok(())
     }
 
-    async fn read(&self, run: &Run<'_>, listed: &Listing) -> Result<()> {
+    async fn read(&self, run: &Run<'_>, listed: &Listing) -> Result<bool> {
         let mine = self.mine().await?;
         let mut read: HashSet<String> = {
             let done = self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,47 +243,130 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
                 self.snapshots_read.lock().unwrap_or_else(|e| e.into_inner()).insert(next.clone(), listed.snapshots[&next]);
             }
         }
+        let mut unusable_snapshots: HashSet<(String, String)> = HashSet::new();
         for (device, ns) in &listed.segments {
             if *device == mine {
                 continue;
             }
             let mut n = self.cursor(device).await? + 1;
             while let Some(at) = ns.get(&n) {
-                if !self.read_segment(run, device, n, *at).await? {
+                if !self.read_segment(run, listed, device, &mine, n, *at, &mut unusable_snapshots).await? {
                     break;
                 }
-                n += 1;
+                // Re-read cursor so a snapshot fallback advances past covered segments.
+                n = self.cursor(device).await?.max(n) + 1;
             }
         }
-        Ok(())
+        for (device, ns) in &listed.segments {
+            if *device == mine {
+                continue;
+            }
+            let cursor = self.cursor(device).await?;
+            if ns.keys().any(|&n| n > cursor) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// Whether [device]'s snapshot was read (or is gone).
+    /// Whether [device]'s snapshot was applied (or is absent / unparseable).
+    /// Returns `false` if unreadable or waiting on a pending blob.
     async fn read_snapshot(&self, run: &Run<'_>, device: &str, mine: &str) -> Result<bool> {
+        Ok(matches!(self.read_snapshot_inner(run, device, mine, None).await?, SnapshotRead::Applied))
+    }
+
+    /// Tries [target]'s own snapshot first, then other devices' snapshots, to
+    /// recover past segment [min_cover] of [target]. Skips snapshots already
+    /// found unusable for [target] during this read pass.
+    async fn read_covering_snapshot(
+        &self,
+        run: &Run<'_>,
+        listed: &Listing,
+        target: &str,
+        mine: &str,
+        min_cover: i64,
+        unusable: &mut HashSet<(String, String)>,
+    ) -> Result<SnapshotRead> {
+        let mut candidates: Vec<&str> = Vec::with_capacity(listed.snapshots.len());
+        if listed.snapshots.contains_key(target) {
+            candidates.push(target);
+        }
+        for d in listed.snapshots.keys() {
+            if d != mine && d != target {
+                candidates.push(d);
+            }
+        }
+        let mut saw_pending = false;
+        for snap_dev in candidates {
+            let key = (snap_dev.to_string(), target.to_string());
+            if unusable.contains(&key) {
+                continue;
+            }
+            match self.read_snapshot_inner(run, snap_dev, mine, Some((target, min_cover))).await? {
+                SnapshotRead::Applied => return Ok(SnapshotRead::Applied),
+                SnapshotRead::Pending => saw_pending = true,
+                SnapshotRead::Unavailable => {
+                    unusable.insert(key);
+                }
+            }
+        }
+        Ok(if saw_pending { SnapshotRead::Pending } else { SnapshotRead::Unavailable })
+    }
+
+    async fn read_snapshot_inner(
+        &self,
+        run: &Run<'_>,
+        device: &str,
+        mine: &str,
+        cover_req: Option<(&str, i64)>,
+    ) -> Result<SnapshotRead> {
+        let absent_status = if cover_req.is_none() { SnapshotRead::Applied } else { SnapshotRead::Unavailable };
         let name = snapshot_name(device);
-        let Some(sealed) = self.files.get_blob(name.clone()).await? else { return Ok(true) };
+        let Some(sealed) = self.files.get_blob(name.clone()).await? else { return Ok(absent_status) };
         let plain = match self.core.open(&sealed).await {
             Ok(plain) => plain,
             Err(Error::Unreadable(e)) => {
-                // Read again next time, while the gap it would close is there.
+                // Retry next sync while the gap or segment it would cover remains.
                 self.core.host.warn(format!("Sync could not open {name}: {e}"));
-                return Ok(false);
+                return Ok(SnapshotRead::Unavailable);
             }
             Err(e) => return Err(e),
         };
-        let Some((ops, doc)) = self.core.parse(&plain, &name)? else { return Ok(true) };
+        let Some((ops, doc)) = self.core.parse(&plain, &name)? else { return Ok(absent_status) };
+        let covers = covers_of(&doc);
+        if let Some((target, min)) = cover_req
+            && covers.get(target).copied().unwrap_or(0) < min
+        {
+            return Ok(SnapshotRead::Unavailable);
+        }
         let mut state = Vec::new();
-        for (d, n) in covers_of(&doc) {
+        for (d, n) in covers {
             if d != mine && n > self.cursor(&d).await? {
                 state.push((format!("{PREFIX}{CURSOR}{d}"), Some(n.to_string())));
             }
         }
-        self.core.apply(run, Some(ops), state, false).await?;
-        Ok(true)
+        match self.core.apply(run, Some(ops), state, true).await {
+            Ok(()) => Ok(SnapshotRead::Applied),
+            Err(Error::Pending(what)) => {
+                self.core.host.warn(format!("Sync waits for {what} of {name}"));
+                Ok(SnapshotRead::Pending)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the read goes on past segment [n] of [device], written [at].
-    async fn read_segment(&self, run: &Run<'_>, device: &str, n: i64, at: Option<i64>) -> Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    async fn read_segment(
+        &self,
+        run: &Run<'_>,
+        listed: &Listing,
+        device: &str,
+        mine: &str,
+        n: i64,
+        at: Option<i64>,
+        unusable: &mut HashSet<(String, String)>,
+    ) -> Result<bool> {
         let name = segment_name(device, n);
         // Removed meanwhile: the next sync reads a snapshot covering it.
         let Some(sealed) = self.files.get_blob(name.clone()).await? else { return Ok(false) };
@@ -247,6 +375,14 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
             // Sealed to no key here; anything else (the network, the
             // password) stops the read, to be tried again.
             Err(Error::Unreadable(e)) => {
+                match self.read_covering_snapshot(run, listed, device, mine, n, unusable).await? {
+                    SnapshotRead::Applied => {
+                        self.core.host.warn(format!("Sync read covering snapshot past unreadable {name}: {e}"));
+                        return Ok(true);
+                    }
+                    SnapshotRead::Pending => return Ok(false),
+                    SnapshotRead::Unavailable => {}
+                }
                 if at.is_none_or(|at| now_ms() - at < UNREADABLE_MAX_MS) {
                     self.core.host.warn(format!("Sync waits for a key that opens {name}: {e}"));
                     return Ok(false);
@@ -259,16 +395,24 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let since = self.core.get_int(SINCE).await? + 1;
         let state = vec![(format!("{PREFIX}{CURSOR}{device}"), Some(n.to_string())), (format!("{PREFIX}{SINCE}"), Some(since.to_string()))];
         // A recent segment's blob may only not have arrived (iCloud brings
-        // files apart): read again next time, as one no key opens yet is.
-        // Unless its device's snapshot covers the segment: a blob is removed
-        // only once one does, its op replaced by a later one there.
+        // files apart), and an older segment's blob may have been swept after
+        // key rotation while a covering snapshot still holds the resealed copy.
         let recent = at.is_none_or(|at| now_ms() - at < UNREADABLE_MAX_MS);
-        match self.core.apply(run, ops.clone(), state.clone(), recent).await {
-            Err(Error::Pending(what)) if self.cover_of(device, device).await >= n => {
-                self.core.host.warn(format!("Sync passed over {what} of {name}: covered, removed"));
-                self.core.apply(run, ops, state, false).await.map(|_| true)
-            }
+        let fallback = if recent { None } else { Some((ops.clone(), state.clone())) };
+        match self.core.apply(run, ops, state, true).await {
             Err(Error::Pending(what)) => {
+                match self.read_covering_snapshot(run, listed, device, mine, n, unusable).await? {
+                    SnapshotRead::Applied => {
+                        self.core.host.warn(format!("Sync passed over {what} of {name}: covered, removed"));
+                        return Ok(true);
+                    }
+                    SnapshotRead::Pending => return Ok(false),
+                    SnapshotRead::Unavailable => {}
+                }
+                if let Some((ops, state)) = fallback {
+                    self.core.apply(run, ops, state, false).await?;
+                    return Ok(true);
+                }
                 self.core.host.warn(format!("Sync waits for {what} of {name}"));
                 Ok(false)
             }
@@ -320,11 +464,12 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
     }
 
     /// Writes this device's snapshot: what it holds, and how far it read.
-    async fn write_snapshot(&self, run: &Run<'_>) -> Result<()> {
+    /// Returns `false` if skipped because a local record could not be read.
+    async fn write_snapshot(&self, run: &Run<'_>) -> Result<bool> {
         let core = &self.core;
         let Some(ops) = core.snapshot_ops(run).await? else {
             core.host.warn("Sync snapshot left: a record could not be read".into());
-            return Ok(());
+            return Ok(false);
         };
         let mine = self.mine().await?;
         let mut covers = Map::new();
@@ -339,10 +484,17 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let mut extra = Map::new();
         extra.insert("covers".into(), Value::Object(covers));
         self.files.write(snapshot_name(&mine), core.seal.seal(&engine::encode(&ops, extra)?)?).await?;
-        core.put(vec![(SINCE, None), (SNAPPED, Some(own.to_string()))]).await?;
+        core.put(vec![
+            (SINCE, None),
+            (SNAPPED, Some(own.to_string())),
+            (ROTATE_KEY, None),
+        ])
+        .await?;
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, F, S>::blob_of(&op.d).map(str::to_string)).collect();
-        core.sweep_blobs(named).await;
-        Ok(())
+        // Keep older blobs for the segment retention window so older segments
+        // written before a key rotation stay readable.
+        core.sweep_blobs(named, SEGMENT_MAX_MS).await;
+        Ok(true)
     }
 
     /// Removes this device's segments the snapshots cover, all but the last

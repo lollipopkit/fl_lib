@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `bridge`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Log`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `eq`, `fmt`, `fmt`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SyncKeyHandle>>
 abstract class SyncKeyHandle implements RustOpaqueInterface {
@@ -18,6 +18,9 @@ abstract class SyncKeyHandle implements RustOpaqueInterface {
   Future<void> check({required bool force});
 
   String id();
+
+  /// Whether the active sealing identity uses hybrid PQ (`mlkem768x25519`).
+  bool? isPostQuantum();
 
   /// A name for [data] only holders of the key derive.
   String nameOf({required List<int> data});
@@ -33,6 +36,9 @@ abstract class SyncKeyHandle implements RustOpaqueInterface {
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<SyncKeys>>
 abstract class SyncKeys implements RustOpaqueInterface {
   Future<void> forget({required String id});
+
+  /// Known active key algorithm per remote id (`true` = hybrid PQ, `false` = legacy X25519).
+  Map<String, bool> keyAlgorithms();
 
   /// The key files the password here does not open.
   List<String> mismatch();
@@ -167,6 +173,10 @@ abstract class SyncSegmentEngine implements RustOpaqueInterface {
   );
 
   Future<void> reset();
+
+  /// Replaces [key] with a new hybrid PQ key, then pushes pending changes and
+  /// writes a snapshot under it.
+  Future<void> rotate({required SyncKeyHandle key});
 
   /// Reads what other devices wrote, then writes what this one has.
   Future<void> run();

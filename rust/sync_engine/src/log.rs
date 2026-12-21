@@ -59,6 +59,7 @@ const CURSOR: &str = "cursor";
 const SENT: &str = "sent";
 const JOINED: &str = "joined";
 const ACCOUNT: &str = "account";
+const ROTATE_KEY: &str = "rot_key";
 /// Set by builds that dropped what they did not carry.
 /// TODO: remove once no install has the row.
 const PARTIAL: &str = "partial";
@@ -107,6 +108,10 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         self.core.too_new.subscribe()
     }
 
+    pub fn seal(&self) -> &Arc<S> {
+        &self.core.seal
+    }
+
     /// Reads what other devices sent, then sends what this one has: sent even
     /// when the log cannot be read on (a batch of a newer build).
     pub async fn sync(&self) -> Result<()> {
@@ -138,14 +143,28 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     }
 
     /// Replaces the key ([rekey] makes the new one current and findable),
-    /// then writes a snapshot under it at once, so a device that has only the
-    /// new key has the state whole. Batches before it stay readable with the
-    /// old key until the server drops them.
+    /// then pushes pending local changes and writes a snapshot under it at
+    /// once, so a device that has only the new key has the state whole.
+    /// Batches before it stay readable with the old key until the server drops
+    /// them.
     pub async fn rotate<F: Future<Output = Result<()>> + Send>(&self, rekey: F) -> Result<()> {
         let run = self.core.run().await?;
         self.pull_in(&run).await?;
-        rekey.await?;
-        self.append_and_snapshot(&run).await
+        self.core.seal.refresh().await?;
+        let current = self.core.seal.name_of(b"snap-key");
+        let already_rekeyed = self.core.get(ROTATE_KEY).await?.as_deref() == Some(current.as_str());
+        if !already_rekeyed {
+            rekey.await?;
+            let after = self.core.seal.name_of(b"snap-key");
+            self.core.put(vec![(ROTATE_KEY, Some(after))]).await?;
+        }
+        // Discard any unanswered batch sealed under the previous key so pending
+        // records are re-sealed and pushed under the new key.
+        *self.unanswered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if !self.push(&run).await? {
+            self.append_and_snapshot(&run).await?;
+        }
+        Ok(())
     }
 
     /// Syncs local records and writes a fresh snapshot at the new head under
@@ -154,8 +173,10 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
     pub async fn compact(&self) -> Result<()> {
         let run = self.core.run().await?;
         self.pull_in(&run).await?;
-        self.push(&run).await?;
-        self.append_and_snapshot(&run).await
+        if !self.push(&run).await? {
+            self.append_and_snapshot(&run).await?;
+        }
+        Ok(())
     }
 
     /// Advances the log past any previous snapshot and lands a snapshot sealed
@@ -219,7 +240,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         values.into_iter().map(|(k, v)| (format!("{PREFIX}{k}"), v)).collect()
     }
 
-    async fn push(&self, run: &Run<'_>) -> Result<()> {
+    async fn push(&self, run: &Run<'_>) -> Result<bool> {
         let core = &self.core;
         let log = core.get(LOG).await?;
         // Joining a log (the first time, or one made anew): every record goes,
@@ -266,11 +287,12 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         if joining && complete {
             core.put(vec![(JOINED, core.get(LOG).await?)]).await?;
         }
+        let mut snapped = false;
         if compact {
             self.pull_in(run).await?;
-            self.write_snapshot(run).await?;
+            snapped = self.write_snapshot(run).await? == SnapWritten::Written;
         }
-        Ok(())
+        Ok(snapped)
     }
 
     /// Sends [batch]; whether a snapshot is due. A full log is compacted
@@ -331,15 +353,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             core.host.warn(format!("Sync snapshot at {cursor}: another is there already"));
             return Ok(SnapWritten::AlreadyCovered);
         }
+        core.put(vec![(ROTATE_KEY, None)]).await?;
         let named: HashSet<String> = ops.iter().filter_map(|op| Core::<H, T, S>::blob_of(&op.d).map(str::to_string)).collect();
-        core.sweep_blobs(named).await;
+        core.sweep_blobs(named, engine::BLOB_GRACE_MS).await;
         Ok(SnapWritten::Written)
     }
 
     /// Forgets the log: the next sync reads it from its start and joins it
     /// again. For another account, or what is carried changing.
     pub async fn forget(host: &H) -> Result<()> {
-        host.set_state([LOG, CURSOR, SENT, JOINED, PARTIAL].iter().map(|k| (format!("{PREFIX}{k}"), None)).collect()).await?;
+        host.set_state([LOG, CURSOR, SENT, JOINED, PARTIAL, ROTATE_KEY].iter().map(|k| (format!("{PREFIX}{k}"), None)).collect()).await?;
         host.forget_passed(PREFIX.to_string()).await
     }
 

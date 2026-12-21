@@ -36,6 +36,18 @@ abstract final class SyncKeyring {
   /// their remotes meanwhile.
   static final passwordMismatch = ValueNotifier<Set<String>>(const {});
 
+  /// Known key algorithm per remote id (`true` = hybrid PQ, `false` = legacy X25519).
+  static final keyAlgorithms = ValueNotifier<Map<String, bool>>(const {});
+
+  static void _syncState() {
+    final ring = _keys;
+    if (ring == null) return;
+    final now = ring.mismatch().toSet();
+    if (!setEquals(now, passwordMismatch.value)) passwordMismatch.value = now;
+    final algos = ring.keyAlgorithms();
+    if (!mapEquals(algos, keyAlgorithms.value)) keyAlgorithms.value = algos;
+  }
+
   static String? _label;
 
   /// [label] begins the key file's comment line (`ServerBox sync key`). Once,
@@ -50,8 +62,7 @@ abstract final class SyncKeyring {
     try {
       return await syncCall(run);
     } finally {
-      final now = _ring.mismatch().toSet();
-      if (!setEquals(now, passwordMismatch.value)) passwordMismatch.value = now;
+      _syncState();
     }
   }
 
@@ -66,15 +77,24 @@ abstract final class SyncKeyring {
 
   /// [id]'s remote is not synced here any more: read again next time.
   static void release(String id) {
-    // None opened yet: nothing to release.
-    _keys?.release(id: id);
-    passwordMismatch.value = {...passwordMismatch.value}..remove(id);
+    final ring = _keys;
+    if (ring == null) {
+      if (passwordMismatch.value.contains(id)) {
+        passwordMismatch.value = {...passwordMismatch.value}..remove(id);
+      }
+      if (keyAlgorithms.value.containsKey(id)) {
+        keyAlgorithms.value = {...keyAlgorithms.value}..remove(id);
+      }
+      return;
+    }
+    ring.release(id: id);
+    _syncState();
   }
 
   /// [id]'s remote is gone from this device: what it knew of its file goes.
   static Future<void> forget(String id) => _said(() => _ring.forget(id: id));
 
-  /// Removes [id] from this device's keyring and deletes its kept X25519
+  /// Removes [id] from this device's keyring and deletes its kept age
   /// identities from secure storage so the next sync generates a fresh key.
   static Future<void> wipe(String id) async {
     release(id);
@@ -100,15 +120,19 @@ abstract final class SyncKeyring {
 
   /// Whether [data] is sealed to a key; one sealed with a password otherwise,
   /// or not at all.
-  static bool sealedToKey(List<int> data) {
-    if (data.length < _keySealed.length) return false;
-    for (var i = 0; i < _keySealed.length; i++) {
-      if (data[i] != _keySealed[i]) return false;
+  static bool sealedToKey(List<int> data) =>
+      _startsWith(data, _keySealedPq) || _startsWith(data, _keySealedX25519);
+
+  static bool _startsWith(List<int> data, List<int> prefix) {
+    if (data.length < prefix.length) return false;
+    for (var i = 0; i < prefix.length; i++) {
+      if (data[i] != prefix[i]) return false;
     }
     return true;
   }
 
-  static final _keySealed = utf8.encode('age-encryption.org/v1\n-> X25519 ');
+  static final _keySealedX25519 = utf8.encode('age-encryption.org/v1\n-> X25519 ');
+  static final _keySealedPq = utf8.encode('age-encryption.org/v1\n-> mlkem768x25519 ');
 
   static Future<SyncReply> _file(SyncKeyFile file, String method, String args, Uint8List? bytes) => switch (method) {
     'keyFile.read' => syncReply(file.read, bytes: (r) => r?.body, json: (r) => r?.version),
@@ -171,5 +195,6 @@ abstract final class SyncKeyring {
     _keys = null;
     _label = null;
     passwordMismatch.value = const {};
+    keyAlgorithms.value = const {};
   }
 }

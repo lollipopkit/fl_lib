@@ -118,6 +118,12 @@ impl SyncKeys {
         self.0.mismatch().borrow().iter().cloned().collect()
     }
 
+    /// Known active key algorithm per remote id (`true` = hybrid PQ, `false` = legacy X25519).
+    #[frb(sync)]
+    pub fn key_algorithms(&self) -> std::collections::HashMap<String, bool> {
+        self.0.algorithms().borrow().iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
     #[frb(sync)]
     pub fn release(&self, id: String) {
         self.0.release(&id);
@@ -156,6 +162,12 @@ impl SyncKeyHandle {
     #[frb(sync)]
     pub fn id(&self) -> String {
         self.0.id()
+    }
+
+    /// Whether the active sealing identity uses hybrid PQ (`mlkem768x25519`).
+    #[frb(sync)]
+    pub fn is_post_quantum(&self) -> Option<bool> {
+        self.0.is_post_quantum()
     }
 
     /// [plain] sealed to the key: off Dart's isolate, as a whole backup is
@@ -236,8 +248,13 @@ impl SyncLogEngine {
 
     /// Replaces [key] with a new one, then writes a snapshot under it.
     pub async fn rotate(&self, key: &SyncKeyHandle) -> R<()> {
-        let key = key.0.clone();
-        Ok(on_log!(self, s => { let key = key.clone(); s.rotate(async move { key.rotate().await }).await })?)
+        Ok(on_log!(self, s => {
+            if !Arc::ptr_eq(&key.0, s.seal()) {
+                return Err(Error::Host("mismatched sync key handle".into()).into());
+            }
+            let key = key.0.clone();
+            s.rotate(async move { key.rotate().await }).await
+        })?)
     }
 
     /// Syncs local records and writes a fresh snapshot under the current key
@@ -284,6 +301,16 @@ impl SyncSegmentEngine {
     /// numbering gap after a remote reset is closed for joining devices.
     pub async fn compact(&self) -> R<()> {
         Ok(self.0.compact().await?)
+    }
+
+    /// Replaces [key] with a new hybrid PQ key, then pushes pending changes and
+    /// writes a snapshot under it.
+    pub async fn rotate(&self, key: &SyncKeyHandle) -> R<()> {
+        if !Arc::ptr_eq(&key.0, self.0.seal()) {
+            return Err(Error::Host("mismatched sync key handle".into()).into());
+        }
+        let key = key.0.clone();
+        Ok(self.0.rotate(async move { key.rotate().await }).await?)
     }
 
     pub async fn reset(&self) -> R<()> {

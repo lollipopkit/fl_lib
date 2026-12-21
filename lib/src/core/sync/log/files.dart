@@ -213,7 +213,13 @@ final class FileLogSync {
   static const _every = Duration(minutes: 5);
 
   Future<SyncSegmentEngine>? _opening;
-  Future<void>? _activeRun;
+  final _activeRuns = <Future<void>>{};
+
+  Future<void> _drainActiveRuns() async {
+    while (_activeRuns.isNotEmpty) {
+      await Future.wait(_activeRuns.toList());
+    }
+  }
 
   /// The store [_opening] is of.
   String? _openedFor;
@@ -318,7 +324,29 @@ final class FileLogSync {
   }
 
   /// Reads what other devices wrote, then writes what this one has.
-  Future<void> sync() => _run((e) => e.run());
+  Future<void> sync() => _run((e, _) => e.run());
+
+  /// Replaces [rs]'s sync key with a fresh hybrid PQ key, pushes pending
+  /// changes, and writes a snapshot under the new key.
+  Future<void> rotateKey(RemoteStorage<Object?> rs) async {
+    if (_resetting || !SqliteDb.isOpen) throw StateError('Sync unavailable for key rotation');
+    final store = _storeOf(rs, requireActive: true);
+    if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
+    final active = on() ? _storeOf(remote(), requireActive: true) : null;
+    if (active == null || store.id != active.id) {
+      throw StateError('Not the active store: ${rs.runtimeType}');
+    }
+    var rotated = false;
+    await _run((engine, runningStore) async {
+      if (runningStore.id != store.id) {
+        throw StateError('Not the active store: ${rs.runtimeType}');
+      }
+      final k = await _keyOfStore(runningStore);
+      await engine.rotate(key: k);
+      rotated = true;
+    }, rethrowError: true);
+    if (!rotated) throw StateError('Key rotation was aborted');
+  }
 
   /// Syncs and immediately writes this device's snapshot so any segment
   /// numbering gap left after a remote reset is closed for joining devices.
@@ -333,10 +361,13 @@ final class FileLogSync {
       await syncCall(engine.compact);
       return;
     }
-    await _run((e) => e.compact());
+    await _run((e, _) => e.compact());
   }
 
-  Future<void> _run(Future<void> Function(SyncSegmentEngine) action) async {
+  Future<void> _run(
+    Future<void> Function(SyncSegmentEngine, ({String id, SyncFiles files})) action, {
+    bool rethrowError = false,
+  }) async {
     if (_resetting || !SqliteDb.isOpen) return;
     var gen = _generation;
     final rs = on() ? remote() : null;
@@ -376,12 +407,13 @@ final class FileLogSync {
             Loggers.app.warning('File log sync: opening', e, s);
           }
         }
+        if (rethrowError) rethrow;
         return;
       }
       if (!isStillCurrent()) return;
       running.value = true;
       try {
-        await syncCall(() => action(engine));
+        await SyncKeyring.syncMismatch(() => action(engine, store));
         if (isStillCurrent()) {
           lastFailure.value = null;
           lastSyncAt.value = DateTime.now();
@@ -391,6 +423,7 @@ final class FileLogSync {
           lastFailure.value = e;
           if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
         }
+        if (rethrowError) rethrow;
       } finally {
         if (isStillCurrent()) {
           tooNew.value = engine.tooNew();
@@ -398,12 +431,12 @@ final class FileLogSync {
         }
       }
     }();
-    final prev = _activeRun;
-    _activeRun = prev == null ? future : Future.wait([prev.catchError((Object _) {}), future]).then((_) {});
+    final tracked = future.catchError((Object _) {});
+    _activeRuns.add(tracked);
     try {
       await future;
     } finally {
-      if (identical(_activeRun, future)) _activeRun = null;
+      _activeRuns.remove(tracked);
     }
   }
 
@@ -444,12 +477,7 @@ final class FileLogSync {
       _generation++;
       _soon?.cancel();
       running.value = false;
-      final active = _activeRun;
-      if (active != null) {
-        try {
-          await active;
-        } catch (_) {}
-      }
+      await _drainActiveRuns();
       final id = _openedFor ?? _storeOf(rs ?? (on() ? remote() : null))?.id;
       _opening = null;
       _openedFor = null;
@@ -478,12 +506,7 @@ final class FileLogSync {
         _generation++;
         _soon?.cancel();
         running.value = false;
-        final active = _activeRun;
-        if (active != null) {
-          try {
-            await active;
-          } catch (_) {}
-        }
+        await _drainActiveRuns();
       }
       final files = await store.files.list('');
       // Delete non-key files first and identity.age last so a mid-reset network
