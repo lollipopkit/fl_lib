@@ -222,11 +222,14 @@ final class LkcLogSync {
   /// written from now on is sealed to the new one.
   Future<void> rotateKey() async {
     if (!_wanted) throw StateError('LK Cloud sync is off');
-    if (_resetting || !SqliteDb.isOpen) return;
+    if (_resetting || !SqliteDb.isOpen) throw StateError('Sync unavailable for key rotation');
+    var rotated = false;
     await _run((engine) async {
       final k = await key();
       await engine.rotate(key: k);
+      rotated = true;
     }, rethrowError: true);
+    if (!rotated) throw StateError('Key rotation was aborted');
   }
 
   /// Off, signed out or in as someone else: opened again for the next.

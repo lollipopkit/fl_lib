@@ -329,20 +329,23 @@ final class FileLogSync {
   /// Replaces [rs]'s sync key with a fresh hybrid PQ key, pushes pending
   /// changes, and writes a snapshot under the new key.
   Future<void> rotateKey(RemoteStorage<Object?> rs) async {
-    if (_resetting || !SqliteDb.isOpen) return;
+    if (_resetting || !SqliteDb.isOpen) throw StateError('Sync unavailable for key rotation');
     final store = _storeOf(rs, requireActive: true);
     if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
     final active = on() ? _storeOf(remote(), requireActive: true) : null;
     if (active == null || store.id != active.id) {
       throw StateError('Not the active store: ${rs.runtimeType}');
     }
+    var rotated = false;
     await _run((engine, runningStore) async {
       if (runningStore.id != store.id) {
         throw StateError('Not the active store: ${rs.runtimeType}');
       }
       final k = await _keyOfStore(runningStore);
       await engine.rotate(key: k);
+      rotated = true;
     }, rethrowError: true);
+    if (!rotated) throw StateError('Key rotation was aborted');
   }
 
   /// Syncs and immediately writes this device's snapshot so any segment

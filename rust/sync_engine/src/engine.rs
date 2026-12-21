@@ -289,11 +289,13 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
             // Kept for the others: a snapshot written here carries them on,
             // as content, not a blob's name, so a key rotated here seals them
             // again.
+            // Resolve both passed and carried ops before writing anything so
+            // `wait_for_blobs` never leaves a partial apply behind on Pending.
             let passed = self.resolve(Self::newest(passed), wait_for_blobs).await?;
+            let ops = self.resolve(carried, wait_for_blobs).await?;
             if !passed.is_empty() {
                 self.host.pass(self.prefix.to_string(), passed).await?;
             }
-            let ops = self.resolve(carried, wait_for_blobs).await?;
             if !ops.is_empty() {
                 let unkept = self.host.apply(ops).await?;
                 if !unkept.is_empty() {

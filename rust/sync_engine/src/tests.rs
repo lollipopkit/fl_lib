@@ -1007,6 +1007,109 @@ async fn segment_rotate_reseals_large_blobs_across_more_than_history_rotations()
 }
 
 #[tokio::test]
+async fn segment_joining_reads_covering_snapshot_when_old_segment_key_retired() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let ka = a.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    let big = "q".repeat(120 << 10);
+    a.host.edit("font", "big", Some(json!(big)));
+    sa.compact().await.unwrap();
+
+    // Rotate 5 times (> HISTORY + 1 = 4) while keeping seg-1 intact on remote.
+    for _ in 0..5 {
+        let ka = ka.clone();
+        sa.rotate(async move { ka.rotate().await }).await.unwrap();
+    }
+    assert!(files.names().iter().any(|n| n.starts_with("seg-") && n.ends_with("-1.age")));
+
+    // Joining device recovers from the readable covering snapshot instead of stalling on seg-1.
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert!(b.host.value("font", "big").as_ref().and_then(|v| v.as_str()) == Some(big.as_str()));
+}
+
+#[tokio::test]
+async fn snapshot_fallback_waits_for_pending_snapshot_blob() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let sa = a.segments(&files, &file).await;
+    let big1 = "x".repeat(120 << 10);
+    a.host.edit("font", "f1", Some(json!(big1)));
+    sa.sync().await.unwrap();
+    let blob1 = files.names().into_iter().find(|n| n.starts_with("op-")).unwrap();
+
+    // Segment 2 replaces f1 and adds a second large record f2 covered by the new snapshot.
+    let big2 = "y".repeat(120 << 10);
+    a.host.edit("font", "f1", Some(json!("replaced")));
+    a.host.edit("font", "f2", Some(json!(big2)));
+    sa.compact().await.unwrap();
+    let blob2 = files.names().into_iter().find(|n| n.starts_with("op-") && *n != blob1).unwrap();
+
+    // Remove blob1 (triggers snapshot fallback on seg-1) and temporarily withhold blob2.
+    let blob2_bytes = files.get_blob(blob2.clone()).await.unwrap().unwrap();
+    files.delete_blob(blob1).await.unwrap();
+    files.delete_blob(blob2.clone()).await.unwrap();
+
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.value("font", "f1"), None);
+    assert_eq!(b.host.value("font", "f2"), None);
+
+    // Once blob2 arrives, the next sync imports f2 instead of having advanced past it.
+    files.put_blob(blob2, blob2_bytes).await.unwrap();
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.value("font", "f1"), Some(json!("replaced")));
+    assert!(b.host.value("font", "f2").as_ref().and_then(|v| v.as_str()) == Some(big2.as_str()));
+}
+
+#[tokio::test]
+async fn old_unreadable_segment_waits_for_pending_covering_snapshot() {
+    let (files, file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    for d in [&a, &b] {
+        SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    }
+    let ka = a.key(&file).await.unwrap();
+    let sa = a.segments(&files, &file).await;
+    let big = "m".repeat(120 << 10);
+    a.host.edit("font", "big", Some(json!(big)));
+    sa.compact().await.unwrap();
+    let seg1 = files.names().into_iter().find(|n| n.starts_with("seg-") && n.ends_with("-1.age")).unwrap();
+
+    // Rotate 5 times so seg-1 is unreadable under the remote key, and age seg-1 past 7 days.
+    for _ in 0..5 {
+        let ka = ka.clone();
+        sa.rotate(async move { ka.rotate().await }).await.unwrap();
+    }
+    let old = crate::now_ms() - 8 * 24 * 3600 * 1000;
+    files.files.lock().unwrap().get_mut(&seg1).unwrap().1 = old;
+
+    // Decode the current snapshot to find the exact blob it references and withhold it temporarily.
+    let snap_name = files.names().into_iter().find(|n| n.starts_with("snap-")).unwrap();
+    let snap_bytes = files.get_blob(snap_name).await.unwrap().unwrap();
+    let (ops, _) = crate::engine::parse(&ka.open(&snap_bytes).unwrap()).unwrap();
+    let latest_blob = ops.iter().find_map(|op| crate::engine::Core::<MemHost, MemFiles, SyncKey>::blob_of(&op.d).map(str::to_string)).unwrap();
+    let saved_blob = files.get_blob(latest_blob.clone()).await.unwrap().unwrap();
+    files.delete_blob(latest_blob.clone()).await.unwrap();
+
+    // Must wait rather than skipping the >7-day unreadable segment and losing the snapshot.
+    let sb = b.segments(&files, &file).await;
+    sb.sync().await.unwrap();
+    assert_eq!(b.host.value("font", "big"), None);
+
+    files.put_blob(latest_blob, saved_blob).await.unwrap();
+    sb.sync().await.unwrap();
+    assert!(b.host.value("font", "big").as_ref().and_then(|v| v.as_str()) == Some(big.as_str()));
+}
+
+#[tokio::test]
 async fn another_password_syncs_nothing() {
     let file = Arc::new(MemKeyFile::default());
     let (a, b) = (Device::new("pw"), Device::new("other"));
