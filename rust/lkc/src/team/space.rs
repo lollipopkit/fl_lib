@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 use super::crypto::{self, KEY_LEN};
 use super::teams::Teams;
 use super::trust::Keeper;
-use super::verify::{self, Keyring, raw32};
+use super::verify::{self, Keyring, raw_signing_key};
 use super::{TeamError, b64, canonical, unb64};
 use crate::session::Store;
 use crate::sync::{self, Appended, Batch, Condition, File, Kind, LogRead, Signed, Snapshot, SyncClient, WriteSig};
@@ -146,7 +146,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
     /// again, when the write may be newer than them (an epoch, a join, a key).
     async fn check_signed(&self, signed: Option<&Signed>, what: &str, epoch: Option<i64>, retry: bool, message_of: impl Fn(i64) -> Vec<u8>) -> Result<i64, TeamError> {
         let signed = signed.ok_or_else(|| TeamError::Untrusted(format!("{what}: not signed")))?;
-        let signing_key = raw32(&signed.signing_key, "signing_key")?;
+        let signing_key = raw_signing_key(&signed.signing_key, "signing_key")?;
         let signature = unb64(&signed.signature, "signature")?;
         let mut fresh = false;
         loop {
@@ -174,7 +174,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
 
     /// Whether [signer], under [signing_key], could write under [epoch] of
     /// [ring], by the key records read with it; and is trusted so.
-    async fn by_writer(&self, ring: &Keyring, epoch: i64, signer: &str, signing_key: &[u8; KEY_LEN]) -> Result<(), TeamError> {
+    async fn by_writer(&self, ring: &Keyring, epoch: i64, signer: &str, signing_key: &[u8]) -> Result<(), TeamError> {
         let record = ring.record(epoch).ok_or_else(|| TeamError::Untrusted(format!("of epoch {epoch}, not checked")))?;
         let mut users: Vec<String> = record.members.iter().map(|m| m.user_id.clone()).collect();
         users.extend(record.joins.iter().flat_map(|j| [j.user_id.clone(), j.signed_by.clone()]));

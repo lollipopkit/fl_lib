@@ -7,13 +7,21 @@
 use std::collections::BTreeMap;
 
 use super::chain::{Chain, Chains};
-use super::crypto::{self, InviteSecret, KEY_LEN, NO_KEY, TeamKey};
+use super::crypto::{self, InviteSecret, KEY_LEN, NO_KEY, SIGNING_KEY_LEN, TeamKey};
 use super::identity::AccountKey;
 use super::trust::{Seen, Trust};
 use super::{EpochRecord, InviteView, KeyState, Member, TeamError, WireWrap, b64, canonical, manages, team_bytes, unb64};
 
 pub(crate) fn raw32(s: &str, what: &str) -> Result<[u8; KEY_LEN], TeamError> {
     unb64(s, what)?.try_into().map_err(|_| TeamError::Invalid(format!("{what}: not 32 bytes")))
+}
+
+pub(crate) fn raw_signing_key(s: &str, what: &str) -> Result<Vec<u8>, TeamError> {
+    let b = unb64(s, what)?;
+    if b.len() != SIGNING_KEY_LEN {
+        return Err(TeamError::Invalid(format!("{what}: not {SIGNING_KEY_LEN} bytes")));
+    }
+    Ok(b)
 }
 
 fn untrusted(epoch: i64, what: &str) -> TeamError {
@@ -46,11 +54,11 @@ pub(crate) fn users_named(state: &KeyState, members: &[Member]) -> Vec<String> {
 /// had there: those managing the team in [prev] (its record's), and those one
 /// of them (or one so made) promoted during it (the promotion's), the
 /// promoter signing under a key their chain reaches from theirs.
-fn authorized<'a>(team: &[u8; 16], prev: &'a EpochRecord, chains: &Chains) -> Result<Vec<(&'a str, [u8; KEY_LEN])>, TeamError> {
+fn authorized<'a>(team: &[u8; 16], prev: &'a EpochRecord, chains: &Chains) -> Result<Vec<(&'a str, Vec<u8>)>, TeamError> {
     let key_id = raw32(&prev.key_id, "key_id")?;
     let mut authorized = Vec::new();
     for m in prev.members.iter().filter(|m| manages(&m.role)) {
-        authorized.push((m.user_id.as_str(), raw32(&m.signing_key, "signing_key")?));
+        authorized.push((m.user_id.as_str(), raw_signing_key(&m.signing_key, "signing_key")?));
     }
     loop {
         let before = authorized.len();
@@ -61,11 +69,11 @@ fn authorized<'a>(team: &[u8; 16], prev: &'a EpochRecord, chains: &Chains) -> Re
             let Some((_, bound)) = authorized.iter().find(|(u, _)| *u == r.signed_by) else { continue };
             // One that does not check confers nothing, and stops nobody.
             let checks = (|| {
-                let signer_key = raw32(&r.signer_key, "signer_key")?;
+                let signer_key = raw_signing_key(&r.signer_key, "signer_key")?;
                 if !chain_of(chains, &r.signed_by).follows(bound, &signer_key) {
                     return Err(untrusted(prev.epoch, "promoted under a key its promoter's chain does not reach"));
                 }
-                let named = raw32(&r.signing_key, "signing_key")?;
+                let named = raw_signing_key(&r.signing_key, "signing_key")?;
                 let message = crypto::role_message(team, prev.epoch, &key_id, &r.signed_by, &r.user_id, &r.role, &named);
                 crypto::verify(&signer_key, &message, &unb64(&r.signature, "signature")?, "a promotion signature")?;
                 Ok::<_, TeamError>(named)
@@ -82,7 +90,7 @@ fn authorized<'a>(team: &[u8; 16], prev: &'a EpochRecord, chains: &Chains) -> Re
 
 /// Whether [user_id], signing under [signing_key], may commit after [prev]:
 /// [authorized], their key reached from the bound one by signed rotations.
-fn may_commit_after(team: &[u8; 16], prev: &EpochRecord, user_id: &str, signing_key: &[u8; KEY_LEN], chains: &Chains) -> Result<bool, TeamError> {
+fn may_commit_after(team: &[u8; 16], prev: &EpochRecord, user_id: &str, signing_key: &[u8], chains: &Chains) -> Result<bool, TeamError> {
     let chain = chain_of(chains, user_id);
     Ok(authorized(team, prev, chains)?.iter().any(|(u, bound)| *u == user_id && chain.follows(bound, signing_key)))
 }
@@ -91,13 +99,13 @@ fn may_commit_after(team: &[u8; 16], prev: &EpochRecord, user_id: &str, signing_
 /// had in it: its members (the record's), and those who received its key
 /// after the commit (a join's): by a grant one of them signed, or by a
 /// keyed invite one of them made and their own grant.
-pub(crate) fn writers(team: &[u8; 16], record: &EpochRecord, chains: &Chains) -> Result<Vec<(String, [u8; KEY_LEN])>, TeamError> {
+pub(crate) fn writers(team: &[u8; 16], record: &EpochRecord, chains: &Chains) -> Result<Vec<(String, Vec<u8>)>, TeamError> {
     let key_id = raw32(&record.key_id, "key_id")?;
     let mut writers = Vec::new();
     for m in &record.members {
-        writers.push((m.user_id.clone(), raw32(&m.signing_key, "signing_key")?));
+        writers.push((m.user_id.clone(), raw_signing_key(&m.signing_key, "signing_key")?));
     }
-    let vouched = |writers: &[(String, [u8; KEY_LEN])], by: &str, key: &[u8; KEY_LEN]| {
+    let vouched = |writers: &[(String, Vec<u8>)], by: &str, key: &[u8]| {
         writers.iter().any(|(u, bound)| u == by && chain_of(chains, by).follows(bound, key))
     };
     loop {
@@ -108,14 +116,14 @@ pub(crate) fn writers(team: &[u8; 16], record: &EpochRecord, chains: &Chains) ->
             }
             // One that does not check admits nobody, and stops nobody.
             let checks = (|| {
-                let signing_key = raw32(&j.signing_key, "signing_key")?;
-                let signer_key = raw32(&j.signer_key, "signer_key")?;
+                let signing_key = raw_signing_key(&j.signing_key, "signing_key")?;
+                let signer_key = raw_signing_key(&j.signer_key, "signer_key")?;
                 let grant = crypto::grant_message(team, record.epoch, &key_id, &j.signed_by, &j.user_id, &j.recipient);
                 crypto::verify(&signer_key, &grant, &unb64(&j.signature, "signature")?, "a grant signature")?;
                 let ok = match (j.via.as_str(), &j.invite) {
                     ("grant", _) => j.signed_by != j.user_id && vouched(&writers, &j.signed_by, &signer_key),
                     ("invite", Some(inv)) => {
-                        let inviter = raw32(&inv.signer_key, "signer_key")?;
+                        let inviter = raw_signing_key(&inv.signer_key, "signer_key")?;
                         let message = crypto::invite_message(team, record.epoch, &key_id, &inv.signed_by, &inv.recipient);
                         crypto::verify(&inviter, &message, &unb64(&inv.signature, "signature")?, "an invite signature")?;
                         j.signed_by == j.user_id && signer_key == signing_key && vouched(&writers, &inv.signed_by, &inviter)
@@ -135,7 +143,7 @@ pub(crate) fn writers(team: &[u8; 16], record: &EpochRecord, chains: &Chains) ->
 }
 
 /// Whether [user_id], under [signing_key], may write under [record]'s epoch.
-pub(crate) fn may_write(team: &[u8; 16], record: &EpochRecord, user_id: &str, signing_key: &[u8; KEY_LEN], chains: &Chains) -> Result<bool, TeamError> {
+pub(crate) fn may_write(team: &[u8; 16], record: &EpochRecord, user_id: &str, signing_key: &[u8], chains: &Chains) -> Result<bool, TeamError> {
     let chain = chain_of(chains, user_id);
     Ok(writers(team, record, chains)?.iter().any(|(u, bound)| u == user_id && chain.follows(bound, signing_key)))
 }
@@ -145,7 +153,7 @@ pub(crate) fn commit_bytes(team: &[u8; 16], record: &EpochRecord) -> Result<Vec<
     let members = record
         .members
         .iter()
-        .map(|m| Ok(crypto::Committed { user_id: m.user_id.clone(), role: m.role.clone(), recipient: m.recipient.clone(), signing_key: raw32(&m.signing_key, "signing_key")? }))
+        .map(|m| Ok(crypto::Committed { user_id: m.user_id.clone(), role: m.role.clone(), recipient: m.recipient.clone(), signing_key: raw_signing_key(&m.signing_key, "signing_key")? }))
         .collect::<Result<Vec<_>, TeamError>>()?;
     Ok(crypto::commit_message(team, record.epoch, &raw32(&record.key_id, "key_id")?, &raw32(&record.prev_key_id, "prev_key_id")?, &record.committed_by, &members))
 }
@@ -158,7 +166,7 @@ pub(crate) fn commit_bytes(team: &[u8; 16], record: &EpochRecord) -> Result<Vec<
 fn check_record(team: &[u8; 16], team_id: &str, record: &EpochRecord, prev: Option<&EpochRecord>, chains: &Chains, trust: &mut Trust) -> Result<[u8; KEY_LEN], TeamError> {
     let key_id = raw32(&record.key_id, "key_id")?;
     let prev_id = raw32(&record.prev_key_id, "prev_key_id")?;
-    let signing_key = raw32(&record.signing_key, "signing_key")?;
+    let signing_key = raw_signing_key(&record.signing_key, "signing_key")?;
     if record.recovery {
         if prev_id != NO_KEY {
             return Err(untrusted(record.epoch, "a recovery following a key"));
@@ -200,7 +208,7 @@ fn check_record(team: &[u8; 16], team_id: &str, record: &EpochRecord, prev: Opti
     trust.check(&record.committed_by, chain_of(chains, &record.committed_by), &signing_key)?;
     crypto::verify(&signing_key, &commit_bytes(team, record)?, &unb64(&record.signature, "signature")?, "a commit signature")?;
     for m in &record.members {
-        trust.note(&m.user_id, chain_of(chains, &m.user_id), &raw32(&m.signing_key, "signing_key")?);
+        trust.note(&m.user_id, chain_of(chains, &m.user_id), &raw_signing_key(&m.signing_key, "signing_key")?);
     }
     Ok(key_id)
 }
@@ -245,7 +253,7 @@ fn checked_wrap(team: &[u8; 16], key: &AccountKey, (record, key_id): (&EpochReco
             if by != me && !member {
                 return Err(untrusted(w.epoch, "granted by one not of the team"));
             }
-            let signing_key = raw32(signing_key, "signing_key")?;
+            let signing_key = raw_signing_key(signing_key, "signing_key")?;
             if by != me {
                 trust.check(by, chain_of(chains, by), &signing_key)?;
             }
@@ -261,7 +269,7 @@ fn checked_wrap(team: &[u8; 16], key: &AccountKey, (record, key_id): (&EpochReco
 /// of [epoch].
 pub(crate) fn attested(k: &TeamKey, team: &[u8; 16], epoch: i64, m: &Member) -> bool {
     let (Some(r), Some(a), Some(sk)) = (&m.recipient, &m.attestation, &m.signing_key) else { return false };
-    let (Ok(a), Ok(sk)) = (unb64(a, "attestation"), raw32(sk, "signing_key")) else { return false };
+    let (Ok(a), Ok(sk)) = (unb64(a, "attestation"), raw_signing_key(sk, "signing_key")) else { return false };
     m.keyed && k.verify_attestation(team, epoch, &m.user_id, r, &sk, &a).is_ok()
 }
 
@@ -271,7 +279,7 @@ pub(crate) fn attested(k: &TeamKey, team: &[u8; 16], epoch: i64, m: &Member) -> 
 pub(crate) fn member_head(m: &Member, chains: &Chains, trust: &mut Trust) -> Result<bool, TeamError> {
     let (Some(recipient), Some(signing_key)) = (&m.recipient, &m.signing_key) else { return Ok(false) };
     let chain = chain_of(chains, &m.user_id);
-    let signing_key = raw32(signing_key, "signing_key")?;
+    let signing_key = raw_signing_key(signing_key, "signing_key")?;
     let is_head = chain.head().is_some_and(|h| &h.recipient == recipient && h.signing_key == signing_key);
     trust.check(&m.user_id, chain, &signing_key)?;
     Ok(is_head)
@@ -379,7 +387,7 @@ impl Keyring {
             }
         }
         let (key_id, record) = ids[&state.epoch];
-        let may_commit = may_commit_after(&team, record, me, &key.signing_raw(), chains)?;
+        let may_commit = may_commit_after(&team, record, me, key.signing_raw(), chains)?;
         trust.see(&canonical, Seen { epoch: state.epoch, key_id: b64(&key_id) });
         let recipient = key.recipient();
         let stale_own = state.wraps.iter().any(|w| keys.contains_key(&w.epoch) && w.recipient != recipient);
@@ -492,7 +500,8 @@ pub(super) fn invite_key(view: &InviteView, secret: &InviteSecret) -> Result<(i6
     let (Some(wrap), Some(by), Some(signing_key), Some(signature), Some(key_id)) = (&view.wrap, &view.signed_by, &view.signing_key, &view.signature, &view.key_id) else {
         return Err(bad("not signed"));
     };
-    if raw32(signing_key, "signing_key")? != secret.signer {
+    let signing_key = raw_signing_key(signing_key, "signing_key")?;
+    if crypto::signer_id(&signing_key) != secret.signer {
         return Err(bad("signed under a key other than the link's"));
     }
     let key_id = raw32(key_id, "key_id")?;
@@ -502,7 +511,7 @@ pub(super) fn invite_key(view: &InviteView, secret: &InviteSecret) -> Result<(i6
         return Err(bad("not wrapped to this link"));
     }
     let message = crypto::invite_message(&team, view.epoch, &key_id, by, &recipient);
-    crypto::verify(&secret.signer, &message, &unb64(signature, "signature")?, "an invite signature")?;
+    crypto::verify(&signing_key, &message, &unb64(signature, "signature")?, "an invite signature")?;
     let k = TeamKey::unwrap(&unb64(wrap, "wrap")?, &[&identity])?;
     if k.id() != key_id {
         return Err(bad("a key other than the signed one"));

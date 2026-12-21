@@ -43,12 +43,13 @@ pub const MAX_BYTES: u64 = 256 << 20;
 /// What a download is read up to, held in memory: a snapshot is held to no
 /// file's limit, but a phone holds no more than this of it.
 const MAX_READ: u64 = MAX_BYTES;
-/// What a JSON answer may be.
-const MAX_JSON: usize = 1 << 20;
-/// What a page of the log may be: homebase fills one while the batches
-/// before the last come to under 1 MiB, so up to 1 MiB plus a batch, as
-/// base64 (4/3) in JSON (up to 1000 batches' fields).
-const MAX_LOG_PAGE: usize = 3 << 20;
+/// What a JSON answer may be: covers team file/version lists where every
+/// signed entry carries an ML-DSA-65 public key and signature (~7.2 KiB each).
+const MAX_JSON: usize = 16 << 20;
+/// What a page of the log may be: homebase fills one up to 1 MiB of raw batch
+/// bodies (up to 1000 batches), plus base64 expansion and ML-DSA-65 signing
+/// metadata (~7.2 KiB per signed batch, ~8.6 MiB worst case) with headroom.
+const MAX_LOG_PAGE: usize = 16 << 20;
 /// The largest log batch homebase takes.
 pub const BATCH_MAX: usize = 256 << 10;
 /// The longest `Retry-After` a `503` is waited out for, once.

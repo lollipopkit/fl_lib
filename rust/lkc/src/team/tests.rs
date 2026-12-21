@@ -97,6 +97,12 @@ fn raw(s: &str) -> [u8; 32] {
     unb64(s, "test").unwrap().try_into().unwrap()
 }
 
+fn raw_sk(s: &str) -> Vec<u8> {
+    let b = unb64(s, "test").unwrap();
+    assert_eq!(b.len(), crypto::SIGNING_KEY_LEN);
+    b
+}
+
 fn member_list(s: &State) -> Value {
     Value::Array(
         s.members
@@ -216,7 +222,7 @@ fn handle(st: &Mutex<State>, r: &Request) -> Response {
                 .members
                 .iter()
                 .filter(|(_, m)| m.approved)
-                .map(|(u, m)| Committed { user_id: u.clone(), role: m.role.clone(), recipient: s.keys[u].0.clone(), signing_key: raw(&s.keys[u].1) })
+                .map(|(u, m)| Committed { user_id: u.clone(), role: m.role.clone(), recipient: s.keys[u].0.clone(), signing_key: raw_sk(&s.keys[u].1) })
                 .collect();
             let wraps = body["wraps"].as_array().unwrap();
             if wraps.len() != members.len() {
@@ -501,21 +507,22 @@ fn put_key(s: &mut State, user: &str, body: &Value) -> Result<(), Response> {
     if seq != records.len() as i64 + 1 {
         return Err(Response::json(409, json!({ "code": 4, "reason": "user_key_seq" })));
     }
-    let tail = s.keys.get(user).map_or(NO_KEY, |k| raw(&k.1));
+    let tail = s.keys.get(user).map(|k| raw_sk(&k.1));
     let recipient = body["recipient"].as_str().unwrap().to_string();
     let signing_key = body["signing_key"].as_str().unwrap().to_string();
-    let message = crypto::user_key_message(user, seq, &recipient, &raw(&signing_key), &tail);
-    let check = |key: &[u8; 32], sig: &str| crypto::verify(key, &message, &unb64(sig, "t").unwrap(), "t").is_ok();
-    if !check(&raw(&signing_key), body["self_signature"].as_str().unwrap()) {
+    let signing_key_bytes = raw_sk(&signing_key);
+    let message = crypto::user_key_message(user, seq, &recipient, &signing_key_bytes, tail.as_deref());
+    let check = |key: &[u8], sig: &str| crypto::verify(key, &message, &unb64(sig, "t").unwrap(), "t").is_ok();
+    if !check(&signing_key_bytes, body["self_signature"].as_str().unwrap()) {
         return Err(refuse("user_key_signature"));
     }
     let prev_signature = body["prev_signature"].as_str();
-    if prev_signature.is_some_and(|sig| !check(&tail, sig)) {
+    if prev_signature.is_some_and(|sig| tail.as_deref().is_none_or(|t| !check(t, sig))) {
         return Err(refuse("user_key_signature"));
     }
     records.push(json!({
         "seq": seq, "recipient": recipient, "signing_key": signing_key,
-        "prev_signing_key": (tail != NO_KEY).then(|| b64(&tail)), "self_signature": body["self_signature"],
+        "prev_signing_key": tail.as_deref().map(b64), "self_signature": body["self_signature"],
         "prev_signature": prev_signature, "reset": prev_signature.is_none(), "legacy": false, "created_at": "2026-01-01T00:00:00Z",
     }));
     s.keys.insert(user.to_string(), (recipient, signing_key));
@@ -532,7 +539,7 @@ fn promote(s: &mut State, team: &[u8; 16], by: &str, target: &str, role: &str, b
         return Err(refuse("team_signature"));
     }
     let key_id = raw(body["key_id"].as_str().unwrap());
-    let message = crypto::role_message(team, epoch, &key_id, by, target, role, &raw(&s.keys[target].1));
+    let message = crypto::role_message(team, epoch, &key_id, by, target, role, &raw_sk(&s.keys[target].1));
     if !verify_as(s, by, &message, body["signature"].as_str().unwrap()) {
         return Err(refuse("team_signature"));
     }
@@ -572,11 +579,11 @@ impl Person {
     }
 
     fn fingerprint(&self) -> String {
-        crypto::fingerprint(self.key().user_id(), &self.key().recipient(), &self.key().signing_raw())
+        crypto::fingerprint(self.key().user_id(), &self.key().recipient(), self.key().signing_raw())
     }
 
     fn committed(&self, role: &str) -> Committed {
-        Committed { user_id: self.key().user_id().into(), role: role.into(), recipient: self.key().recipient(), signing_key: self.key().signing_raw() }
+        Committed { user_id: self.key().user_id().into(), role: role.into(), recipient: self.key().recipient(), signing_key: self.key().signing_raw().to_vec() }
     }
 }
 
@@ -610,7 +617,7 @@ async fn the_first_key_needs_each_member_confirmed() {
     let err = alice.teams.commit_first(TEAM, &[]).await.unwrap_err();
     assert_eq!(err, TeamError::Unconfirmed(vec!["bob".into()]));
     // A fingerprint of other keys confirms nothing.
-    let other = crypto::fingerprint("bob", &bob.key().recipient(), &[9; 32]);
+    let other = crypto::fingerprint("bob", &bob.key().recipient(), &[9; crypto::SIGNING_KEY_LEN]);
     assert!(matches!(alice.teams.commit_first(TEAM, &[other]).await, Err(TeamError::Unconfirmed(_))));
     assert_eq!(alice.teams.commit_first(TEAM, &[bob.fingerprint()]).await.unwrap(), 1);
     assert_eq!(bob.teams.keyring(TEAM).await.unwrap().epoch(), 1);
@@ -635,7 +642,7 @@ async fn members_join_by_invite_and_grant() {
     // A link naming another inviter's key, or another secret, opens nothing.
     let eve = person(&fake, "eve").await;
     let link2 = alice.teams.create_invite(TEAM, &terms(), true).await.unwrap();
-    let forged = InviteSecret::generate([7; 32]).fragment();
+    let forged = InviteSecret::generate(&[7; crypto::SIGNING_KEY_LEN]).fragment();
     assert!(matches!(eve.teams.join(&link2.made.token, Some(&forged)).await, Err(TeamError::Untrusted(_))));
     let wrong_signer = InviteSecret::generate(eve.key().signing_raw()).fragment();
     assert!(matches!(eve.teams.join(&link2.made.token, Some(&wrong_signer)).await, Err(TeamError::Untrusted(_))));
@@ -724,7 +731,7 @@ async fn forged_key_material_is_refused() {
     // pinned, so the person is asked.
     let mallory = AccountKey::generate("alice");
     let mut swapped_members = members.clone();
-    swapped_members[0].signing_key = mallory.signing_raw();
+    swapped_members[0].signing_key = mallory.signing_raw().to_vec();
     state.lock().unwrap().epochs.insert(1, record(1, key_id, NO_KEY, "alice", &mallory, &swapped_members, None));
     assert!(matches!(bob.teams.keyring(TEAM).await, Err(TeamError::SigningKeyChanged { .. })));
 
@@ -976,7 +983,7 @@ async fn a_promotion_by_one_not_authorized_confers_nothing() {
     let carol = carol_joined(&state, &fake, &alice, &bob).await;
     let eve = person(&fake, "eve").await;
     let key_id = raw(state.lock().unwrap().epochs[&1]["key_id"].as_str().unwrap());
-    let message = crypto::role_message(&team_bytes(TEAM).unwrap(), 1, &key_id, "eve", "carol", "admin", &carol.key().signing_raw());
+    let message = crypto::role_message(&team_bytes(TEAM).unwrap(), 1, &key_id, "eve", "carol", "admin", carol.key().signing_raw());
     let grant = json!({
         "user_id": "carol", "role": "admin", "signing_key": carol.key().signing_public(), "signed_by": "eve",
         "signer_key": eve.key().signing_public(), "signature": b64(&crypto::sign(eve.key().signing(), &message)),
@@ -1068,7 +1075,7 @@ async fn a_promotion_holds_the_key_it_named() {
     dave.teams.join(&link.made.token, link.secret.as_deref()).await.unwrap();
     let key_id = raw(state.lock().unwrap().epochs[&1]["key_id"].as_str().unwrap());
     let other = AccountKey::generate("carol");
-    let message = crypto::role_message(&team_bytes(TEAM).unwrap(), 1, &key_id, "carol", "dave", "admin", &dave.key().signing_raw());
+    let message = crypto::role_message(&team_bytes(TEAM).unwrap(), 1, &key_id, "carol", "dave", "admin", dave.key().signing_raw());
     let grant = json!({
         "user_id": "dave", "role": "admin", "signing_key": dave.key().signing_public(), "signed_by": "carol",
         "signer_key": other.signing_public(), "signature": b64(&crypto::sign(other.signing(), &message)),
@@ -1190,8 +1197,8 @@ async fn a_member_is_first_met_in_a_signed_record() {
     {
         let mut s = state.lock().unwrap();
         let seq = s.records["bob"].len() as i64 + 1;
-        let tail = raw(&s.keys["bob"].1);
-        let message = crypto::user_key_message("bob", seq, &mallory.recipient(), &mallory.signing_raw(), &tail);
+        let tail = raw_sk(&s.keys["bob"].1);
+        let message = crypto::user_key_message("bob", seq, &mallory.recipient(), mallory.signing_raw(), Some(&tail));
         let record = json!({
             "seq": seq, "recipient": mallory.recipient(), "signing_key": mallory.signing_public(), "prev_signing_key": b64(&tail),
             "self_signature": b64(&crypto::sign(mallory.signing(), &message)), "prev_signature": null, "reset": true, "legacy": false,
@@ -1222,6 +1229,7 @@ async fn team_space_seals_with_mlkem768x25519() {
     let (state, _fake, alice, bob) = setup().await;
     keyed(&state, &alice, &bob).await;
     assert!(alice.key().recipient().starts_with("age1pq1"));
+    assert_eq!(alice.key().signing_raw().len(), crypto::SIGNING_KEY_LEN);
 
     let space_a = alice.teams.space(TEAM, "serverbox").await.unwrap();
     space_a.write("pq.bin", b"pq-body", Condition::Absent).await.unwrap();
@@ -1229,6 +1237,8 @@ async fn team_space_seals_with_mlkem768x25519() {
         let s = state.lock().unwrap();
         let raw = &s.files["pq.bin"].1;
         assert!(raw.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
+        let sig = unb64(s.files["pq.bin"].3["signature"].as_str().unwrap(), "sig").unwrap();
+        assert_eq!(sig.len(), crypto::SIGNATURE_LEN);
     }
     let space_b = bob.teams.space(TEAM, "serverbox").await.unwrap();
     assert_eq!(space_b.read("pq.bin").await.unwrap().unwrap().0, b"pq-body");

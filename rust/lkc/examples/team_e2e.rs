@@ -166,7 +166,7 @@ async fn roles(teams: &Arc<Teams<Memory, Forget>>, team: &str, passphrase: Strin
         let key = AccountKeyFile::new(session.clone(), &other).load_or_create(&passphrase).await.expect("its account key");
         let api = TeamClient::new(session.clone());
         api.publish(&key).await.expect("publish it");
-        let fingerprint = fl_lkc::team::crypto::fingerprint(&other, &key.recipient(), &key.signing_raw());
+        let fingerprint = fl_lkc::team::crypto::fingerprint(&other, &key.recipient(), key.signing_raw());
         let them = Arc::new(Teams::new(api, key, Trust::default(), Forget));
 
         let terms = InviteTerms { uses: 1, days: 1 };
@@ -185,7 +185,7 @@ async fn roles(teams: &Arc<Teams<Memory, Forget>>, team: &str, passphrase: Strin
         println!("promoted, rotated to epoch {epoch}, checked by the first account");
 
         let first = teams.key();
-        let mine = fl_lkc::team::crypto::fingerprint(first.user_id(), &first.recipient(), &first.signing_raw());
+        let mine = fl_lkc::team::crypto::fingerprint(first.user_id(), &first.recipient(), first.signing_raw());
         teams.transfer(team, &other, &fingerprint).await.expect("hand the team over");
         them.transfer(team, first.user_id(), &mine).await.expect("hand it back");
         println!("handed over and back");

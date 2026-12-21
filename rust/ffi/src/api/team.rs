@@ -179,7 +179,7 @@ impl LkcAccountKey {
     /// What this account's members compare ([LkcMember::fingerprint]).
     #[frb(sync)]
     pub fn fingerprint(&self) -> String {
-        team::crypto::fingerprint(self.0.user_id(), &self.0.recipient(), &self.0.signing_raw())
+        team::crypto::fingerprint(self.0.user_id(), &self.0.recipient(), self.0.signing_raw())
     }
 }
 

@@ -3,8 +3,8 @@
 //!
 //! Encoding of every message: a domain tag ending in `\0`, a team id as its
 //! 16 bytes, an epoch as `i64` big-endian, a key id as its 32 bytes, every
-//! string with a `u32` big-endian length before it. Every derivation context
-//! names `v1`; a change of any of it is a `v2`.
+//! string and variable-length byte slice (including ML-DSA-65 signing keys)
+//! with a `u32` big-endian length before it.
 //!
 //! - An epoch's key `K` is 32 random bytes. What the team syncs is age,
 //!   sealed to the hybrid PQ (`mlkem768x25519`) identity [`TeamKey::identity`]
@@ -14,14 +14,14 @@
 //!   signing key: only one holding `K` can make one.
 //! - A commit MAC is a keyed blake3 under the previous epoch's `K` of the new
 //!   one's [`TeamKey::id`].
-//! - A commit is signed (Ed25519) by the admin making it, over the key id,
+//! - A commit is signed (ML-DSA-65) by the admin making it, over the key id,
 //!   the key id before it ([`NO_KEY`] for the first) and every member's
 //!   role, recipient and signing key: the records form a chain, each
 //!   committed by one of the epoch before, so one removed (who holds the
 //!   last `K` and their signing key) cannot make the next even with
 //!   homebase's help. A grant and an invite are signed too.
-//! - An invite's link carries its secret and the inviter's signing key: the
-//!   link is the channel apart from homebase.
+//! - An invite's link carries its secret and a 32-byte blake3 identifier of
+//!   the inviter's signing key: the link is the channel apart from homebase.
 //! - A member's [`fingerprint`] is what two people compare.
 //!
 //! Known limits: who is a member is homebase's word; a device trusts the
@@ -33,26 +33,64 @@ use std::io::{Read, Write};
 use std::str::FromStr;
 
 use age::secrecy::{ExposeSecret, SecretString};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, VerificationAlgorithm};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bech32::{Bech32, Hrp};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
-/// What every key, secret and MAC is.
+/// What every symmetric key, seed, digest and MAC is.
 pub const KEY_LEN: usize = 32;
+/// Raw FIPS 204 ML-DSA-65 public key length in bytes.
+pub const SIGNING_KEY_LEN: usize = 1952;
+/// Raw FIPS 204 ML-DSA-65 signature length in bytes.
+pub const SIGNATURE_LEN: usize = 3309;
 
 const CTX_IDENTITY: &str = "lkc team v1 identity";
 const CTX_ID: &str = "lkc team v1 id";
-const CTX_ATTEST: &str = "lkc team v1 attest";
+const CTX_ATTEST: &str = "lkc team v2 attest";
 const CTX_COMMIT_MAC: &str = "lkc team v1 commit";
 const CTX_INVITE: &str = "lkc team v1 invite";
-const CTX_FINGERPRINT: &str = "lkc team v1 fingerprint";
+const CTX_FINGERPRINT: &str = "lkc team v2 fingerprint";
+const CTX_SIGNER: &str = "lkc team v2 signer";
 
-const TAG_COMMIT: &[u8] = b"lkc team v1 commit\0";
-const TAG_GRANT: &[u8] = b"lkc team v1 grant\0";
-const TAG_INVITE: &[u8] = b"lkc team v1 invite\0";
-const TAG_ROLE: &[u8] = b"lkc team v1 role\0";
+const TAG_COMMIT: &[u8] = b"lkc team v2 commit\0";
+const TAG_GRANT: &[u8] = b"lkc team v2 grant\0";
+const TAG_INVITE: &[u8] = b"lkc team v2 invite\0";
+const TAG_ROLE: &[u8] = b"lkc team v2 role\0";
+
+/// An ML-DSA-65 signing key pair, backed by a 32-byte FIPS 204 seed.
+#[derive(Clone)]
+pub struct SigningKey(PqdsaKeyPair);
+
+impl SigningKey {
+    pub fn from_seed(seed: &[u8; KEY_LEN]) -> Self {
+        Self(PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).expect("32-byte ML-DSA-65 seed"))
+    }
+
+    pub fn generate() -> Self {
+        Self::from_seed(&random32())
+    }
+
+    pub fn seed(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        let raw = self.0.seed().expect("seed-backed ML-DSA-65 key");
+        let mut out = Zeroizing::new([0u8; KEY_LEN]);
+        out.copy_from_slice(raw.as_ref());
+        out
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let mut sig = vec![0u8; SIGNATURE_LEN];
+        let n = self.0.sign(message, &mut sig).expect("ML-DSA-65 sign");
+        debug_assert_eq!(n, SIGNATURE_LEN);
+        sig.truncate(n);
+        sig
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
@@ -174,14 +212,14 @@ impl TeamKey {
     }
 
     /// [user_id]'s [recipient] and [signing_key] attested under this key.
-    pub fn attest(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    pub fn attest(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8]) -> [u8; KEY_LEN] {
         let key = Zeroizing::new(blake3::derive_key(CTX_ATTEST, self.0.as_ref()));
         let mut m = Message::new(team, epoch);
-        m.str(user_id).str(recipient).raw(signing_key);
+        m.str(user_id).str(recipient).bytes(signing_key);
         *blake3::keyed_hash(&key, &m.0).as_bytes()
     }
 
-    pub fn verify_attestation(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8; KEY_LEN], mac: &[u8]) -> Result<(), CryptoError> {
+    pub fn verify_attestation(&self, team: &[u8; 16], epoch: i64, user_id: &str, recipient: &str, signing_key: &[u8], mac: &[u8]) -> Result<(), CryptoError> {
         mac_eq(&self.attest(team, epoch, user_id, recipient, signing_key), mac, "an attestation")
     }
 
@@ -229,10 +267,14 @@ impl Message {
         self
     }
 
-    fn str(&mut self, s: &str) -> &mut Self {
-        self.0.extend_from_slice(&(s.len() as u32).to_be_bytes());
-        self.0.extend_from_slice(s.as_bytes());
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        self.0.extend_from_slice(b);
         self
+    }
+
+    fn str(&mut self, s: &str) -> &mut Self {
+        self.bytes(s.as_bytes())
     }
 }
 
@@ -243,7 +285,7 @@ pub struct Committed {
     /// `owner`, `admin` or `member`.
     pub role: String,
     pub recipient: String,
-    pub signing_key: [u8; KEY_LEN],
+    pub signing_key: Vec<u8>,
 }
 
 /// The key id before the first epoch's.
@@ -258,18 +300,24 @@ pub fn commit_message(team: &[u8; 16], epoch: i64, key_id: &[u8; KEY_LEN], prev:
     let mut m = Message::tagged(TAG_COMMIT, team, epoch);
     m.raw(key_id).raw(prev).str(signer).raw(&(sorted.len() as u32).to_be_bytes());
     for c in sorted {
-        m.str(&c.user_id).str(&c.role).str(&c.recipient).raw(&c.signing_key);
+        m.str(&c.user_id).str(&c.role).str(&c.recipient).bytes(&c.signing_key);
     }
     m.0
 }
 
 /// What two people compare to know they see the same member: [user_id]'s
 /// [recipient] and [signing_key], as five groups of four hex digits.
-pub fn fingerprint(user_id: &str, recipient: &str, signing_key: &[u8; KEY_LEN]) -> String {
+pub fn fingerprint(user_id: &str, recipient: &str, signing_key: &[u8]) -> String {
     let mut m = Message(Vec::new());
-    m.str(user_id).str(recipient).raw(signing_key);
+    m.str(user_id).str(recipient).bytes(signing_key);
     let digest = blake3::derive_key(CTX_FINGERPRINT, &m.0);
     digest[..10].chunks(2).map(hex).collect::<Vec<_>>().join(" ")
+}
+
+/// Compact 32-byte identifier of a signing public key, carried in keyed invite
+/// link fragments instead of the full 1952-byte ML-DSA-65 public key.
+pub fn signer_id(signing_key: &[u8]) -> [u8; KEY_LEN] {
+    blake3::derive_key(CTX_SIGNER, signing_key)
 }
 
 /// What a grant signs: epoch [epoch]'s key [key_id] wrapped by [signer] to
@@ -296,18 +344,18 @@ pub fn invite_message(team: &[u8; 16], epoch: i64, key_id: &[u8; KEY_LEN], signe
 /// What a promotion signs: at epoch [epoch] (key [key_id]), [signer] makes
 /// [user_id], under their [signing_key], [role] (`admin` or `owner`). It is
 /// what lets one who joined after the epoch's commit make the next.
-pub fn role_message(team: &[u8; 16], epoch: i64, key_id: &[u8; KEY_LEN], signer: &str, user_id: &str, role: &str, signing_key: &[u8; KEY_LEN]) -> Vec<u8> {
+pub fn role_message(team: &[u8; 16], epoch: i64, key_id: &[u8; KEY_LEN], signer: &str, user_id: &str, role: &str, signing_key: &[u8]) -> Vec<u8> {
     let mut m = Message::tagged(TAG_ROLE, team, epoch);
-    m.raw(key_id).str(signer).str(user_id).str(role).raw(signing_key);
+    m.raw(key_id).str(signer).str(user_id).str(role).bytes(signing_key);
     m.0
 }
 
 /// What a user's key record signs: their [seq]th keys, following
-/// [prev_signing_key] (the record before's, or [NO_KEY] for the first). The
+/// [prev_signing_key] (the record before's, or `None` for the first). The
 /// record's own key signs it, and the key before too, unless a reset.
-pub fn user_key_message(user_id: &str, seq: i64, recipient: &str, signing_key: &[u8; KEY_LEN], prev_signing_key: &[u8; KEY_LEN]) -> Vec<u8> {
-    let mut m = Message(b"lkc user v1 key\0".to_vec());
-    m.str(user_id).raw(&seq.to_be_bytes()).str(recipient).raw(signing_key).raw(prev_signing_key);
+pub fn user_key_message(user_id: &str, seq: i64, recipient: &str, signing_key: &[u8], prev_signing_key: Option<&[u8]>) -> Vec<u8> {
+    let mut m = Message(b"lkc user v2 key\0".to_vec());
+    m.str(user_id).raw(&seq.to_be_bytes()).str(recipient).bytes(signing_key).bytes(prev_signing_key.unwrap_or(&[]));
     m.0
 }
 
@@ -321,51 +369,55 @@ fn sync_head(tag: &[u8], owner: &str, app: &str) -> Message {
 /// What a file's version signs: its [name], [epoch] (0 for one's own),
 /// [version] (rising per name) and the body's blake3.
 pub fn sync_file_message(owner: &str, app: &str, name: &str, epoch: i64, version: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
-    let mut m = sync_head(b"lkc sync v1 file\0", owner, app);
+    let mut m = sync_head(b"lkc sync v2 file\0", owner, app);
     m.str(name).raw(&epoch.to_be_bytes()).raw(&version.to_be_bytes()).raw(digest);
     m.0
 }
 
 /// What a log batch signs: [epoch], the body's blake3, its idempotency [key].
 pub fn sync_batch_message(owner: &str, app: &str, epoch: i64, digest: &[u8; KEY_LEN], key: &str) -> Vec<u8> {
-    let mut m = sync_head(b"lkc sync v1 batch\0", owner, app);
+    let mut m = sync_head(b"lkc sync v2 batch\0", owner, app);
     m.raw(&epoch.to_be_bytes()).raw(digest).str(key);
     m.0
 }
 
 /// What a log snapshot signs: [epoch], the [seq] it covers, the body's blake3.
 pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
-    let mut m = sync_head(b"lkc sync v1 snapshot\0", owner, app);
+    let mut m = sync_head(b"lkc sync v2 snapshot\0", owner, app);
     m.raw(&epoch.to_be_bytes()).raw(&seq.to_be_bytes()).raw(digest);
     m.0
 }
 
-pub fn sign(key: &SigningKey, message: &[u8]) -> [u8; 64] {
-    key.sign(message).to_bytes()
+pub fn sign(key: &SigningKey, message: &[u8]) -> Vec<u8> {
+    key.sign(message)
 }
 
-/// [signature] of [message] by [signing_key] (32 bytes), strictly.
+/// [signature] of [message] by [signing_key] (1952-byte raw ML-DSA-65 public key).
 pub fn verify(signing_key: &[u8], message: &[u8], signature: &[u8], what: &'static str) -> Result<(), CryptoError> {
-    let key: [u8; 32] = signing_key.try_into().map_err(|_| CryptoError::Malformed("a signing key".into()))?;
-    let key = VerifyingKey::from_bytes(&key).map_err(|_| CryptoError::Malformed("a signing key".into()))?;
-    let sig = Signature::from_slice(signature).map_err(|_| CryptoError::Forged(what))?;
-    key.verify_strict(message, &sig).map_err(|_| CryptoError::Forged(what))
+    // Reject non-canonical (e.g. RFC 5280 DER) public key encodings upfront.
+    if signing_key.len() != SIGNING_KEY_LEN {
+        return Err(CryptoError::Malformed("a signing key".into()));
+    }
+    if signature.len() != SIGNATURE_LEN {
+        return Err(CryptoError::Forged(what));
+    }
+    ML_DSA_65.verify_sig(signing_key, message, signature).map_err(|_| CryptoError::Forged(what))
 }
 
 /// An invite's secret: 32 random bytes, in the link's fragment with the
-/// inviter's signing key (base64url, unpadded, 64 bytes), never sent to
-/// homebase. The link is the channel apart from homebase, so the joiner
-/// takes the inviter's key from it, not from homebase.
+/// inviter's 32-byte [`signer_id`] (base64url, unpadded, 64 bytes), never sent
+/// to homebase. The link is the channel apart from homebase, so the joiner
+/// binds the inviter's signing key to it, not to homebase's word.
 #[derive(Clone)]
 pub struct InviteSecret {
     secret: Zeroizing<[u8; KEY_LEN]>,
-    /// The inviter's signing key.
+    /// [`signer_id`] of the inviter's ML-DSA-65 signing key.
     pub signer: [u8; KEY_LEN],
 }
 
 impl InviteSecret {
-    pub fn generate(signer: [u8; KEY_LEN]) -> Self {
-        Self { secret: random32(), signer }
+    pub fn generate(signing_key: &[u8]) -> Self {
+        Self { secret: random32(), signer: signer_id(signing_key) }
     }
 
     pub fn parse(fragment: &str) -> Result<Self, CryptoError> {
@@ -395,9 +447,9 @@ impl InviteSecret {
     }
 }
 
-/// A new Ed25519 key from 32 secret bytes.
+/// A new ML-DSA-65 signing key pair from 32 secret bytes.
 pub fn signing_key(seed: &[u8; KEY_LEN]) -> SigningKey {
-    SigningKey::from_bytes(seed)
+    SigningKey::from_seed(seed)
 }
 
 /// [identity]'s text (`AGE-SECRET-KEY-PQ-1…`).
@@ -477,12 +529,12 @@ mod tests {
     #[test]
     fn macs_bind_every_field() {
         let k = TeamKey::generate();
-        let sk = [5; 32];
+        let sk = [5; SIGNING_KEY_LEN];
         let mac = k.attest(&TEAM, 3, "u1", "age1x", &sk);
         k.verify_attestation(&TEAM, 3, "u1", "age1x", &sk, &mac).unwrap();
         assert!(k.verify_attestation(&TEAM, 4, "u1", "age1x", &sk, &mac).is_err());
         assert!(k.verify_attestation(&TEAM, 3, "u2", "age1x", &sk, &mac).is_err());
-        assert!(k.verify_attestation(&TEAM, 3, "u1", "age1x", &[6; 32], &mac).is_err());
+        assert!(k.verify_attestation(&TEAM, 3, "u1", "age1x", &[6; SIGNING_KEY_LEN], &mac).is_err());
         // Length prefixes: moving a byte between fields changes the MAC.
         assert_ne!(k.attest(&TEAM, 3, "u1a", "ge1x", &sk), mac);
         assert!(TeamKey::generate().verify_attestation(&TEAM, 3, "u1", "age1x", &sk, &mac).is_err());
@@ -495,24 +547,25 @@ mod tests {
 
     #[test]
     fn commit_message_is_canonical() {
-        let a = Committed { user_id: "b".into(), role: "member".into(), recipient: "age1b".into(), signing_key: [2; 32] };
-        let b = Committed { user_id: "a".into(), role: "owner".into(), recipient: "age1a".into(), signing_key: [1; 32] };
+        let a = Committed { user_id: "b".into(), role: "member".into(), recipient: "age1b".into(), signing_key: vec![2; SIGNING_KEY_LEN] };
+        let b = Committed { user_id: "a".into(), role: "owner".into(), recipient: "age1a".into(), signing_key: vec![1; SIGNING_KEY_LEN] };
         let id = [9; 32];
         let m1 = commit_message(&TEAM, 1, &id, &NO_KEY, "a", &[a.clone(), b.clone()]);
         assert_eq!(m1, commit_message(&TEAM, 1, &id, &NO_KEY, "a", &[b.clone(), a.clone()]));
         assert_ne!(m1, commit_message(&TEAM, 1, &id, &[8; 32], "a", &[b.clone(), a.clone()]));
-        let mut expected = b"lkc team v1 commit\0".to_vec();
+        let mut expected = b"lkc team v2 commit\0".to_vec();
         expected.extend_from_slice(&TEAM);
         expected.extend_from_slice(&1i64.to_be_bytes());
         expected.extend_from_slice(&id);
         expected.extend_from_slice(&NO_KEY);
         expected.extend_from_slice(&[0, 0, 0, 1, b'a', 0, 0, 0, 2]);
-        for (u, r, k, sk) in [("a", "owner", "age1a", [1u8; 32]), ("b", "member", "age1b", [2; 32])] {
+        for (u, r, k, sk_byte) in [("a", "owner", "age1a", 1u8), ("b", "member", "age1b", 2u8)] {
             for s in [u, r, k] {
                 expected.extend_from_slice(&(s.len() as u32).to_be_bytes());
                 expected.extend_from_slice(s.as_bytes());
             }
-            expected.extend_from_slice(&sk);
+            expected.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+            expected.extend_from_slice(&vec![sk_byte; SIGNING_KEY_LEN]);
         }
         assert_eq!(m1, expected);
     }
@@ -523,7 +576,7 @@ mod tests {
         let mut team = [0u8; 16];
         team[15] = 1;
         let m = grant_message(&team, 2, &[3; 32], "a", "bc", "r");
-        let mut want = b"lkc team v1 grant\0".to_vec();
+        let mut want = b"lkc team v2 grant\0".to_vec();
         want.extend_from_slice(&team);
         want.extend_from_slice(&2i64.to_be_bytes());
         want.extend_from_slice(&[3; 32]);
@@ -532,80 +585,157 @@ mod tests {
             want.extend_from_slice(s.as_bytes());
         }
         assert_eq!(m, want);
-        let c = commit_message(&team, 2, &[3; 32], &[4; 32], "a", &[Committed { user_id: "a".into(), role: "owner".into(), recipient: "r".into(), signing_key: [5; 32] }]);
-        let mut want = b"lkc team v1 commit\0".to_vec();
+        let sk5 = vec![5u8; SIGNING_KEY_LEN];
+        let c = commit_message(&team, 2, &[3; 32], &[4; 32], "a", &[Committed { user_id: "a".into(), role: "owner".into(), recipient: "r".into(), signing_key: sk5.clone() }]);
+        let mut want = b"lkc team v2 commit\0".to_vec();
         want.extend_from_slice(&team);
         want.extend_from_slice(&2i64.to_be_bytes());
         want.extend_from_slice(&[3; 32]);
         want.extend_from_slice(&[4; 32]);
         want.extend_from_slice(b"\0\0\0\x01a\0\0\0\x01\0\0\0\x01a\0\0\0\x05owner\0\0\0\x01r");
-        want.extend_from_slice(&[5; 32]);
+        want.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+        want.extend_from_slice(&sk5);
         assert_eq!(c, want);
-        let r = role_message(&team, 2, &[3; 32], "a", "b", "admin", &[5; 32]);
-        let mut want = b"lkc team v1 role\0".to_vec();
+        let r = role_message(&team, 2, &[3; 32], "a", "b", "admin", &sk5);
+        let mut want = b"lkc team v2 role\0".to_vec();
         want.extend_from_slice(&team);
         want.extend_from_slice(&2i64.to_be_bytes());
         want.extend_from_slice(&[3; 32]);
         want.extend_from_slice(b"\0\0\0\x01a\0\0\0\x01b\0\0\0\x05admin");
-        want.extend_from_slice(&[5; 32]);
+        want.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+        want.extend_from_slice(&sk5);
         assert_eq!(r, want);
+
+        let inv = invite_message(&team, 2, &[3; 32], "a", "r");
+        let mut want = b"lkc team v2 invite\0".to_vec();
+        want.extend_from_slice(&team);
+        want.extend_from_slice(&2i64.to_be_bytes());
+        want.extend_from_slice(&[3; 32]);
+        want.extend_from_slice(b"\0\0\0\x01a\0\0\0\x06member\0\0\0\x01r");
+        assert_eq!(inv, want);
+
+        let uk_none = user_key_message("u", 1, "r", &sk5, None);
+        let mut want = b"lkc user v2 key\0".to_vec();
+        want.extend_from_slice(b"\0\0\0\x01u");
+        want.extend_from_slice(&1i64.to_be_bytes());
+        want.extend_from_slice(b"\0\0\0\x01r");
+        want.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+        want.extend_from_slice(&sk5);
+        want.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(uk_none, want);
+
+        let sk6 = vec![6u8; SIGNING_KEY_LEN];
+        let uk_some = user_key_message("u", 2, "r", &sk5, Some(&sk6));
+        let mut want = b"lkc user v2 key\0".to_vec();
+        want.extend_from_slice(b"\0\0\0\x01u");
+        want.extend_from_slice(&2i64.to_be_bytes());
+        want.extend_from_slice(b"\0\0\0\x01r");
+        want.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+        want.extend_from_slice(&sk5);
+        want.extend_from_slice(&(SIGNING_KEY_LEN as u32).to_be_bytes());
+        want.extend_from_slice(&sk6);
+        assert_eq!(uk_some, want);
+
+        let d = [9u8; 32];
+        let sf = sync_file_message("o", "a", "n", 3, 7, &d);
+        let mut want = b"lkc sync v2 file\0".to_vec();
+        want.extend_from_slice(b"\0\0\0\x01o\0\0\0\x01a\0\0\0\x01n");
+        want.extend_from_slice(&3i64.to_be_bytes());
+        want.extend_from_slice(&7i64.to_be_bytes());
+        want.extend_from_slice(&d);
+        assert_eq!(sf, want);
+
+        let sb = sync_batch_message("o", "a", 3, &d, "k");
+        let mut want = b"lkc sync v2 batch\0".to_vec();
+        want.extend_from_slice(b"\0\0\0\x01o\0\0\0\x01a");
+        want.extend_from_slice(&3i64.to_be_bytes());
+        want.extend_from_slice(&d);
+        want.extend_from_slice(b"\0\0\0\x01k");
+        assert_eq!(sb, want);
+
+        let ss = sync_snapshot_message("o", "a", 3, 42, &d);
+        let mut want = b"lkc sync v2 snapshot\0".to_vec();
+        want.extend_from_slice(b"\0\0\0\x01o\0\0\0\x01a");
+        want.extend_from_slice(&3i64.to_be_bytes());
+        want.extend_from_slice(&42i64.to_be_bytes());
+        want.extend_from_slice(&d);
+        assert_eq!(ss, want);
     }
 
-    /// Homebase's signatures of its fixed messages (`homebase-db`
-    /// `team::tests::vectors`), each by the key of seed `[1; 32]`.
+    /// Cross-repo ML-DSA-65 key derivation & canonical message verification
+    /// (`homebase-db` `team::tests::vectors`), seed `[1; 32]`.
     #[test]
     fn signatures_match_homebase() {
-        let key = |seed: u8| signing_key(&[seed; 32]);
-        let public = |seed: u8| key(seed).verifying_key().to_bytes();
+        let k1 = signing_key(&[1; 32]);
+        let k2 = signing_key(&[2; 32]);
+        assert_eq!(k1.public_key().len(), SIGNING_KEY_LEN);
+        assert_eq!(k1.public_key(), signing_key(&[1; 32]).public_key());
+        assert_ne!(k1.public_key(), k2.public_key());
+
+        assert_eq!(blake3::hash(k1.public_key()).to_hex().as_str(), "177c577d91cf59f1008512a5960e280ffc1889d74e10966fa6d6b9d12fbecc3c");
+        assert_eq!(blake3::hash(k2.public_key()).to_hex().as_str(), "24f6e6fd930a9d10680705972cf647232e1a63d8ce9ad28298b800205185a6b6");
+
         let digest = *blake3::hash(b"hello").as_bytes();
         let owner = "team:00000000-0000-0000-0000-000000000001";
-        let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        let recipient = TeamKey::from_bytes(&[1; 32]).unwrap().recipient();
         let messages = [
-            user_key_message("user-1", 1, recipient, &public(1), &NO_KEY),
-            user_key_message("user-1", 2, recipient, &public(1), &public(2)),
+            user_key_message("user-1", 1, &recipient, k1.public_key(), None),
+            user_key_message("user-1", 2, &recipient, k1.public_key(), Some(k2.public_key())),
             sync_file_message(owner, "serverbox", "backup.age", 3, 7, &digest),
             sync_batch_message(owner, "serverbox", 3, &digest, "idem-key-0000001"),
             sync_snapshot_message(owner, "serverbox", 3, 42, &digest),
         ];
-        let want = [
-            "878033e33d6d720a76f005b948a9df27fc6293d80eeda8e2a0677b98a3d6a6e23db6b01bcce750ffd6492aedb78be184ba71c81c1a27640dd04f283832af7308",
-            "e6360160769490209350f800fae850fc3a73d545f4b3ccc2b2af6361987fe1ffb6891b0096aa5fd9867b3d9820a38bb503775ccc3b4e16f7a43ec5fa2243cf0e",
-            "a7e11feb9002130f43c207ab15e75c337766c270ce577169278d5d7c8984319b2003c4bbb22c2a456a222745adb2a86dc5732d941f8614456aac8bfdd4652a0e",
-            "1c2214faee58d0c43fb6ddc1acecd25f75f3a39a580ca48760fa1444809beeb22edd8afb0380208e2deb4c5449912bf3c8dc7ad5219bbf1707439dd81d0bd00f",
-            "35ec72198642ce7a01e389c07eb05cadd6bb93d253fcf9ff8f2a2e0c81bf954320998ca965cd6c00384d172e3612214c7404cf456df026087d987de4e3d53104",
+        let want_b3 = [
+            "31c2d4f709818723767a90ba017c77c1585d7991c484fb98eb1746381a6d5980",
+            "331900e3f1aa8c0592c2fb2056564f7f69c922d18e4b5d4a999b18f8be525408",
+            "e2a3e3ea4423bbd40b0f9d38af7937dd00d9062bcc08087060547fa415a64df5",
+            "0a8e630efd4a5968e11d13d4e11fc70034474851d05e6c07aa08b57e2a63baac",
+            "0590d4e047c1da02913d49af405b6fd0c568613c5cd4abe956922348a6b93779",
         ];
-        for (m, want) in messages.iter().zip(want) {
-            assert_eq!(hex(&sign(&key(1), m)), want);
+        for (m, want) in messages.iter().zip(want_b3) {
+            assert_eq!(blake3::hash(m).to_hex().as_str(), want);
+            let sig = sign(&k1, m);
+            assert_eq!(sig.len(), SIGNATURE_LEN);
+            verify(k1.public_key(), m, &sig, "vector").unwrap();
+            assert!(verify(k2.public_key(), m, &sig, "vector").is_err());
         }
     }
 
     #[test]
     fn fingerprints_bind_every_field() {
-        let f = fingerprint("u", "age1u", &[1; 32]);
+        let f = fingerprint("u", "age1u", &[1; SIGNING_KEY_LEN]);
         assert_eq!(f.len(), 24);
-        assert_ne!(f, fingerprint("u", "age1u", &[2; 32]));
-        assert_ne!(f, fingerprint("u", "age1v", &[1; 32]));
+        assert_ne!(f, fingerprint("u", "age1u", &[2; SIGNING_KEY_LEN]));
+        assert_ne!(f, fingerprint("u", "age1v", &[1; SIGNING_KEY_LEN]));
     }
 
     #[test]
     fn signatures_verify_strictly() {
-        let sk = signing_key(&random32());
-        let pk = sk.verifying_key().to_bytes();
+        let sk = SigningKey::generate();
+        let pk = sk.public_key();
         let m = grant_message(&TEAM, 2, &[3; 32], "admin", "u", "age1u");
         let sig = sign(&sk, &m);
-        verify(&pk, &m, &sig, "a grant").unwrap();
+        assert_eq!(sig.len(), SIGNATURE_LEN);
+        verify(pk, &m, &sig, "a grant").unwrap();
         let other = grant_message(&TEAM, 2, &[3; 32], "admin", "u", "age1v");
-        assert!(verify(&pk, &other, &sig, "a grant").is_err());
+        assert!(verify(pk, &other, &sig, "a grant").is_err());
+        // Non-canonical key (short or RFC 5280 DER) / signature lengths are refused.
+        assert!(matches!(verify(&[1; 32], &m, &sig, "a grant"), Err(CryptoError::Malformed(_))));
+        let der = aws_lc_rs::encoding::AsDer::as_der(sk.0.public_key()).unwrap();
+        assert_ne!(der.as_ref().len(), SIGNING_KEY_LEN);
+        assert!(matches!(verify(der.as_ref(), &m, &sig, "a grant"), Err(CryptoError::Malformed(_))));
+        assert!(matches!(verify(pk, &m, &sig[..SIGNATURE_LEN - 1], "a grant"), Err(CryptoError::Forged(_))));
         assert_ne!(m, invite_message(&TEAM, 2, &[3; 32], "admin", "age1u"));
     }
 
     #[test]
     fn invite_secret_round_trips() {
-        let s = InviteSecret::generate([7; 32]);
+        let sk = SigningKey::generate();
+        let s = InviteSecret::generate(sk.public_key());
         let f = s.fragment();
         assert_eq!(f.len(), 86);
         let back = InviteSecret::parse(&format!("#{f}")).unwrap();
-        assert_eq!((back.recipient(), back.signer), (s.recipient(), [7; 32]));
+        assert_eq!((back.recipient(), back.signer), (s.recipient(), signer_id(sk.public_key())));
         assert!(InviteSecret::parse("short").is_err());
     }
 

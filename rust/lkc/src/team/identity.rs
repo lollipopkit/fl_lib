@@ -1,5 +1,5 @@
 //! The account's own key: an age hybrid PQ (`mlkem768x25519`) identity, which
-//! every team's key is wrapped to, and an Ed25519 key, which signs what an
+//! every team's key is wrapped to, and an ML-DSA-65 key, which signs what an
 //! admin's device makes of a team's. One per account for every app: in the sync
 //! space of app [`APP`] as [`FILE`], sealed with the person's LK Cloud key
 //! password (age scrypt), its public halves published on `/v2/keys`.
@@ -8,12 +8,11 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::crypto::{self, CryptoError, identity_text, parse_identity};
-use super::verify::raw32;
+use super::crypto::{self, CryptoError, SigningKey, identity_text, parse_identity};
+use super::verify::raw_signing_key;
 use super::{TeamClient, TeamError, b64};
 use crate::session::{Session, Store};
 use crate::sync::{Condition, Kind, SyncClient};
@@ -54,18 +53,18 @@ struct Text {
     user_id: String,
     /// `AGE-SECRET-KEY-PQ-1…`, the newest first.
     age: Vec<String>,
-    /// The Ed25519 seed, base64.
+    /// The 32-byte ML-DSA-65 seed, base64.
     signing: String,
     #[serde(default)]
     signed: Vec<String>,
-    /// The Ed25519 seed of [AccountKey::previous], base64.
+    /// The 32-byte ML-DSA-65 seed of [AccountKey::previous], base64.
     #[serde(default)]
     previous: Option<String>,
 }
 
 impl AccountKey {
     pub fn generate(user_id: &str) -> Self {
-        Self { user_id: user_id.to_string(), identities: vec![age::pq::Identity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
+        Self { user_id: user_id.to_string(), identities: vec![age::pq::Identity::generate()], signing: SigningKey::generate(), signed: vec![], previous: None }
     }
 
     pub fn user_id(&self) -> &str {
@@ -75,20 +74,20 @@ impl AccountKey {
     /// What is sealed, and what a device keeps in its keychain once read.
     pub fn to_text(&self) -> Zeroizing<String> {
         let text = Text {
-            v: 1,
+            v: 2,
             user_id: self.user_id.clone(),
             age: self.identities.iter().map(|i| identity_text(i).to_string()).collect(),
-            signing: BASE64.encode(self.signing.as_bytes()),
+            signing: BASE64.encode(self.signing.seed().as_ref()),
             signed: self.signed.clone(),
-            previous: self.previous.as_ref().map(|k| BASE64.encode(k.as_bytes())),
+            previous: self.previous.as_ref().map(|k| BASE64.encode(k.seed().as_ref())),
         };
         Zeroizing::new(serde_json::to_string(&text).expect("plain JSON"))
     }
 
     pub fn from_text(text: &str) -> Result<Self, CryptoError> {
         let t: Text = serde_json::from_str(text).map_err(|e| CryptoError::Malformed(format!("account key: {e}")))?;
-        if t.v != 1 || t.age.is_empty() || t.user_id.is_empty() {
-            return Err(CryptoError::Malformed("account key: not version 1".into()));
+        if t.v != 2 || t.age.is_empty() || t.user_id.is_empty() {
+            return Err(CryptoError::Malformed("account key: not version 2".into()));
         }
         let identities = t.age.iter().map(|i| parse_identity(i)).collect::<Result<Vec<_>, _>>()?;
         let seed_bytes = Zeroizing::new(BASE64.decode(&t.signing).map_err(|_| CryptoError::Malformed("account key: signing".into()))?);
@@ -101,6 +100,12 @@ impl AccountKey {
                 Some(crypto::signing_key(&p))
             }
         };
+        for s in &t.signed {
+            let b = BASE64.decode(s).map_err(|_| CryptoError::Malformed("account key: signed".into()))?;
+            if b.len() != crypto::SIGNING_KEY_LEN {
+                return Err(CryptoError::Malformed("account key: signed".into()));
+            }
+        }
         Ok(Self { user_id: t.user_id.clone(), identities, signing: crypto::signing_key(&seed), signed: t.signed.clone(), previous })
     }
 
@@ -137,13 +142,13 @@ impl AccountKey {
         &self.signing
     }
 
-    /// The Ed25519 public key, base64.
+    /// The ML-DSA-65 public key, base64.
     pub fn signing_public(&self) -> String {
         BASE64.encode(self.signing_raw())
     }
 
-    pub fn signing_raw(&self) -> [u8; 32] {
-        self.signing.verifying_key().to_bytes()
+    pub fn signing_raw(&self) -> &[u8] {
+        self.signing.public_key()
     }
 
     /// Every signing key's public half this account has had, the current
@@ -158,7 +163,7 @@ impl AccountKey {
         let mut identities = vec![age::pq::Identity::generate()];
         identities.extend(self.identities.iter().take(HISTORY).cloned());
         let signed = self.signing_history().collect();
-        Self { user_id: self.user_id.clone(), identities, signing: crypto::signing_key(&crypto::random32()), signed, previous: Some(self.signing.clone()) }
+        Self { user_id: self.user_id.clone(), identities, signing: SigningKey::generate(), signed, previous: Some(self.signing.clone()) }
     }
 }
 
@@ -243,13 +248,10 @@ impl<S: Store> TeamClient<S> {
                 return Ok(());
             }
             let seq = head.next_seq.max(1);
-            let tail = match &head.prev_signing_key {
-                Some(k) => raw32(k, "prev_signing_key")?,
-                None => crypto::NO_KEY,
-            };
-            let message = crypto::user_key_message(key.user_id(), seq, &recipient, &key.signing_raw(), &tail);
+            let tail = head.prev_signing_key.as_deref().map(|k| raw_signing_key(k, "prev_signing_key")).transpose()?;
+            let message = crypto::user_key_message(key.user_id(), seq, &recipient, key.signing_raw(), tail.as_deref());
             // The key before signs only when it is the chain's tail.
-            let prev = key.previous.as_ref().filter(|p| p.verifying_key().to_bytes() == tail);
+            let prev = key.previous.as_ref().filter(|p| tail.as_deref() == Some(p.public_key()));
             let body = serde_json::json!({
                 "seq": seq,
                 "recipient": recipient,
@@ -275,9 +277,16 @@ mod tests {
     fn text_and_seal_round_trip() {
         let k = AccountKey::generate("u");
         assert!(k.recipient().starts_with("age1pq1"));
+        assert_eq!(k.signing_raw().len(), crypto::SIGNING_KEY_LEN);
         let back = AccountKey::from_text(&k.to_text()).unwrap();
         assert_eq!(back.recipient(), k.recipient());
         assert_eq!(back.signing_public(), k.signing_public());
+
+        // Reject legacy v1 (Ed25519) and malformed historical signing key entries.
+        let v1 = k.to_text().replacen(r#""v":2"#, r#""v":1"#, 1);
+        assert!(AccountKey::from_text(&v1).is_err());
+        let bad_signed = k.to_text().replacen(r#""signed":[]"#, r#""signed":["AAAA"]"#, 1);
+        assert!(AccountKey::from_text(&bad_signed).is_err());
 
         let sealed = crypto::seal_passphrase(k.to_text().as_bytes(), "pw", 10).unwrap();
         assert_eq!(AccountKey::open(&sealed, "pw").unwrap().recipient(), k.recipient());

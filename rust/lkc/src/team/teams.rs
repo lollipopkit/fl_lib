@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::crypto::{self, InviteSecret, KEY_LEN, NO_KEY, TeamKey};
+use super::crypto::{self, InviteSecret, NO_KEY, TeamKey};
 use super::identity::AccountKey;
 use super::space::TeamSpace;
 use super::trust::{Keeper, Trust};
-use super::verify::{self, Keyring, raw32};
+use super::verify::{self, Keyring, raw_signing_key};
 use super::chain::{Chain, Chains};
 use super::{InviteLink, InviteTerms, Joined, Member, Reencrypted, TeamClient, TeamDetail, TeamError, b64, canonical, manages, team_bytes, user_segment};
 use crate::session::Store;
@@ -62,7 +62,7 @@ pub struct TeamStatus {
 }
 
 fn fingerprint_of(m: &Member) -> Option<String> {
-    let sk = raw32(m.signing_key.as_deref()?, "signing_key").ok()?;
+    let sk = raw_signing_key(m.signing_key.as_deref()?, "signing_key").ok()?;
     Some(crypto::fingerprint(&m.user_id, m.recipient.as_deref()?, &sk))
 }
 
@@ -385,7 +385,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         let mut wraps = Vec::with_capacity(approved.len());
         for m in &approved {
             let recipient = m.recipient.clone().expect("checked");
-            let signing_key = raw32(m.signing_key.as_deref().expect("checked"), "signing_key")?;
+            let signing_key = raw_signing_key(m.signing_key.as_deref().expect("checked"), "signing_key")?;
             wraps.push(json!({
                 "user_id": m.user_id,
                 "recipient": recipient,
@@ -437,7 +437,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
             return Err(TeamError::Untrusted(format!("{user_id}: keys other than the ones confirmed")));
         }
         let recipient = member.recipient.as_deref().expect("a fingerprint");
-        let signing_key = raw32(member.signing_key.as_deref().expect("a fingerprint"), "signing_key")?;
+        let signing_key = raw_signing_key(member.signing_key.as_deref().expect("a fingerprint"), "signing_key")?;
         self.put_wrap(team, ring.epoch(), ring.current(), user_id, recipient, &signing_key).await?;
         self.remember_compared(&[(user_id.to_string(), fingerprint.to_string())]).await;
         self.refreshed(team).await;
@@ -502,7 +502,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
             return Err(TeamError::Untrusted(format!("{user_id}: keys other than the ones confirmed")));
         }
         let key_id = ring.current().id();
-        let signing_key = raw32(member.signing_key.as_deref().expect("a fingerprint"), "signing_key")?;
+        let signing_key = raw_signing_key(member.signing_key.as_deref().expect("a fingerprint"), "signing_key")?;
         let message = crypto::role_message(&id, ring.epoch(), &key_id, self.me(), user_id, role, &signing_key);
         Ok(json!({
             "role": role,
@@ -513,7 +513,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         }))
     }
 
-    async fn put_wrap(&self, team: &str, epoch: i64, k: &TeamKey, user_id: &str, recipient: &str, signing_key: &[u8; 32]) -> Result<(), TeamError> {
+    async fn put_wrap(&self, team: &str, epoch: i64, k: &TeamKey, user_id: &str, recipient: &str, signing_key: &[u8]) -> Result<(), TeamError> {
         let id = team_bytes(team)?;
         let key_id = k.id();
         let message = crypto::grant_message(&id, epoch, &key_id, self.me(), user_id, recipient);
@@ -554,7 +554,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         self.client.request_rotation(team).await?;
         let (recipient, signing_key) = (self.key.recipient(), self.key.signing_raw());
         for (epoch, k) in ring.keys() {
-            match self.put_wrap(team, epoch, k, self.me(), &recipient, &signing_key).await {
+            match self.put_wrap(team, epoch, k, self.me(), &recipient, signing_key).await {
                 // An epoch whose data went meanwhile: nothing to read.
                 Err(TeamError::Refused(r)) if r == "team_epoch_stale" => {}
                 other => other?,
@@ -629,7 +629,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
                     "epoch": epoch,
                     "recipient": recipient,
                     "wrap": b64(&k.wrap(&recipient)?),
-                    "attestation": b64(&k.attest(&team, epoch, me, &recipient, &self.key.signing_raw())),
+                    "attestation": b64(&k.attest(&team, epoch, me, &recipient, self.key.signing_raw())),
                     "signature": b64(&crypto::sign(self.key.signing(), &message)),
                 }})
             }
@@ -681,7 +681,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
     }
 
     /// [user_id]'s [signing_key] checked against the key pinned of them.
-    pub(crate) async fn check_signer(&self, user_id: &str, chain: &Chain, signing_key: &[u8; KEY_LEN]) -> Result<(), TeamError> {
+    pub(crate) async fn check_signer(&self, user_id: &str, chain: &Chain, signing_key: &[u8]) -> Result<(), TeamError> {
         self.trusting(async |t| t.check(user_id, chain, signing_key)).await
     }
 
