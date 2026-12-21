@@ -176,12 +176,6 @@ impl LkcAccountKey {
         self.0.user_id().to_string()
     }
 
-    /// Whether the active sealing identity uses hybrid PQ (`mlkem768x25519`).
-    #[frb(sync)]
-    pub fn is_post_quantum(&self) -> bool {
-        self.0.is_post_quantum()
-    }
-
     /// What this account's members compare ([LkcMember::fingerprint]).
     #[frb(sync)]
     pub fn fingerprint(&self) -> String {

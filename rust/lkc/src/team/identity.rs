@@ -1,9 +1,8 @@
-//! The account's own key: an age hybrid PQ (`mlkem768x25519`) identity (or
-//! legacy X25519 kept readable during migration), which every team's key is
-//! wrapped to, and an Ed25519 key, which signs what an admin's device makes
-//! of a team's. One per account for every app: in the sync space of app
-//! [`APP`] as [`FILE`], sealed with the person's LK Cloud key password (age
-//! scrypt), its public halves published on `/v2/keys`.
+//! The account's own key: an age hybrid PQ (`mlkem768x25519`) identity, which
+//! every team's key is wrapped to, and an Ed25519 key, which signs what an
+//! admin's device makes of a team's. One per account for every app: in the sync
+//! space of app [`APP`] as [`FILE`], sealed with the person's LK Cloud key
+//! password (age scrypt), its public halves published on `/v2/keys`.
 
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::crypto::{self, CryptoError, TeamIdentity, identity_text, parse_identity};
+use super::crypto::{self, CryptoError, identity_text, parse_identity};
 use super::verify::raw32;
 use super::{TeamClient, TeamError, b64};
 use crate::session::{Session, Store};
@@ -38,7 +37,7 @@ pub struct AccountKey {
     /// The account it is of.
     user_id: String,
     /// The newest first.
-    identities: Vec<TeamIdentity>,
+    identities: Vec<age::pq::Identity>,
     signing: SigningKey,
     /// The public halves of the signing keys this one replaced, base64:
     /// what this account signed before is still its own.
@@ -53,7 +52,7 @@ pub struct AccountKey {
 struct Text {
     v: u32,
     user_id: String,
-    /// `AGE-SECRET-KEY-PQ-1…` (or legacy `AGE-SECRET-KEY-1…`), the newest first.
+    /// `AGE-SECRET-KEY-PQ-1…`, the newest first.
     age: Vec<String>,
     /// The Ed25519 seed, base64.
     signing: String,
@@ -66,11 +65,7 @@ struct Text {
 
 impl AccountKey {
     pub fn generate(user_id: &str) -> Self {
-        Self { user_id: user_id.to_string(), identities: vec![TeamIdentity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
-    }
-
-    pub fn is_post_quantum(&self) -> bool {
-        self.identities[0].is_post_quantum()
+        Self { user_id: user_id.to_string(), identities: vec![age::pq::Identity::generate()], signing: crypto::signing_key(&crypto::random32()), signed: vec![], previous: None }
     }
 
     pub fn user_id(&self) -> &str {
@@ -135,7 +130,7 @@ impl AccountKey {
     }
 
     pub fn identities(&self) -> Vec<&dyn age::Identity> {
-        self.identities.iter().map(TeamIdentity::as_age).collect()
+        self.identities.iter().map(|i| i as &dyn age::Identity).collect()
     }
 
     pub fn signing(&self) -> &SigningKey {
@@ -160,7 +155,7 @@ impl AccountKey {
     /// New keys in place of these, the older identities kept to open wraps
     /// not yet rewrapped. The signing key is new too: the old may be known.
     pub fn rotated(&self) -> Self {
-        let mut identities = vec![TeamIdentity::generate()];
+        let mut identities = vec![age::pq::Identity::generate()];
         identities.extend(self.identities.iter().take(HISTORY).cloned());
         let signed = self.signing_history().collect();
         Self { user_id: self.user_id.clone(), identities, signing: crypto::signing_key(&crypto::random32()), signed, previous: Some(self.signing.clone()) }
@@ -279,7 +274,6 @@ mod tests {
     #[test]
     fn text_and_seal_round_trip() {
         let k = AccountKey::generate("u");
-        assert!(k.is_post_quantum());
         assert!(k.recipient().starts_with("age1pq1"));
         let back = AccountKey::from_text(&k.to_text()).unwrap();
         assert_eq!(back.recipient(), k.recipient());
@@ -288,40 +282,6 @@ mod tests {
         let sealed = crypto::seal_passphrase(k.to_text().as_bytes(), "pw", 10).unwrap();
         assert_eq!(AccountKey::open(&sealed, "pw").unwrap().recipient(), k.recipient());
         assert!(matches!(AccountKey::open(&sealed, "nope"), Err(TeamError::WrongPassphrase)));
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn legacy_x25519_account_key_loads_and_rotates_to_pq() {
-        use age::secrecy::ExposeSecret;
-        let legacy = age::x25519::Identity::generate();
-        let legacy_recipient = legacy.to_public().to_string();
-        let signing = crypto::signing_key(&crypto::random32());
-        let text = serde_json::json!({
-            "v": 1,
-            "user_id": "u",
-            "age": [legacy.to_string().expose_secret()],
-            "signing": BASE64.encode(signing.to_bytes()),
-        })
-        .to_string();
-        let k = AccountKey::from_text(&text).unwrap();
-        assert!(!k.is_post_quantum());
-        assert_eq!(k.recipient(), legacy_recipient);
-
-        let rotated = k.rotated();
-        assert!(rotated.is_post_quantum());
-        assert!(rotated.recipient().starts_with("age1pq1"));
-        assert!(rotated.holds(&legacy_recipient));
-        let tk = crypto::TeamKey::generate();
-        let old_wrap = tk.wrap(&legacy_recipient).unwrap();
-        assert_eq!(crypto::TeamKey::unwrap(&old_wrap, &rotated.identities()).unwrap().id(), tk.id());
-
-        // Mixed [Pq, X25519] account keys survive serialization round-trips.
-        let persisted = AccountKey::from_text(&rotated.to_text()).unwrap();
-        assert!(persisted.is_post_quantum());
-        assert_eq!(persisted.recipient(), rotated.recipient());
-        assert!(persisted.holds(&legacy_recipient));
-        assert_eq!(crypto::TeamKey::unwrap(&old_wrap, &persisted.identities()).unwrap().id(), tk.id());
     }
 
     #[test]

@@ -1218,12 +1218,11 @@ async fn reencrypt_reads_only_apps_under_an_older_key() {
 }
 
 #[tokio::test]
-#[allow(deprecated)]
-async fn pq_team_seals_with_mlkem_and_opens_legacy_x25519_files_and_invites() {
-    let (state, fake, alice, bob) = setup().await;
+async fn team_space_seals_with_mlkem768x25519() {
+    let (state, _fake, alice, bob) = setup().await;
     keyed(&state, &alice, &bob).await;
+    assert!(alice.key().recipient().starts_with("age1pq1"));
 
-    // New writes are sealed to the epoch's hybrid PQ identity.
     let space_a = alice.teams.space(TEAM, "serverbox").await.unwrap();
     space_a.write("pq.bin", b"pq-body", Condition::Absent).await.unwrap();
     {
@@ -1233,119 +1232,4 @@ async fn pq_team_seals_with_mlkem_and_opens_legacy_x25519_files_and_invites() {
     }
     let space_b = bob.teams.space(TEAM, "serverbox").await.unwrap();
     assert_eq!(space_b.read("pq.bin").await.unwrap().unwrap().0, b"pq-body");
-
-    // Legacy X25519 files sealed under the same epoch key remain readable.
-    let ring = alice.teams.keyring(TEAM).await.unwrap();
-    let k = ring.current();
-    let legacy_recipient = k.identity().to_public();
-    let legacy_sealed = crypto::seal_to(b"legacy-body", &[&legacy_recipient]).unwrap();
-    assert!(legacy_sealed.starts_with(b"age-encryption.org/v1\n-> X25519 "));
-    let digest = *blake3::hash(&legacy_sealed).as_bytes();
-    let owner = format!("team:{TEAM}");
-    let msg = crypto::sync_file_message(&owner, "serverbox", "legacy.bin", 1, 1, &digest);
-    let sig = b64(&crypto::sign(alice.key().signing(), &msg));
-    {
-        let mut s = state.lock().unwrap();
-        s.versions.insert("legacy.bin".into(), 1);
-        s.files.insert(
-            "legacy.bin".into(),
-            (
-                "etag-legacy".into(),
-                legacy_sealed,
-                1,
-                json!({ "signer": "alice", "signing_key": alice.key().signing_public(), "signature": sig, "version": 1 }),
-            ),
-        );
-    }
-    assert_eq!(space_b.read("legacy.bin").await.unwrap().unwrap().0, b"legacy-body");
-
-    // Legacy X25519 keyed invites created by older clients still verify and unwrap.
-    let secret = InviteSecret::generate(alice.key().signing_raw());
-    let legacy_inv_recipient = secret.legacy_recipient();
-    let inv_msg = crypto::invite_message(&team_bytes(TEAM).unwrap(), 1, &k.id(), "alice", &legacy_inv_recipient);
-    let inv_sig = b64(&crypto::sign(alice.key().signing(), &inv_msg));
-    let inv_wrap = b64(&k.wrap(&legacy_inv_recipient).unwrap());
-    let token = "L".repeat(43);
-    state.lock().unwrap().invites.insert(
-        token.clone(),
-        (
-            1,
-            Some(json!({
-                "recipient": legacy_inv_recipient,
-                "wrap": inv_wrap,
-                "key_id": b64(&k.id()),
-                "signed_by": "alice",
-                "signing_key": alice.key().signing_public(),
-                "signature": inv_sig,
-            })),
-        ),
-    );
-    // Mismatched invite recipient vs wrap algorithm (legacy recipient with PQ wrap) is rejected.
-    let bad_token = "M".repeat(43);
-    let pq_wrap = b64(&k.wrap(&secret.recipient()).unwrap());
-    state.lock().unwrap().invites.insert(
-        bad_token.clone(),
-        (
-            1,
-            Some(json!({
-                "recipient": legacy_inv_recipient,
-                "wrap": pq_wrap,
-                "key_id": b64(&k.id()),
-                "signed_by": "alice",
-                "signing_key": alice.key().signing_public(),
-                "signature": inv_sig,
-            })),
-        ),
-    );
-    let carol = person(&fake, "carol").await;
-    assert!(matches!(carol.teams.join(&bad_token, Some(&secret.fragment())).await, Err(TeamError::Crypto(_))));
-    carol.teams.join(&token, Some(&secret.fragment())).await.unwrap();
-    assert_eq!(carol.teams.keyring(TEAM).await.unwrap().epoch(), 1);
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn mixed_pq_and_legacy_x25519_members_interoperate_and_rotate() {
-    use age::secrecy::ExposeSecret;
-    let state = Arc::new(Mutex::new(State::default()));
-    let st = state.clone();
-    let fake = Fake::start(move |r| handle(&st, r)).await;
-
-    let alice = person(&fake, "alice").await;
-    assert!(alice.key().is_post_quantum());
-
-    // Create Bob with a legacy X25519 account key.
-    let legacy_id = age::x25519::Identity::generate();
-    let bob_signing = crypto::signing_key(&crypto::random32());
-    let bob_text = json!({
-        "v": 1,
-        "user_id": "bob",
-        "age": [legacy_id.to_string().expose_secret()],
-        "signing": b64(&bob_signing.to_bytes()),
-    })
-    .to_string();
-    let bob_legacy_key = AccountKey::from_text(&bob_text).unwrap();
-    assert!(!bob_legacy_key.is_post_quantum());
-    let bob = person_with(&fake, bob_legacy_key, Kept::default()).await;
-
-    add(&state, "alice", "owner");
-    add(&state, "bob", "member");
-    alice.teams.commit_first(TEAM, &[bob.fingerprint()]).await.unwrap();
-
-    // Both members share PQ-sealed files even while Bob's account key is still legacy X25519.
-    let space_a = alice.teams.space(TEAM, "serverbox").await.unwrap();
-    space_a.write("shared", b"hello-mixed", Condition::Absent).await.unwrap();
-    let space_b = bob.teams.space(TEAM, "serverbox").await.unwrap();
-    assert_eq!(space_b.read("shared").await.unwrap().unwrap().0, b"hello-mixed");
-
-    // Bob rotates his account key from legacy X25519 to PQ and rewraps his team.
-    let bob_pq_key = bob.key().rotated();
-    assert!(bob_pq_key.is_post_quantum());
-    bob.teams.client().publish(&bob_pq_key).await.unwrap();
-    let bob_next = Arc::new(bob.teams.with_key(bob_pq_key).unwrap());
-    assert!(bob_next.rewrap_teams().await.unwrap().is_empty());
-
-    // Alice rotates the team key (confirming Bob's rotated key); both read epoch 2 cleanly.
-    alice.teams.rotate(TEAM, &[]).await.unwrap();
-    assert_eq!(bob_next.keyring(TEAM).await.unwrap().epoch(), 2);
 }
