@@ -179,7 +179,7 @@ impl LkcAccountKey {
     /// What this account's members compare ([LkcMember::fingerprint]).
     #[frb(sync)]
     pub fn fingerprint(&self) -> String {
-        team::crypto::fingerprint(self.0.user_id(), &self.0.recipient(), &self.0.signing_raw())
+        team::crypto::fingerprint(self.0.user_id(), &self.0.recipient(), self.0.signing_raw())
     }
 }
 
@@ -602,8 +602,8 @@ impl LkcTeamSpace {
         })
     }
 
-    pub async fn put_snapshot(&self, seq: i64, plain: Vec<u8>) -> Result<String, LkcTeamError> {
-        Ok(self.space.put_snapshot(seq, &plain).await?)
+    pub async fn put_snapshot(&self, log: String, seq: i64, plain: Vec<u8>) -> Result<String, LkcTeamError> {
+        Ok(self.space.put_snapshot(&log, seq, &plain).await?)
     }
 
     pub async fn snapshot(&self) -> Result<Option<LkcTeamSnapshot>, LkcTeamError> {

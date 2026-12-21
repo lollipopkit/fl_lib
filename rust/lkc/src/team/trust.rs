@@ -8,8 +8,8 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 use super::chain::Chain;
-use super::crypto::{self, KEY_LEN};
-use super::verify::raw32;
+use super::crypto;
+use super::verify::raw_signing_key;
 use super::{TeamError, b64};
 
 /// Where [Trust] is kept between runs (the app's keychain); every change is
@@ -57,7 +57,7 @@ pub struct Trust {
     versions: BTreeMap<String, i64>,
 }
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 impl Trust {
     pub fn from_json(json: &str) -> Result<Self, TeamError> {
@@ -67,10 +67,9 @@ impl Trust {
         }
         let v = serde_json::from_str::<serde_json::Value>(json).map_err(|e| TeamError::Invalid(format!("trust: {e}")))?;
         match v["v"].as_u64() {
-            // TODO(migration): drop once no device holds a version 1 trust
-            // (only the e2e accounts' do): it pinned keys without records,
-            // which these are checked against now, so it starts anew.
-            Some(1) => Ok(fresh),
+            // TODO(migration): drop once no dev/e2e device holds v1/v2 trust
+            // (pre-ML-DSA-65): it pinned Ed25519 keys, so start anew.
+            Some(1 | 2) => Ok(fresh),
             Some(n) if n == VERSION as u64 => serde_json::from_value(v).map_err(|e| TeamError::Invalid(format!("trust: {e}"))),
             other => Err(TeamError::Invalid(format!("trust: version {other:?}"))),
         }
@@ -102,7 +101,7 @@ impl Trust {
     /// to (then trusted on), or one it rotated from (signing what came
     /// before). First met, it is trusted (and pinned). Another is
     /// [TeamError::SigningKeyChanged] until the person accepts it.
-    pub(crate) fn check(&mut self, user_id: &str, chain: &Chain, key: &[u8; KEY_LEN]) -> Result<(), TeamError> {
+    pub(crate) fn check(&mut self, user_id: &str, chain: &Chain, key: &[u8]) -> Result<(), TeamError> {
         let encoded = b64(key);
         let seq = chain.link_of(key).map_or(0, |l| l.seq);
         let Some(pinned) = self.users.get_mut(user_id) else {
@@ -112,7 +111,7 @@ impl Trust {
         if pinned.signing_key == encoded || pinned.earlier.contains(&encoded) {
             return Ok(());
         }
-        let pinned_key = raw32(&pinned.signing_key, "pinned")?;
+        let pinned_key = raw_signing_key(&pinned.signing_key, "pinned")?;
         if chain.follows(&pinned_key, key) {
             if seq > pinned.seq {
                 pinned.seq = seq;
@@ -124,7 +123,7 @@ impl Trust {
             return Ok(());
         }
         for e in &pinned.earlier {
-            let e = raw32(e, "earlier")?;
+            let e = raw_signing_key(e, "earlier")?;
             if chain.follows(&e, key) || chain.follows(key, &e) {
                 return Ok(());
             }
@@ -135,7 +134,7 @@ impl Trust {
 
     /// [key] as [user_id]'s by a record a trusted committer signed: pinned
     /// when nothing is yet, so homebase's word later cannot be the first.
-    pub(crate) fn note(&mut self, user_id: &str, chain: &Chain, key: &[u8; KEY_LEN]) {
+    pub(crate) fn note(&mut self, user_id: &str, chain: &Chain, key: &[u8]) {
         if !self.users.contains_key(user_id) {
             let seq = chain.link_of(key).map_or(0, |l| l.seq);
             self.users.insert(user_id.to_string(), Pinned { seq, signing_key: b64(key), earlier: vec![] });
@@ -204,15 +203,15 @@ mod tests {
     #[test]
     fn keys_follow_their_chain() {
         let k: Vec<_> = (1..=3u8).map(|s| crypto::signing_key(&[s; 32])).collect();
-        let pk = |i: usize| k[i].verifying_key().to_bytes();
+        let pk = |i: usize| k[i].public_key();
         let rec = |seq: i64, i: usize, prev: Option<usize>, reset: bool| {
-            let p = prev.map_or(crypto::NO_KEY, pk);
-            let m = crypto::user_key_message("a", seq, "r", &pk(i), &p);
+            let p = prev.map(pk);
+            let m = crypto::user_key_message("a", seq, "r", pk(i), p);
             KeyRecord {
                 seq,
                 recipient: "r".into(),
-                signing_key: b64(&pk(i)),
-                prev_signing_key: prev.map(|j| b64(&pk(j))),
+                signing_key: b64(pk(i)),
+                prev_signing_key: p.map(b64),
                 self_signature: Some(b64(&crypto::sign(&k[i], &m))),
                 prev_signature: if reset { None } else { prev.map(|j| b64(&crypto::sign(&k[j], &m))) },
                 reset,
@@ -221,19 +220,20 @@ mod tests {
         };
         let chain = Chain::check("a", &[rec(1, 0, None, true), rec(2, 1, Some(0), false), rec(3, 2, Some(1), true)]).unwrap();
         let mut t = Trust::from_json("").unwrap();
-        t.check("a", &chain, &pk(0)).unwrap();
-        t.check("a", &chain, &pk(1)).unwrap();
+        t.check("a", &chain, pk(0)).unwrap();
+        t.check("a", &chain, pk(1)).unwrap();
         assert_eq!(t.pinned("a").unwrap().seq, 2);
-        t.check("a", &chain, &pk(0)).unwrap();
-        assert!(matches!(t.check("a", &chain, &pk(2)), Err(TeamError::SigningKeyChanged { .. })));
-        t.accept("a", &b64(&pk(2)));
-        t.check("a", &chain, &pk(2)).unwrap();
+        t.check("a", &chain, pk(0)).unwrap();
+        assert!(matches!(t.check("a", &chain, pk(2)), Err(TeamError::SigningKeyChanged { .. })));
+        t.accept("a", &b64(pk(2)));
+        t.check("a", &chain, pk(2)).unwrap();
         // What the keys before the break signed still holds.
-        t.check("a", &chain, &pk(0)).unwrap();
-        t.check("a", &chain, &pk(1)).unwrap();
+        t.check("a", &chain, pk(0)).unwrap();
+        t.check("a", &chain, pk(1)).unwrap();
         let back = Trust::from_json(&t.to_json()).unwrap();
         assert_eq!(back, t);
         assert_eq!(Trust::from_json(r#"{"v":1,"users":{"a":["x"]},"teams":{}}"#).unwrap().pinned("a"), None);
-        assert!(Trust::from_json(r#"{"v":3}"#).is_err());
+        assert_eq!(Trust::from_json(r#"{"v":2,"users":{},"teams":{}}"#).unwrap().pinned("a"), None);
+        assert!(Trust::from_json(r#"{"v":4}"#).is_err());
     }
 }

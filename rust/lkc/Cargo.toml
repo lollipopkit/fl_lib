@@ -19,13 +19,13 @@ rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs
 webpki-roots = "1"
 url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# Teams' keys: age wraps and seals, Ed25519 signatures.
+# Teams' keys: age hybrid PQ wraps/seals, ML-DSA-65 signatures via aws-lc-rs.
 age = { version = "0.13", default-features = false, features = ["armor"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # age embeds its translations with rust-embed, which otherwise records each
 # file's mtime (the registry's unpack time): a reproducible build needs it fixed.
 rust-embed = { version = "8.13", default-features = false, features = ["deterministic-timestamps"] }
 bech32 = "0.12"
-ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 

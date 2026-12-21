@@ -38,8 +38,8 @@ pub use chain::{Chain, Chains};
 pub use trust::{Keeper, Trust};
 pub use verify::Keyring;
 
-/// Enough for a full 20-epoch page of a 200-member team with PQ (`age1pq1...`)
-/// recipients (~8.4 MiB worst case) plus headroom.
+/// Enough for a full 10-epoch page of a 200-member team with PQ (`age1pq1...`)
+/// recipients and ML-DSA-65 signing keys (~9.4 MiB worst case) plus headroom.
 const MAX_JSON: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +295,7 @@ pub struct EpochMember {
     pub user_id: String,
     pub role: String,
     pub recipient: String,
-    /// Base64, 32 bytes.
+    /// Base64, 1952 bytes (ML-DSA-65 public key).
     pub signing_key: String,
 }
 

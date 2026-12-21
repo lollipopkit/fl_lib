@@ -404,6 +404,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiTeamLkcTeamSpacePutSnapshot({
     required LkcTeamSpace that,
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   });
@@ -3137,6 +3138,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<String> crateApiTeamLkcTeamSpacePutSnapshot({
     required LkcTeamSpace that,
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   }) {
@@ -3148,6 +3150,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
+          sse_encode_String(log, serializer);
           sse_encode_i_64(seq, serializer);
           sse_encode_list_prim_u_8_loose(plain, serializer);
           pdeCallFfi(
@@ -3162,7 +3165,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_lkc_team_error,
         ),
         constMeta: kCrateApiTeamLkcTeamSpacePutSnapshotConstMeta,
-        argValues: [that, seq, plain],
+        argValues: [that, log, seq, plain],
         apiImpl: this,
       ),
     );
@@ -3171,7 +3174,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiTeamLkcTeamSpacePutSnapshotConstMeta =>
       const TaskConstMeta(
         debugName: "LkcTeamSpace_put_snapshot",
-        argNames: ["that", "seq", "plain"],
+        argNames: ["that", "log", "seq", "plain"],
       );
 
   @override
@@ -10296,10 +10299,12 @@ class LkcTeamSpaceImpl extends RustOpaque implements LkcTeamSpace {
       RustLib.instance.api.crateApiTeamLkcTeamSpaceListen(that: this);
 
   Future<String> putSnapshot({
+    required String log,
     required PlatformInt64 seq,
     required List<int> plain,
   }) => RustLib.instance.api.crateApiTeamLkcTeamSpacePutSnapshot(
     that: this,
+    log: log,
     seq: seq,
     plain: plain,
   );

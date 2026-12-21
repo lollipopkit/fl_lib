@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 use super::crypto::{self, KEY_LEN};
 use super::teams::Teams;
 use super::trust::Keeper;
-use super::verify::{self, Keyring, raw32};
+use super::verify::{self, Keyring, raw_signing_key};
 use super::{TeamError, b64, canonical, unb64};
 use crate::session::Store;
 use crate::sync::{self, Appended, Batch, Condition, File, Kind, LogRead, Signed, Snapshot, SyncClient, WriteSig};
@@ -146,8 +146,8 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
     /// again, when the write may be newer than them (an epoch, a join, a key).
     async fn check_signed(&self, signed: Option<&Signed>, what: &str, epoch: Option<i64>, retry: bool, message_of: impl Fn(i64) -> Vec<u8>) -> Result<i64, TeamError> {
         let signed = signed.ok_or_else(|| TeamError::Untrusted(format!("{what}: not signed")))?;
-        let signing_key = raw32(&signed.signing_key, "signing_key")?;
-        let signature = unb64(&signed.signature, "signature")?;
+        let signing_key = raw_signing_key(&signed.signing_key, "signing_key").map_err(|e| TeamError::Untrusted(format!("{what}: {e}")))?;
+        let signature = unb64(&signed.signature, "signature").map_err(|e| TeamError::Untrusted(format!("{what}: {e}")))?;
         let mut fresh = false;
         loop {
             let ring = if fresh { self.refresh().await? } else { self.ring().await };
@@ -174,7 +174,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
 
     /// Whether [signer], under [signing_key], could write under [epoch] of
     /// [ring], by the key records read with it; and is trusted so.
-    async fn by_writer(&self, ring: &Keyring, epoch: i64, signer: &str, signing_key: &[u8; KEY_LEN]) -> Result<(), TeamError> {
+    async fn by_writer(&self, ring: &Keyring, epoch: i64, signer: &str, signing_key: &[u8]) -> Result<(), TeamError> {
         let record = ring.record(epoch).ok_or_else(|| TeamError::Untrusted(format!("of epoch {epoch}, not checked")))?;
         let mut users: Vec<String> = record.members.iter().map(|m| m.user_id.clone()).collect();
         users.extend(record.joins.iter().flat_map(|j| [j.user_id.clone(), j.signed_by.clone()]));
@@ -347,11 +347,12 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
         Ok(plain)
     }
 
-    /// [plain] sealed and signed as the log's snapshot up to [seq].
-    pub async fn put_snapshot(&self, seq: i64, plain: &[u8]) -> Result<String, TeamError> {
+    /// [plain] sealed and signed as the log's snapshot up to [seq] on [log]
+    /// (empty string when no log exists yet).
+    pub async fn put_snapshot(&self, log: &str, seq: i64, plain: &[u8]) -> Result<String, TeamError> {
         self.sealed(
             plain,
-            |epoch, sealed| WriteSig { signature: self.sign(&crypto::sync_snapshot_message(&self.owner, &self.app, epoch, seq, &digest(sealed))), version: None },
+            |epoch, sealed| WriteSig { signature: self.sign(&crypto::sync_snapshot_message(&self.owner, &self.app, epoch, log, seq, &digest(sealed))), version: None },
             |sealed, sig| async move { self.sync.put_snapshot_signed(seq, sealed, Some(&sig)).await },
         )
         .await
@@ -362,7 +363,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
         let Some((s, sealed)) = self.sync.download_snapshot_bytes().await? else { return Ok(None) };
         let body = digest(&sealed);
         let epoch = self
-            .check_signed(s.signed.as_ref(), "the snapshot", None, true, |e| crypto::sync_snapshot_message(&self.owner, &self.app, e, s.seq, &body))
+            .check_signed(s.signed.as_ref(), "the snapshot", None, true, |e| crypto::sync_snapshot_message(&self.owner, &self.app, e, &s.log, s.seq, &body))
             .await?;
         let plain = self.open(&sealed, Some(epoch)).await?;
         Ok(Some((s, plain)))
@@ -385,7 +386,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
     /// at its own seq (homebase takes that once, from a newer epoch).
     pub(crate) async fn reseal_snapshot(&self) -> Result<(), TeamError> {
         let Some((s, plain)) = self.snapshot().await? else { return Ok(()) };
-        self.put_snapshot(s.seq, &plain).await.map(|_| ())
+        self.put_snapshot(&s.log, s.seq, &plain).await.map(|_| ())
     }
 
     /// [sealed] (of [epoch]) opened; with a keyring read again when it may

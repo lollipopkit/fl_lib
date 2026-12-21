@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use super::crypto::{self, KEY_LEN, NO_KEY};
-use super::verify::raw32;
+use super::crypto;
+use super::verify::raw_signing_key;
 use super::{KeyRecord, TeamError, unb64};
 
 /// A record checked: its keys, and whether it follows the one before by a
@@ -14,7 +14,7 @@ use super::{KeyRecord, TeamError, unb64};
 pub struct Link {
     pub seq: i64,
     pub recipient: String,
-    pub signing_key: [u8; KEY_LEN],
+    pub signing_key: Vec<u8>,
     /// Signed by the key before: the same person's, without a doubt.
     pub rotates: bool,
 }
@@ -37,8 +37,8 @@ impl Chain {
     pub fn extend(&mut self, user_id: &str, records: &[KeyRecord]) -> Result<(), TeamError> {
         let mut links = self.0.clone();
         for r in records {
-            let signing_key = raw32(&r.signing_key, "signing_key")?;
-            let prev_key = r.prev_signing_key.as_deref().map(|k| raw32(k, "prev_signing_key")).transpose()?.unwrap_or(NO_KEY);
+            let signing_key = raw_signing_key(&r.signing_key, "signing_key")?;
+            let prev_key = r.prev_signing_key.as_deref().map(|k| raw_signing_key(k, "prev_signing_key")).transpose()?;
             let before = links.last();
             if before.is_some_and(|b| r.seq <= b.seq) {
                 return Err(TeamError::Untrusted(format!("{user_id}: key records out of order")));
@@ -48,14 +48,14 @@ impl Chain {
             // (each user republished a signed one): unsigned, they follow
             // nothing and are only ever trusted on first sight.
             if !r.legacy {
-                let message = crypto::user_key_message(user_id, r.seq, &r.recipient, &signing_key, &prev_key);
+                let message = crypto::user_key_message(user_id, r.seq, &r.recipient, &signing_key, prev_key.as_deref());
                 let own = r.self_signature.as_deref().ok_or_else(|| TeamError::Untrusted(format!("{user_id}: a key record unsigned")))?;
                 crypto::verify(&signing_key, &message, &unb64(own, "self_signature")?, "a key record")?;
                 rotates = !r.reset
-                    && before.is_some_and(|b| b.seq + 1 == r.seq && b.signing_key == prev_key)
-                    && match &r.prev_signature {
-                        Some(sig) => crypto::verify(&prev_key, &message, &unb64(sig, "prev_signature")?, "a key rotation").is_ok(),
-                        None => false,
+                    && before.is_some_and(|b| b.seq + 1 == r.seq && prev_key.as_deref() == Some(b.signing_key.as_slice()))
+                    && match (&prev_key, &r.prev_signature) {
+                        (Some(pk), Some(sig)) => crypto::verify(pk, &message, &unb64(sig, "prev_signature")?, "a key rotation").is_ok(),
+                        _ => false,
                     };
             }
             links.push(Link { seq: r.seq, recipient: r.recipient.clone(), signing_key, rotates });
@@ -74,14 +74,14 @@ impl Chain {
 
     /// Whether [to] is [from], or reached from a record of [from] by signed
     /// rotations only.
-    pub fn follows(&self, from: &[u8; KEY_LEN], to: &[u8; KEY_LEN]) -> bool {
+    pub fn follows(&self, from: &[u8], to: &[u8]) -> bool {
         if from == to {
             return true;
         }
         let mut on = false;
         for l in &self.0 {
-            on = &l.signing_key == from || (on && l.rotates);
-            if on && &l.signing_key == to {
+            on = l.signing_key.as_slice() == from || (on && l.rotates);
+            if on && l.signing_key.as_slice() == to {
                 return true;
             }
         }
@@ -89,8 +89,8 @@ impl Chain {
     }
 
     /// The record of [key], the latest if it came back.
-    pub fn link_of(&self, key: &[u8; KEY_LEN]) -> Option<&Link> {
-        self.0.iter().rev().find(|l| &l.signing_key == key)
+    pub fn link_of(&self, key: &[u8]) -> Option<&Link> {
+        self.0.iter().rev().find(|l| l.signing_key.as_slice() == key)
     }
 }
 
@@ -102,16 +102,16 @@ mod tests {
     use super::*;
     use crate::team::b64;
 
-    fn record(user: &str, seq: i64, key: &ed25519_dalek::SigningKey, prev: Option<&ed25519_dalek::SigningKey>, reset: bool) -> KeyRecord {
+    fn record(user: &str, seq: i64, key: &crypto::SigningKey, prev: Option<&crypto::SigningKey>, reset: bool) -> KeyRecord {
         let recipient = "age1r".to_string();
-        let sk = key.verifying_key().to_bytes();
-        let prev_key = prev.map_or(NO_KEY, |p| p.verifying_key().to_bytes());
-        let message = crypto::user_key_message(user, seq, &recipient, &sk, &prev_key);
+        let sk = key.public_key();
+        let prev_key = prev.map(crypto::SigningKey::public_key);
+        let message = crypto::user_key_message(user, seq, &recipient, sk, prev_key);
         KeyRecord {
             seq,
             recipient,
-            signing_key: b64(&sk),
-            prev_signing_key: prev.map(|_| b64(&prev_key)),
+            signing_key: b64(sk),
+            prev_signing_key: prev_key.map(b64),
             self_signature: Some(b64(&crypto::sign(key, &message))),
             prev_signature: if reset { None } else { prev.map(|p| b64(&crypto::sign(p, &message))) },
             reset,
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn rotations_follow_resets_do_not() {
         let k: Vec<_> = (1..=4u8).map(|s| crypto::signing_key(&[s; 32])).collect();
-        let pk = |i: usize| k[i].verifying_key().to_bytes();
+        let pk = |i: usize| k[i].public_key();
         let records = [
             record("u", 1, &k[0], None, true),
             record("u", 2, &k[1], Some(&k[0]), false),
@@ -130,15 +130,15 @@ mod tests {
             record("u", 4, &k[3], Some(&k[2]), false),
         ];
         let chain = Chain::check("u", &records).unwrap();
-        assert!(chain.follows(&pk(0), &pk(1)));
-        assert!(!chain.follows(&pk(1), &pk(0)));
-        assert!(!chain.follows(&pk(0), &pk(2)), "a reset breaks it");
-        assert!(chain.follows(&pk(2), &pk(3)));
+        assert!(chain.follows(pk(0), pk(1)));
+        assert!(!chain.follows(pk(1), pk(0)));
+        assert!(!chain.follows(pk(0), pk(2)), "a reset breaks it");
+        assert!(chain.follows(pk(2), pk(3)));
 
         // A rotation whose key before did not sign it: homebase's alone.
         let mut forged = records.clone();
         forged[1].prev_signature = forged[2].self_signature.clone();
-        assert!(!Chain::check("u", &forged).unwrap().follows(&pk(0), &pk(1)));
+        assert!(!Chain::check("u", &forged).unwrap().follows(pk(0), pk(1)));
         // A record its own key did not sign is refused outright.
         let mut bad = records.clone();
         bad[3].self_signature = bad[2].self_signature.clone();
@@ -146,6 +146,6 @@ mod tests {
         // Unsigned legacy records start anew.
         let mut legacy = records.clone();
         legacy[1].legacy = true;
-        assert!(!Chain::check("u", &legacy).unwrap().follows(&pk(0), &pk(1)));
+        assert!(!Chain::check("u", &legacy).unwrap().follows(pk(0), pk(1)));
     }
 }
