@@ -146,8 +146,8 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
     /// again, when the write may be newer than them (an epoch, a join, a key).
     async fn check_signed(&self, signed: Option<&Signed>, what: &str, epoch: Option<i64>, retry: bool, message_of: impl Fn(i64) -> Vec<u8>) -> Result<i64, TeamError> {
         let signed = signed.ok_or_else(|| TeamError::Untrusted(format!("{what}: not signed")))?;
-        let signing_key = raw_signing_key(&signed.signing_key, "signing_key")?;
-        let signature = unb64(&signed.signature, "signature")?;
+        let signing_key = raw_signing_key(&signed.signing_key, "signing_key").map_err(|e| TeamError::Untrusted(format!("{what}: {e}")))?;
+        let signature = unb64(&signed.signature, "signature").map_err(|e| TeamError::Untrusted(format!("{what}: {e}")))?;
         let mut fresh = false;
         loop {
             let ring = if fresh { self.refresh().await? } else { self.ring().await };

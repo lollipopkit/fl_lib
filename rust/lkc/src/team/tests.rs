@@ -1145,15 +1145,21 @@ async fn a_log_batch_is_checked_on_its_own() {
     assert_eq!(unreadable, [2, 3]);
 
     // The first shown again after: a replay.
+    // Plus a batch with a wrong-length signing key: isolated as unreadable,
+    // without failing valid batches on the same page.
     {
         let mut s = state.lock().unwrap();
         let mut again = s.log[0].clone();
         again.0 = 4;
         s.log.push(again);
+        let mut bad_key = s.log[0].clone();
+        bad_key.0 = 5;
+        bad_key.4["signing_key"] = json!(b64(&[1u8; 32]));
+        s.log.push(bad_key);
     }
     let TeamLog::Page { batches, unreadable, .. } = space.read_log(3, Some(LOG), None).await.unwrap() else { panic!("a page") };
     assert!(batches.is_empty());
-    assert_eq!(unreadable, [4]);
+    assert_eq!(unreadable, [4, 5]);
 }
 
 /// An owner who lost every key starts the chain anew: taken only once the
