@@ -381,10 +381,11 @@ pub fn sync_batch_message(owner: &str, app: &str, epoch: i64, digest: &[u8; KEY_
     m.0
 }
 
-/// What a log snapshot signs: [epoch], the [seq] it covers, the body's blake3.
-pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
+/// What a log snapshot signs: [epoch], the [log] id (empty when none), the
+/// [seq] it covers, and the body's blake3.
+pub fn sync_snapshot_message(owner: &str, app: &str, epoch: i64, log: &str, seq: i64, digest: &[u8; KEY_LEN]) -> Vec<u8> {
     let mut m = sync_head(b"lkc sync v2 snapshot\0", owner, app);
-    m.raw(&epoch.to_be_bytes()).raw(&seq.to_be_bytes()).raw(digest);
+    m.raw(&epoch.to_be_bytes()).str(log).raw(&seq.to_be_bytes()).raw(digest);
     m.0
 }
 
@@ -653,10 +654,11 @@ mod tests {
         want.extend_from_slice(b"\0\0\0\x01k");
         assert_eq!(sb, want);
 
-        let ss = sync_snapshot_message("o", "a", 3, 42, &d);
+        let ss = sync_snapshot_message("o", "a", 3, "l", 42, &d);
         let mut want = b"lkc sync v2 snapshot\0".to_vec();
         want.extend_from_slice(b"\0\0\0\x01o\0\0\0\x01a");
         want.extend_from_slice(&3i64.to_be_bytes());
+        want.extend_from_slice(b"\0\0\0\x01l");
         want.extend_from_slice(&42i64.to_be_bytes());
         want.extend_from_slice(&d);
         assert_eq!(ss, want);
@@ -683,14 +685,16 @@ mod tests {
             user_key_message("user-1", 2, &recipient, k1.public_key(), Some(k2.public_key())),
             sync_file_message(owner, "serverbox", "backup.age", 3, 7, &digest),
             sync_batch_message(owner, "serverbox", 3, &digest, "idem-key-0000001"),
-            sync_snapshot_message(owner, "serverbox", 3, 42, &digest),
+            sync_snapshot_message(owner, "serverbox", 3, "0198a4b2-6f1c-7d2e-9a3b-4c5d6e7f8091", 42, &digest),
+            sync_snapshot_message(owner, "serverbox", 3, "", 42, &digest),
         ];
         let want_b3 = [
             "31c2d4f709818723767a90ba017c77c1585d7991c484fb98eb1746381a6d5980",
             "331900e3f1aa8c0592c2fb2056564f7f69c922d18e4b5d4a999b18f8be525408",
             "e2a3e3ea4423bbd40b0f9d38af7937dd00d9062bcc08087060547fa415a64df5",
             "0a8e630efd4a5968e11d13d4e11fc70034474851d05e6c07aa08b57e2a63baac",
-            "0590d4e047c1da02913d49af405b6fd0c568613c5cd4abe956922348a6b93779",
+            "75031be4a41ff1ef7afba010931f459e45b11f0023bd90d173f111ce10466b7c",
+            "755f7c5ebe60b3045898e43af8c66dcc1f2fe15f8b5226948eb91c1f8c504486",
         ];
         for (m, want) in messages.iter().zip(want_b3) {
             assert_eq!(blake3::hash(m).to_hex().as_str(), want);

@@ -403,13 +403,13 @@ fn handle(st: &Mutex<State>, r: &Request) -> Response {
                 .collect(),
         )),
         ("GET", p) if p == format!("{base}/sync/serverbox/snapshot") => match s.files.get(".snapshot") {
-            Some(f) => signed_headers(Response::status(200).header("etag", &format!("\"{}\"", f.0)).header("sync-log", "l").header("sync-seq", "5"), &f.3).body(f.1.clone()),
+            Some(f) => signed_headers(Response::status(200).header("etag", &format!("\"{}\"", f.0)).header("sync-log", LOG).header("sync-seq", "5"), &f.3).body(f.1.clone()),
             None => Response::status(404),
         },
         ("PUT", p) if p == format!("{base}/sync/serverbox/snapshot") => {
             let epoch: i64 = r.header("x-team-epoch").unwrap().parse().unwrap();
             assert_eq!(query("seq").as_deref(), Some("5"));
-            let message = crypto::sync_snapshot_message(&format!("team:{TEAM}"), "serverbox", epoch, 5, blake3::hash(&r.body).as_bytes());
+            let message = crypto::sync_snapshot_message(&format!("team:{TEAM}"), "serverbox", epoch, LOG, 5, blake3::hash(&r.body).as_bytes());
             let Some(sig) = signed_as(&s, &user, &message, r) else { return Response::json(403, json!({ "code": 2, "reason": "sync_signature" })) };
             s.etags += 1;
             let etag = format!("{:032x}", s.etags);
@@ -670,7 +670,7 @@ async fn rotation_reencrypts_the_space_and_writes_follow_it() {
     keyed(&state, &alice, &bob).await;
     let space = bob.teams.space(TEAM, "serverbox").await.unwrap();
     space.write("servers", b"hosts", Condition::Absent).await.unwrap();
-    space.put_snapshot(5, b"log").await.unwrap();
+    space.put_snapshot(LOG, 5, b"log").await.unwrap();
     let ring1 = space.ring().await;
 
     // Pages of two records: three epochs read in two.
