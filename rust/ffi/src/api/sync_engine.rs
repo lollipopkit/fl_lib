@@ -248,8 +248,13 @@ impl SyncLogEngine {
 
     /// Replaces [key] with a new one, then writes a snapshot under it.
     pub async fn rotate(&self, key: &SyncKeyHandle) -> R<()> {
-        let key = key.0.clone();
-        Ok(on_log!(self, s => { let key = key.clone(); s.rotate(async move { key.rotate().await }).await })?)
+        Ok(on_log!(self, s => {
+            if !Arc::ptr_eq(&key.0, s.seal()) {
+                return Err(Error::Host("mismatched sync key handle".into()).into());
+            }
+            let key = key.0.clone();
+            s.rotate(async move { key.rotate().await }).await
+        })?)
     }
 
     /// Syncs local records and writes a fresh snapshot under the current key
@@ -301,6 +306,9 @@ impl SyncSegmentEngine {
     /// Replaces [key] with a new hybrid PQ key, then pushes pending changes and
     /// writes a snapshot under it.
     pub async fn rotate(&self, key: &SyncKeyHandle) -> R<()> {
+        if !Arc::ptr_eq(&key.0, self.0.seal()) {
+            return Err(Error::Host("mismatched sync key handle".into()).into());
+        }
         let key = key.0.clone();
         Ok(self.0.rotate(async move { key.rotate().await }).await?)
     }

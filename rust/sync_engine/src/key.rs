@@ -110,9 +110,23 @@ pub enum SyncIdentity {
     X25519(age::x25519::Identity),
 }
 
+fn is_pq_identity_str(s: &str) -> bool {
+    s.starts_with("AGE-SECRET-KEY-PQ-") || s.starts_with("age-secret-key-pq-")
+}
+
+/// Filters locally retained PQ decryption history out of writes to a legacy
+/// X25519 remote file unless PQ is already on the remote or actively sealing.
+fn for_remote(identities: &[Zeroizing<String>], allow_pq: bool) -> Vec<Zeroizing<String>> {
+    if allow_pq {
+        identities.to_vec()
+    } else {
+        identities.iter().filter(|i| !is_pq_identity_str(i)).cloned().collect()
+    }
+}
+
 impl SyncIdentity {
     pub(crate) fn parse(s: &str) -> Result<Self> {
-        if s.starts_with("AGE-SECRET-KEY-PQ-") || s.starts_with("age-secret-key-pq-") {
+        if is_pq_identity_str(s) {
             age::pq::Identity::from_str(s)
                 .map(Self::Pq)
                 .map_err(|e| Error::Unreadable(format!("not an age PQ identity: {e}")))
@@ -451,7 +465,11 @@ impl SyncKey {
         if force {
             self.lock().checked_at = None;
         }
-        let _checking = self.checking.lock().await;
+        let guard = self.checking.lock().await;
+        self.check_locked(&guard, create).await
+    }
+
+    async fn check_locked(&self, _checking: &tokio::sync::MutexGuard<'_, ()>, create: bool) -> Result<()> {
         let id = self.id();
         let recent = self.lock().checked_at.is_some_and(|at| at.elapsed() < RECHECK_AFTER);
         let was_mismatch = self.ring.mismatch.borrow().contains(&id);
@@ -518,13 +536,18 @@ impl SyncKey {
                     return Err(Error::KeyNotHere(id));
                 }
                 let identities = if held.is_empty() { vec![generate()] } else { held };
+                let allow_pq = identities.first().is_some_and(|i| is_pq_identity_str(i));
+                let to_write = for_remote(&identities, allow_pq);
                 let epoch = epoch.unwrap_or(0);
-                let Some(version) = self.file().write(self.sealed(&identities, epoch, pwd)?, None).await? else { continue };
+                let Some(version) = self.file().write(self.sealed(&to_write, epoch, pwd)?, None).await? else { continue };
                 self.use_identities(identities, true).await?;
                 return self.opened_at(epoch, version, pwd).await;
             };
             if self.lock().opened.as_ref().is_some_and(|(v, p)| *v == version && p.as_str() == pwd) {
                 self.ring.said_if_active(&id, self, false);
+                if let Some(is_pq) = self.is_post_quantum() {
+                    self.ring.said_algorithm_if_active(&id, self, is_pq);
+                }
                 return Ok(());
             }
             if let Some((epoch, identities)) = read(&body, pwd)? {
@@ -544,9 +567,12 @@ impl SyncKey {
                 if let Some((old_epoch, old_identities)) = old
                     && verified.is_none_or(|v| v == old_epoch)
                 {
+                    let allow_pq = old_identities.iter().any(|i| is_pq_identity_str(i))
+                        || self.lock().identities.first().is_some_and(|i| is_pq_identity_str(i));
                     let identities = self.merged(old_identities);
+                    let to_write = for_remote(&identities, allow_pq);
                     let epoch = old_epoch + 1;
-                    let Some(version) = self.file().write(self.sealed(&identities, epoch, pwd)?, Some(version)).await? else { continue };
+                    let Some(version) = self.file().write(self.sealed(&to_write, epoch, pwd)?, Some(version)).await? else { continue };
                     self.use_identities(identities, true).await?;
                     return self.opened_at(epoch, version, pwd).await;
                 }
@@ -568,10 +594,9 @@ impl SyncKey {
             let s = self.lock();
             (s.identities.clone(), s.identities.first().cloned(), s.opened.is_some())
         };
-        let is_pq_key = |s: &str| s.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("AGE-SECRET-KEY-PQ-"));
         let held_has_remote_key = remote.iter().any(|r| held.contains(r));
-        let remote_is_legacy = remote.first().is_some_and(|r| !is_pq_key(r));
-        let current_is_pq = current.as_ref().is_some_and(|c| is_pq_key(c));
+        let remote_is_legacy = remote.first().is_some_and(|r| !is_pq_identity_str(r));
+        let current_is_pq = current.as_ref().is_some_and(|c| is_pq_identity_str(c));
         let had_epoch = if !had_opened && !held_has_remote_key && remote_is_legacy && current_is_pq {
             self.ring.secrets.epochs().await?.contains_key(&self.id())
         } else {
@@ -580,18 +605,20 @@ impl SyncKey {
         match current {
             // Never splice a freshly generated, never-committed PQ key into an
             // existing legacy X25519 key file: older clients reject PQ lines.
-            // Preserve identities committed before a restart (`had_epoch`) or
-            // synced from another device that already rotated off `remote`.
+            // Adopt the legacy remote as the active recipient while retaining
+            // any locally kept PQ identities for decryption via `merged`.
             Some(ref current) if !had_opened && !had_epoch && !held_has_remote_key && remote_is_legacy && current_is_pq => {
-                self.use_identities(remote, true).await?;
+                self.use_identities(self.merged(remote), true).await?;
                 self.opened_at(epoch, version, pwd).await?;
             }
             Some(current) if !remote.contains(&current) => {
                 // The file's newest stays first: every device then seals with it.
+                let allow_pq = remote.iter().any(|i| is_pq_identity_str(i)) || is_pq_identity_str(&current);
                 let mut order = vec![remote[0].clone(), current];
                 order.extend(remote.iter().skip(1).cloned());
                 let identities = self.merged(order);
-                let Some(written) = self.file().write(self.sealed(&identities, epoch, pwd)?, Some(version)).await? else { return Ok(false) };
+                let to_write = for_remote(&identities, allow_pq);
+                let Some(written) = self.file().write(self.sealed(&to_write, epoch, pwd)?, Some(version)).await? else { return Ok(false) };
                 self.use_identities(identities, true).await?;
                 self.opened_at(epoch, written, pwd).await?;
             }
@@ -604,14 +631,19 @@ impl SyncKey {
     }
 
     async fn opened_at(&self, epoch: i64, version: String, pwd: &str) -> Result<()> {
-        {
+        let is_pq = {
             let mut s = self.lock();
             s.epoch = epoch;
             s.opened = Some((version, Zeroizing::new(pwd.to_string())));
             s.refused = None;
+            s.recipient.as_ref().map(SyncRecipient::is_post_quantum)
+        };
+        let id = self.id();
+        self.ring.set_epoch(&id, Some(epoch)).await?;
+        self.ring.said_if_active(&id, self, false);
+        if let Some(is_pq) = is_pq {
+            self.ring.said_algorithm_if_active(&id, self, is_pq);
         }
-        self.ring.set_epoch(&self.id(), Some(epoch)).await?;
-        self.ring.said_if_active(&self.id(), self, false);
         Ok(())
     }
 
@@ -619,8 +651,15 @@ impl SyncKey {
     /// meets what it seals finds it there ([refresh]). Fails, changing nothing
     /// here, when another device changed the file meanwhile.
     pub async fn rotate(&self) -> Result<()> {
-        self.check(true, true).await?;
-        let pwd = self.ring.password().await?;
+        let guard = self.checking.lock().await;
+        let pwd = loop {
+            self.lock().checked_at = None;
+            self.check_locked(&guard, true).await?;
+            let pwd = self.ring.password().await?;
+            if self.lock().opened.as_ref().is_some_and(|(_, p)| p.as_str() == pwd.as_str()) {
+                break pwd;
+            }
+        };
         let (identities, epoch, opened) = {
             let s = self.lock();
             let mut identities = vec![generate()];
@@ -648,7 +687,6 @@ impl SyncKey {
             return Ok(());
         }
         let parsed = parse_identities(&identities)?;
-        let is_pq = parsed[0].to_public().is_post_quantum();
         let changed = {
             let mut s = self.lock();
             let changed = s.identities != identities;
@@ -659,7 +697,6 @@ impl SyncKey {
             s.parsed = parsed;
             changed
         };
-        self.ring.said_algorithm_if_active(&self.id(), self, is_pq);
         if save && changed {
             let joined = Zeroizing::new(identities.iter().map(|i| i.as_str()).collect::<Vec<_>>().join("\n"));
             self.ring.secrets.set_kept(self.id(), (*joined).clone()).await?;
