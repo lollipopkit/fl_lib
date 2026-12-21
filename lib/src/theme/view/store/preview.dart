@@ -14,7 +14,12 @@ import 'package:fl_lib/src/theme/host.dart';
 /// Built only when a store row is opened, so a list of themes costs nothing
 /// until one is looked at.
 class ThemeStorePreview extends StatefulWidget {
-  const ThemeStorePreview({super.key, required this.theme, this.rootDirectory});
+  const ThemeStorePreview({
+    super.key,
+    required this.theme,
+    this.rootDirectory,
+    this.showVariants = true,
+  });
 
   /// The package, as any of its variants.
   final ThemePackage theme;
@@ -23,6 +28,12 @@ class ThemeStorePreview extends StatefulWidget {
   /// app's own themes directory.
   final String? rootDirectory;
 
+  /// Whether to render the package's variant switcher inside the preview.
+  ///
+  /// Set false when the enclosing store row already renders a variant bar for
+  /// an installed package so the user does not see two identical rows.
+  final bool showVariants;
+
   @override
   State<ThemeStorePreview> createState() => _ThemeStorePreviewState();
 }
@@ -30,6 +41,24 @@ class ThemeStorePreview extends StatefulWidget {
 class _ThemeStorePreviewState extends State<ThemeStorePreview> {
   late ThemePackage _theme = widget.theme;
   Brightness? _brightness;
+
+  @override
+  void didUpdateWidget(covariant ThemeStorePreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final packageChanged =
+        oldWidget.theme.installationId != widget.theme.installationId ||
+        oldWidget.rootDirectory != widget.rootDirectory;
+    final variantChanged =
+        oldWidget.theme.variant?.key != widget.theme.variant?.key ||
+        (!widget.showVariants &&
+            _theme.variant?.key != widget.theme.variant?.key);
+    if (packageChanged || variantChanged) {
+      _theme = widget.theme;
+      if (packageChanged || _theme.modes.length <= 1) {
+        _brightness = null;
+      }
+    }
+  }
 
   /// The brightness the preview starts in: the app's own, where the theme has
   /// it.
@@ -55,24 +84,31 @@ class _ThemeStorePreviewState extends State<ThemeStorePreview> {
   Widget build(BuildContext context) {
     final brightness = _brightness ?? _initialBrightness(context);
     final both = _theme.modes.length > 1;
+    final showVariantBar =
+        widget.showVariants &&
+        _theme.variant != null &&
+        _theme.variants.length > 1;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_theme.variants.isNotEmpty || both)
+        if (showVariantBar || both)
           Padding(
             padding: const EdgeInsets.only(bottom: 9),
             child: Wrap(
               spacing: 9,
               runSpacing: 9,
               children: [
-                if (_theme.variant case final current?)
-                  SegmentedTabs<ThemeVariant>(
-                    segments: [
-                      for (final variant in _theme.variants)
-                        SegmentedTab(value: variant, label: variant.name),
-                    ],
-                    selected: current,
-                    onSelected: _pickVariant,
+                if (showVariantBar)
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SegmentedTabs<ThemeVariant>(
+                      segments: [
+                        for (final variant in _theme.variants)
+                          SegmentedTab(value: variant, label: variant.name),
+                      ],
+                      selected: _theme.variant!,
+                      onSelected: _pickVariant,
+                    ),
                   ),
                 if (both)
                   SegmentedTabs<Brightness>(
@@ -123,8 +159,15 @@ class _PreviewScreen extends StatelessWidget {
     final background = BackgroundLayer.of(theme);
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
-      child: SizedBox(
-        height: 380,
+      // Strip the host device's system safe-area insets (e.g. iOS home bar /
+      // Android gesture bar) so the miniature NavigationBar does not pad itself
+      // by 34pt and clip the preview content above it.
+      child: MediaQuery.removePadding(
+        context: context,
+        removeTop: true,
+        removeBottom: true,
+        removeLeft: true,
+        removeRight: true,
         child: Theme(
           data: data,
           child: Builder(
@@ -136,27 +179,31 @@ class _PreviewScreen extends StatelessWidget {
               return Material(
                 color: background == null ? scheme.surface : Colors.transparent,
                 child: Stack(
-                  fit: StackFit.expand,
                   children: [
-                    ?background,
+                    if (background case final bg?) Positioned.fill(child: bg),
                     Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         AppBar(
                           primary: false,
                           automaticallyImplyLeading: false,
                           title: Text(ThemeHost.current.appName),
                           actions: [
-                            for (final (key, fallback) in content?.actions ?? const <(String, IconData)>[])
+                            for (final (key, fallback)
+                                in content?.actions ??
+                                    const <(String, IconData)>[])
                               IconButton(
                                 onPressed: () {},
                                 icon: icon(key, fallback),
                               ),
                           ],
                         ),
-                        Expanded(
-                          child: ListView(
-                            physics: const NeverScrollableScrollPhysics(),
-                            padding: const EdgeInsets.symmetric(horizontal: 7),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(7, 4, 7, 11),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               ...?content?.body(context, icon),
                               Padding(
@@ -165,13 +212,27 @@ class _PreviewScreen extends StatelessWidget {
                                   children: [
                                     Expanded(child: _search(context)),
                                     UIs.width7,
-                                    TextButton(
-                                      onPressed: () {},
-                                      child: Text(libL10n.cancel),
+                                    Flexible(
+                                      flex: 0,
+                                      child: TextButton(
+                                        onPressed: () {},
+                                        child: Text(
+                                          libL10n.cancel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
                                     ),
-                                    FilledButton(
-                                      onPressed: () {},
-                                      child: Text(libL10n.ok),
+                                    Flexible(
+                                      flex: 0,
+                                      child: FilledButton(
+                                        onPressed: () {},
+                                        child: Text(
+                                          libL10n.ok,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -239,8 +300,10 @@ class _PreviewScreen extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final style = ComponentStyles.of(context).search;
     return Container(
-      height: style.height ?? 34,
-      padding: style.padding ?? const EdgeInsets.symmetric(horizontal: 11),
+      constraints: BoxConstraints(minHeight: style.height ?? 34),
+      padding:
+          style.padding ??
+          const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
       decoration: ShapeDecoration(
         shape: style.shape(const StadiumBorder()),
         color: style.backgroundColor ?? scheme.surfaceContainerLow,
@@ -249,11 +312,15 @@ class _PreviewScreen extends StatelessWidget {
         children: [
           Icon(Icons.search, size: 17, color: style.iconColor ?? scheme.outline),
           UIs.width7,
-          Text(
-            libL10n.search,
-            style: TextStyle(
-              fontSize: 13,
-              color: style.hintColor ?? scheme.outline,
+          Expanded(
+            child: Text(
+              libL10n.search,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                color: style.hintColor ?? scheme.outline,
+              ),
             ),
           ),
         ],
