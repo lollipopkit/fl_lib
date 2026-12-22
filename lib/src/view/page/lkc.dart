@@ -1045,7 +1045,7 @@ final class _Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final child = this.child;
-    return AnimatedSize(
+    return AnimatedSizeX(
       duration: _kFade,
       curve: Curves.easeOutCubic,
       alignment: Alignment.topCenter,

@@ -151,7 +151,7 @@ void main() {
       }
     }());
     await step(tester);
-    double height() => tester.getSize(find.byType(AnimatedSize).last).height;
+    double height() => tester.getSize(find.byType(AnimatedSizeX).last).height;
     final short = height();
 
     await tester.tap(find.text(libL10n.ok));
@@ -184,7 +184,7 @@ void main() {
     var highest = 0.0;
     for (var i = 0; i < 30; i++) {
       await tester.pump(const Duration(milliseconds: 16));
-      final h = tester.getSize(find.byType(AnimatedSize).last).height;
+      final h = tester.getSize(find.byType(AnimatedSizeX).last).height;
       if (h > highest) highest = h;
     }
     expect(tester.getSize(find.byKey(const Key('list'))).height, rest);

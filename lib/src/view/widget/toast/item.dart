@@ -644,7 +644,7 @@ class _ToastItemState extends State<_ToastItem> with TickerProviderStateMixin {
             // the height passes over it, and a clip at this level would cut the
             // shadow instead. No overshoot either: past the full height there is
             // nothing left to reveal but blank space.
-            AnimatedSize(
+            AnimatedSizeX(
               duration: MediaQuery.disableAnimationsOf(context)
                   ? Duration.zero
                   : Durations.medium2,
