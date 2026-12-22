@@ -521,6 +521,7 @@ final class _RenderMasonryFlow extends RenderBox
     // ticker outliving one is a ticker nothing can stop.
     _ticker?.dispose();
     _ticker = null;
+    _startTickingIfNeeded();
   }
 
   Ticker? _ticker;
@@ -705,7 +706,10 @@ final class _RenderMasonryFlow extends RenderBox
     var child = firstChild;
     while (child != null) {
       final pd = child.parentData! as _MasonryParentData;
-      if ((pd.target - pd.current!).distance > _kEpsilon) return false;
+      final current = pd.current;
+      if (current != null && (pd.target - current).distance > _kEpsilon) {
+        return false;
+      }
       child = pd.nextSibling;
     }
     return true;
@@ -749,7 +753,11 @@ final class _RenderMasonryFlow extends RenderBox
     var child = firstChild;
     while (child != null) {
       final pd = child.parentData! as _MasonryParentData;
-      final current = pd.current!;
+      final current = pd.current;
+      if (current == null) {
+        child = pd.nextSibling;
+        continue;
+      }
       final delta = pd.target - current;
       if (delta.distance <= _kEpsilon) {
         pd.current = pd.target;

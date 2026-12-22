@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:fl_lib/src/core/ext/ctx/motion.dart';
 import 'package:fl_lib/src/core/ext/iter.dart';
+import 'package:fl_lib/src/view/widget/animated_size_x.dart';
 import 'package:fl_lib/src/view/widget/resizable_sheet.dart';
 import 'package:flutter/rendering.dart' show BoxHitTestResult, RenderProxyBox;
 import 'package:flutter/scheduler.dart';
@@ -373,7 +374,7 @@ class _SheetPagesHostState extends State<_SheetPagesHost> {
                       onPressed: () => stack.popPage(),
                     )
                   : null,
-              child: AnimatedSize(
+              child: AnimatedSizeX(
                 duration: context.motion(const Duration(milliseconds: 220)),
                 curve: Curves.easeOutCubic,
                 alignment: _switching ? Alignment.bottomCenter : Alignment.topCenter,

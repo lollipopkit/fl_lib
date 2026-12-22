@@ -206,4 +206,94 @@ void main() {
     await tester.pump();
     expect(tapped, ['c']);
   });
+
+  testWidgets(
+    'inserting a card and reattaching from PageView KeepAlive in the same frame does not throw',
+    (tester) async {
+      final itemsVN = ValueNotifier<List<String>>(['a']);
+      final pageCtrl = PageController();
+      addTearDown(itemsVN.dispose);
+      addTearDown(pageCtrl.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 390,
+              height: 800,
+              child: PageView(
+                controller: pageCtrl,
+                children: [
+                  _KeepAlivePage(
+                    child: ValueListenableBuilder<List<String>>(
+                      valueListenable: itemsVN,
+                      builder: (_, items, _) => AnimatedMasonry(
+                        columnWidth: 400,
+                        padding: EdgeInsets.zero,
+                        spacing: 7,
+                        children: [
+                          for (final id in items) _card(id, height: 80),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const Center(child: Text('Other Tab')),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      pageCtrl.jumpToPage(1);
+      await tester.pumpAndSettle();
+
+      // Insert a child and return to page 0 in the same frame so attach() runs
+      // before the new child's first performLayout().
+      itemsVN.value = ['a', 'b'];
+      pageCtrl.jumpToPage(0);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('b')), findsOneWidget);
+
+      // Remove the first card so 'b' starts sliding up, interrupt mid-move via
+      // KeepAlive detach/reattach, and verify 'b' finishes settling at top.
+      expect(_at(tester, 'b').dy, 87);
+      itemsVN.value = ['b'];
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(_at(tester, 'b').dy, greaterThan(0));
+      expect(_at(tester, 'b').dy, lessThan(87));
+      pageCtrl.jumpToPage(1);
+      await tester.pump();
+      pageCtrl.jumpToPage(0);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(_at(tester, 'b').dy, closeTo(0, 1));
+    },
+  );
+}
+
+class _KeepAlivePage extends StatefulWidget {
+  const _KeepAlivePage({required this.child});
+  final Widget child;
+
+  @override
+  State<_KeepAlivePage> createState() => _KeepAlivePageState();
+}
+
+class _KeepAlivePageState extends State<_KeepAlivePage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
 }

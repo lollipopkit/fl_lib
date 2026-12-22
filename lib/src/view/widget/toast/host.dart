@@ -335,10 +335,15 @@ class _RenderToastPile extends RenderBox
     markNeedsLayout();
   }
 
+  double? _lastOpen;
+
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _open.addListener(markNeedsLayout);
+    if (_lastOpen != null && _lastOpen != _open.value) {
+      markNeedsLayout();
+    }
   }
 
   @override
@@ -363,6 +368,7 @@ class _RenderToastPile extends RenderBox
   void performLayout() {
     final width = constraints.maxWidth;
     if (childCount == 0) {
+      _lastOpen = null;
       size = Size(width, 0);
       return;
     }
@@ -386,6 +392,7 @@ class _RenderToastPile extends RenderBox
     // stops taking up a place before it stops taking up height — the heights it
     // contributes to the sum below is already shrinking towards nothing.
     final open = _open.value;
+    _lastOpen = open;
     final offsets = <double>[];
     var height = 0.0;
     var stacked = 0.0;
