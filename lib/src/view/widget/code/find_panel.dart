@@ -64,15 +64,17 @@ class CodeFindPanelView extends StatelessWidget implements PreferredSizeWidget {
       margin: margin,
       alignment: Alignment.topRight,
       height: preferredSize.height,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          width: _kDefaultFindPanelWidth,
-          child: Column(
-            children: [
-              _buildFindInputView(context),
-              if (controller.value!.replaceMode) _buildReplaceInputView(context),
-            ],
+      child: InkBoundary(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: _kDefaultFindPanelWidth,
+            child: Column(
+              children: [
+                _buildFindInputView(context),
+                if (controller.value!.replaceMode) _buildReplaceInputView(context),
+              ],
+            ),
           ),
         ),
       ),

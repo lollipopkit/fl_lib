@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:fl_lib/src/view/widget/ink_boundary.dart';
 import 'package:fl_lib/src/view/widget/resizable_sheet.dart';
 
 /// Text editors retain their own caret-navigation shortcuts.
@@ -190,18 +191,23 @@ class SheetScaffold extends StatelessWidget {
       (final rows?, _) => _RowsBody(rows),
       (_, final child?) => Padding(
         padding: contentPadding,
-        // Loose, at the start: what has a size of its own — a spinner,
-        // a code capped at a width — keeps it, as in a dialog, rather
-        // than being pulled to the sheet's width. As tall as it is.
-        child: Align(
-          alignment: AlignmentDirectional.topStart,
-          heightFactor: 1,
-          // An [AlertDialog]'s, so a plain text reads as it did there.
-          child: DefaultTextStyle.merge(
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+        // Isolate ink (ListTile selectedTileColor/tileColor, hover/splash) to
+        // the body bounds so scrolled content cannot paint behind title,
+        // header, or actions.
+        child: InkBoundary(
+          // Loose, at the start: what has a size of its own — a spinner,
+          // a code capped at a width — keeps it, as in a dialog, rather
+          // than being pulled to the sheet's width. As tall as it is.
+          child: Align(
+            alignment: AlignmentDirectional.topStart,
+            heightFactor: 1,
+            // An [AlertDialog]'s, so a plain text reads as it did there.
+            child: DefaultTextStyle.merge(
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              child: child,
             ),
-            child: child,
           ),
         ),
       ),
@@ -279,14 +285,16 @@ class _RowsBody extends StatelessWidget {
     // rows are read, not scanned. What is being taken out is the room around
     // a row, which is what there is too much of when the whole sheet is four
     // of them.
-    return ListTileTheme.merge(
-      visualDensity: VisualDensity.compact,
-      minVerticalPadding: 4,
-      // Build all rows so focus traversal can reach offscreen choices. The
-      // traversal policy scrolls the newly focused row into view.
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+    return InkBoundary(
+      child: ListTileTheme.merge(
+        visualDensity: VisualDensity.compact,
+        minVerticalPadding: 4,
+        // Build all rows so focus traversal can reach offscreen choices. The
+        // traversal policy scrolls the newly focused row into view.
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Column(mainAxisSize: MainAxisSize.min, children: rows),
+        ),
       ),
     );
   }

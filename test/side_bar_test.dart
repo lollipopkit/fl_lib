@@ -276,4 +276,52 @@ void main() {
     expect(find.byIcon(Icons.add), findsOneWidget);
     expect(tester.getTopLeft(find.byIcon(Icons.add)).dy, top);
   });
+
+  testWidgets('scrolled list tile ink stays below SideBarActions', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 240,
+            height: 360,
+            child: SideBarList.builder(
+              actions: [BarAction(icon: Icons.add, label: 'New', onTap: () {})],
+              itemCount: 30,
+              itemBuilder: (_, i) => ListTile(
+                key: Key('sb-row-$i'),
+                selected: i == 0,
+                selectedTileColor: Colors.purple,
+                title: Text('host-$i'),
+                onTap: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.drag(find.byType(ListView), const Offset(0, -80));
+    await tester.pump();
+
+    final actionsRect = tester.getRect(find.byType(SideBarActions));
+    final listRect = tester.getRect(find.byType(ListView));
+    final firstTile = find.byKey(const Key('sb-row-0'), skipOffstage: false);
+    expect(tester.getRect(firstTile).top, lessThan(listRect.top));
+
+    final tileElement = tester.element(firstTile);
+    final inkMaterial = tileElement.findAncestorWidgetOfExactType<Material>();
+    expect(inkMaterial?.type, MaterialType.transparency);
+    final inkElement = tileElement.findAncestorStateOfType<State<Material>>()!.context;
+    final inkRect = tester.getRect(find.byElementPredicate((e) => e == inkElement));
+    expect(inkRect, listRect);
+    expect(inkRect.top, greaterThanOrEqualTo(actionsRect.bottom));
+    expect(
+      Material.of(tileElement),
+      paints
+        ..clipRect(rect: Offset.zero & listRect.size)
+        ..rect(color: Colors.purple),
+    );
+  });
 }
