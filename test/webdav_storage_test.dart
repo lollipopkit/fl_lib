@@ -297,6 +297,83 @@ void main() {
       expect(Webdav.formatError(WebdavException<Object?>(message: '   ')), isNull);
     });
   });
+
+  group('path traversal defenses', () {
+    test('Webdav.list drops traversal displaynames and operations reject traversal paths', () async {
+      final traversalServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => traversalServer.close(force: true));
+      traversalServer.listen((request) async {
+        await request.drain<void>();
+        request.response
+          ..statusCode = 207
+          ..headers.contentType = ContentType('application', 'xml')
+          ..write('''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/lpkt-apps/good.bak</D:href>
+    <D:propstat><D:prop><D:displayname>good.bak</D:displayname><D:resourcetype/></D:prop>
+    <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/lpkt-apps/evil</D:href>
+    <D:propstat><D:prop><D:displayname>../../.ssh/authorized_keys</D:displayname><D:resourcetype/></D:prop>
+    <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/lpkt-apps/evil2</D:href>
+    <D:propstat><D:prop><D:displayname>..\\..\\evil.bat</D:displayname><D:resourcetype/></D:prop>
+    <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>''');
+        await request.response.close();
+      });
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${traversalServer.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      expect(await webdav.list(), ['good.bak']);
+
+      for (final bad in [
+        '../evil',
+        r'..\evil',
+        '/abs',
+        'a/../b',
+        'a\x00b',
+        'a\nb',
+        '.. ',
+        '. ',
+        'C:evil',
+        '',
+      ]) {
+        await expectLater(
+          webdav.download(relativePath: bad),
+          throwsArgumentError,
+          reason: 'download must reject: $bad',
+        );
+        await expectLater(
+          webdav.upload(relativePath: bad),
+          throwsArgumentError,
+          reason: 'upload must reject: $bad',
+        );
+        await expectLater(
+          webdav.delete(bad),
+          throwsArgumentError,
+          reason: 'delete must reject: $bad',
+        );
+      }
+
+      final syncFiles = WebdavSyncFiles(() => webdav, 'sync');
+      expect(await syncFiles.list(''), hasLength(1));
+      for (final bad in ['../outside', r'..\outside', 'sub/file', '..', '.', '']) {
+        await expectLater(syncFiles.delete(bad), throwsArgumentError);
+        await expectLater(syncFiles.read(bad), throwsArgumentError);
+      }
+    });
+  });
 }
 
 const _rootProp = '''<?xml version="1.0" encoding="utf-8"?>

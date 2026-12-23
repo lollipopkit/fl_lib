@@ -98,22 +98,62 @@ final class Webdav implements RemoteStorage<String> {
     }
   }
 
+  static final _controlChars = RegExp(r'[\x00-\x1F\x7F]');
+
+  static bool _isSafeSegment(String segment) =>
+      segment.isNotEmpty &&
+      segment != '.' &&
+      segment != '..' &&
+      !segment.contains('/') &&
+      !segment.contains(r'\') &&
+      !segment.contains(':') &&
+      !segment.endsWith(' ') &&
+      !segment.endsWith('.') &&
+      !_controlChars.hasMatch(segment);
+
+  static bool _isSafeEntryName(String name) => _isSafeSegment(name);
+
+  static String _requireSafeRelativePath(String relativePath) {
+    if (relativePath.isEmpty ||
+        relativePath.startsWith('/') ||
+        relativePath.contains(r'\') ||
+        _controlChars.hasMatch(relativePath)) {
+      throw ArgumentError.value(
+        relativePath,
+        'relativePath',
+        'Invalid WebDAV relative path',
+      );
+    }
+    for (final segment in relativePath.split('/')) {
+      if (!_isSafeSegment(segment)) {
+        throw ArgumentError.value(
+          relativePath,
+          'relativePath',
+          'Path traversal is not allowed',
+        );
+      }
+    }
+    return relativePath;
+  }
+
   /// {@macro webdav_client}
   @override
   Future<void> upload({
     required String relativePath,
     String? localPath,
-  }) {
+  }) async {
+    final safe = _requireSafeRelativePath(relativePath);
     return client!.writeFile(
-      localPath ?? Paths.doc.joinPath(relativePath),
-      prefix + relativePath,
+      localPath ?? Paths.doc.joinPath(safe),
+      prefix + safe,
     );
   }
 
   /// {@macro webdav_client}
   @override
   Future<void> delete(String relativePath) async {
-    return client!.remove(prefix + relativePath);
+    final safe = _requireSafeRelativePath(relativePath);
+    return client!.remove(prefix + safe);
   }
 
   /// {@macro webdav_client}
@@ -121,10 +161,11 @@ final class Webdav implements RemoteStorage<String> {
   Future<void> download({
     required String relativePath,
     String? localPath,
-  }) {
+  }) async {
+    final safe = _requireSafeRelativePath(relativePath);
     return client!.readFile(
-      prefix + relativePath,
-      localPath ?? Paths.doc.joinPath(relativePath),
+      prefix + safe,
+      localPath ?? Paths.doc.joinPath(safe),
     );
   }
 
@@ -132,8 +173,11 @@ final class Webdav implements RemoteStorage<String> {
   @override
   Future<bool> exists(String relativePath) async {
     try {
-      final path = prefix + relativePath;
+      final safe = _requireSafeRelativePath(relativePath);
+      final path = prefix + safe;
       return await client!.exists(path);
+    } on ArgumentError {
+      rethrow;
     } catch (e) {
       Loggers.app.warning('Check if file exists in WebDAV', e);
       return false;
@@ -155,8 +199,11 @@ final class Webdav implements RemoteStorage<String> {
   @override
   Future<String?> versionTag(String relativePath) async {
     try {
-      final eTag = (await client!.readProps(prefix + relativePath))?.eTag;
+      final safe = _requireSafeRelativePath(relativePath);
+      final eTag = (await client!.readProps(prefix + safe))?.eTag;
       return eTag == null || eTag.isEmpty ? null : eTag;
+    } on ArgumentError {
+      rethrow;
     } catch (e) {
       Loggers.app.warning('WebDAV version tag', e);
       return null;
@@ -170,7 +217,7 @@ final class Webdav implements RemoteStorage<String> {
     final names = <String>[];
     for (final item in list) {
       final name = item.name;
-      if (item.isDir || name.isEmpty) continue;
+      if (item.isDir || !_isSafeEntryName(name)) continue;
       names.add(name);
     }
     return names;

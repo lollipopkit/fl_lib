@@ -16,11 +16,35 @@ import 'package:fl_lib/src/rust/api/sync_engine.dart';
 import 'package:flutter/widgets.dart';
 import 'package:webdav_client_plus/webdav_client_plus.dart';
 
-/// [run] with a path named [name] in a directory of its own, removed after.
+bool _isSafeSyncFileName(String name) =>
+    name.isNotEmpty &&
+    name != '.' &&
+    name != '..' &&
+    !name.contains('/') &&
+    !name.contains(r'\') &&
+    !name.contains('\x00') &&
+    !RegExp(r'[\x00-\x1F\x7F]').hasMatch(name);
+
+String _requireSafeSyncFileName(String name) {
+  if (!_isSafeSyncFileName(name)) {
+    throw ArgumentError.value(name, 'name', 'Invalid sync filename');
+  }
+  return name;
+}
+
+final _syncArtifactPattern = RegExp(
+  r'^(seg-[0-9a-f]{16}-[0-9]+|snap-[0-9a-f]{16}|op-[0-9a-f]+(?:-[0-9a-f]+)*)\.age$',
+);
+
+bool _isSyncArtifactName(String name) =>
+    name == FilesKeyFile._name || _syncArtifactPattern.hasMatch(name);
+
+/// [run] with a path inside a dedicated temp directory, removed after.
 Future<T> _withTempFile<T>(String name, Future<T> Function(String path) run) async {
+  _requireSafeSyncFileName(name);
   final dir = await Directory.systemTemp.createTemp('fl-sync-');
   try {
-    return await run('${dir.path}/$name');
+    return await run('${dir.path}${Platform.pathSeparator}payload');
   } finally {
     await dir.delete(recursive: true);
   }
@@ -65,16 +89,18 @@ final class WebdavSyncFiles implements SyncFiles {
 
   @override
   Future<void> write(String name, Uint8List body) async {
+    final safe = _requireSafeSyncFileName(name);
     await _mkdir();
     final (client, dir) = _resolve();
-    await client.write('$dir$name', body);
+    await client.write('$dir$safe', body);
   }
 
   @override
   Future<Uint8List?> read(String name) async {
+    final safe = _requireSafeSyncFileName(name);
     try {
       final (client, dir) = _resolve();
-      return await client.read('$dir$name');
+      return await client.read('$dir$safe');
     } catch (e) {
       if (_status(e) == 404) return null;
       rethrow;
@@ -93,15 +119,17 @@ final class WebdavSyncFiles implements SyncFiles {
     }
     return [
       for (final f in files)
-        if (!f.isDir && f.name.startsWith(prefix)) (name: f.name, at: f.modified),
+        if (!f.isDir && _isSafeSyncFileName(f.name) && f.name.startsWith(prefix))
+          (name: f.name, at: f.modified),
     ];
   }
 
   @override
   Future<void> delete(String name) async {
+    final safe = _requireSafeSyncFileName(name);
     try {
       final (client, dir) = _resolve();
-      await client.remove('$dir$name');
+      await client.remove('$dir$safe');
     } catch (e) {
       if (_status(e) != 404) rethrow;
     }
@@ -121,33 +149,43 @@ final class ICloudSyncFiles implements SyncFiles {
   static const _downloadIdle = Duration(minutes: 2);
 
   @override
-  Future<void> write(String name, Uint8List body) => _withTempFile(name, (path) async {
-    await File(path).writeAsBytes(body, flush: true);
-    await _icloud.upload(relativePath: '$_dir$name', localPath: path);
-  });
+  Future<void> write(String name, Uint8List body) async {
+    final safe = _requireSafeSyncFileName(name);
+    await _withTempFile(safe, (path) async {
+      await File(path).writeAsBytes(body, flush: true);
+      await _icloud.upload(relativePath: '$_dir$safe', localPath: path);
+    });
+  }
 
   @override
-  Future<Uint8List?> read(String name) => _withTempFile(name, (path) async {
-    try {
-      await _icloud.download(relativePath: '$_dir$name', localPath: path, idle: _downloadIdle);
-    } on TimeoutException {
-      rethrow;
-    } catch (_) {
-      if (!await _icloud.exists('$_dir$name')) return null;
-      rethrow;
-    }
-    return File(path).readAsBytes();
-  });
+  Future<Uint8List?> read(String name) async {
+    final safe = _requireSafeSyncFileName(name);
+    return _withTempFile(safe, (path) async {
+      try {
+        await _icloud.download(relativePath: '$_dir$safe', localPath: path, idle: _downloadIdle);
+      } on TimeoutException {
+        rethrow;
+      } catch (_) {
+        if (!await _icloud.exists('$_dir$safe')) return null;
+        rethrow;
+      }
+      return File(path).readAsBytes();
+    });
+  }
 
   @override
   Future<List<({String name, DateTime? at})>> list(String prefix) async => [
     for (final f in await _icloud.list())
       if (!f.isDirectory && f.relativePath.startsWith('$_dir$prefix'))
-        (name: f.relativePath.substring(_dir.length), at: f.contentChangeDate),
+        if (_isSafeSyncFileName(f.relativePath.substring(_dir.length)))
+          (name: f.relativePath.substring(_dir.length), at: f.contentChangeDate),
   ];
 
   @override
-  Future<void> delete(String name) => _icloud.delete('$_dir$name');
+  Future<void> delete(String name) async {
+    final safe = _requireSafeSyncFileName(name);
+    await _icloud.delete('$_dir$safe');
+  }
 }
 
 /// The sync key's file beside the segments: `identity.age`. The store does
@@ -508,7 +546,10 @@ final class FileLogSync {
         running.value = false;
         await _drainActiveRuns();
       }
-      final files = await store.files.list('');
+      final files = [
+        for (final f in await store.files.list(''))
+          if (_isSafeSyncFileName(f.name) && _isSyncArtifactName(f.name)) f,
+      ];
       // Delete non-key files first and identity.age last so a mid-reset network
       // failure leaves identity.age intact and preserves local cursor state.
       for (final f in files) {
