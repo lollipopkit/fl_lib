@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show OverflowBoxFit;
+import 'package:fl_lib/src/view/widget/ink_boundary.dart';
 import 'package:fl_lib/src/view/widget/sheet_pages.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -231,7 +232,11 @@ class _ResizableSheetState extends State<ResizableSheet> {
                     ),
                   ),
                 },
-              Flexible(child: widget.child),
+              Flexible(
+                // Isolate scrolled child ink from the sheet grip and leading
+                // back button when a panel sheet does not use SheetScaffold.
+                child: InkBoundary(child: widget.child),
+              ),
             ],
           ),
         );

@@ -144,10 +144,14 @@ final class SideBarList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final list = ListView.builder(
-      padding: padding,
-      itemCount: itemCount,
-      itemBuilder: itemBuilder,
+    // Isolate tile ink (hover/splash/selectedTileColor) to the list viewport
+    // so scrolled entries cannot paint behind the action row or outer chrome.
+    final list = InkBoundary(
+      child: ListView.builder(
+        padding: padding,
+        itemCount: itemCount,
+        itemBuilder: itemBuilder,
+      ),
     );
     if (actions.isEmpty) return list;
     return Column(
@@ -545,21 +549,23 @@ class SideBarActions extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final row = LayoutBuilder(
-      builder: (_, constraints) => SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        reverse: true,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minWidth: constraints.maxWidth),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < actions.length; i++) ...[
-                if (i > 0) const SizedBox(width: 4),
-                actions[i].button(),
+    final row = InkBoundary(
+      child: LayoutBuilder(
+        builder: (_, constraints) => SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          reverse: true,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: constraints.maxWidth),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < actions.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 4),
+                  actions[i].button(),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

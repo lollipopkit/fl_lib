@@ -129,6 +129,123 @@ void main() {
       isNotNull,
     );
   });
+
+  testWidgets('scrolled row ink is clipped to the rows body, not over header or actions', (
+    tester,
+  ) async {
+    final ctx = await pump(tester);
+    showRowsSheet<void>(
+      ctx,
+      title: 'servers',
+      header: const SizedBox(key: Key('header'), height: 40),
+      rows: (c) => [
+        for (var i = 0; i < 20; i++)
+          ListTile(
+            key: Key('row-$i'),
+            selected: i == 0,
+            selectedTileColor: Colors.purple,
+            title: Text('row $i'),
+            onTap: () {},
+          ),
+      ],
+      actions: (c) => [TextButton(onPressed: () {}, child: Text(libL10n.ok))],
+    );
+    await step(tester);
+
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -100));
+    await tester.pump();
+
+    final headerRect = tester.getRect(find.byKey(const Key('header')));
+    final actionsRect = tester.getRect(find.widgetWithText(TextButton, libL10n.ok));
+    final scrollRect = tester.getRect(find.byType(SingleChildScrollView));
+    final firstTile = find.byKey(const Key('row-0'));
+    expect(tester.getRect(firstTile).top, lessThan(scrollRect.top));
+
+    final tileElement = tester.element(firstTile);
+    final inkMaterial = tileElement.findAncestorWidgetOfExactType<Material>();
+    expect(inkMaterial?.type, MaterialType.transparency);
+
+    final inkElement = tileElement.findAncestorStateOfType<State<Material>>()!.context;
+    final inkRect = tester.getRect(find.byElementPredicate((e) => e == inkElement));
+    expect(inkRect, scrollRect);
+    expect(inkRect.top, greaterThanOrEqualTo(headerRect.bottom));
+    expect(inkRect.bottom, lessThanOrEqualTo(actionsRect.top));
+    expect(
+      Material.of(tileElement),
+      paints
+        ..clipRect(rect: Offset.zero & scrollRect.size)
+        ..rect(color: Colors.purple),
+    );
+  });
+
+  testWidgets('SheetScaffold child isolates scrollable ListTile ink from header and actions', (
+    tester,
+  ) async {
+    final ctx = await pump(tester);
+    showResizableSheet<void>(
+      ctx,
+      builder: (_) => SheetScaffold(
+        title: const Text('items'),
+        header: const SizedBox(key: Key('child-header'), height: 40),
+        contentPadding: EdgeInsets.zero,
+        actions: [TextButton(onPressed: () {}, child: Text(libL10n.ok))],
+        child: ListView.builder(
+          itemCount: 20,
+          itemBuilder: (_, i) => ListTile(
+            key: Key('child-row-$i'),
+            selected: i == 0,
+            selectedTileColor: Colors.purple,
+            title: Text('item $i'),
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+    await step(tester);
+
+    await tester.drag(find.byType(ListView), const Offset(0, -100));
+    await tester.pump();
+
+    final headerRect = tester.getRect(find.byKey(const Key('child-header')));
+    final actionsRect = tester.getRect(find.widgetWithText(TextButton, libL10n.ok));
+    final listRect = tester.getRect(find.byType(ListView));
+    final firstTile = find.byKey(const Key('child-row-0'), skipOffstage: false);
+    expect(tester.getRect(firstTile).top, lessThan(listRect.top));
+
+    final tileElement = tester.element(firstTile);
+    final inkMaterial = tileElement.findAncestorWidgetOfExactType<Material>();
+    expect(inkMaterial?.type, MaterialType.transparency);
+    final inkElement = tileElement.findAncestorStateOfType<State<Material>>()!.context;
+    final inkRect = tester.getRect(find.byElementPredicate((e) => e == inkElement));
+    expect(inkRect, listRect);
+    expect(inkRect.top, greaterThanOrEqualTo(headerRect.bottom));
+    expect(inkRect.bottom, lessThanOrEqualTo(actionsRect.top));
+    expect(
+      Material.of(tileElement),
+      paints
+        ..clipRect(rect: Offset.zero & listRect.size)
+        ..rect(color: Colors.purple),
+    );
+  });
+
+  testWidgets('SheetScaffold child preserves loose width and height shrink-wrap', (
+    tester,
+  ) async {
+    final ctx = await pump(tester);
+    showResizableSheet<void>(
+      ctx,
+      builder: (_) => const SheetScaffold(
+        title: Text('compact'),
+        child: SizedBox(key: Key('compact-child'), width: 80, height: 40),
+      ),
+    );
+    await step(tester);
+
+    expect(
+      tester.getSize(find.byKey(const Key('compact-child'))),
+      const Size(80, 40),
+    );
+  });
 }
 
 /// The rows sheet as it was before [SheetScaffold.rows], kept to hold the
