@@ -58,4 +58,14 @@ void main() {
     expect(rect.overlaps(spot.inflate(6)), isFalse);
     expect(rect.top, greaterThanOrEqualTo(spot.bottom));
   });
+
+  testWidgets('an open keyboard is no room for the card', (tester) async {
+    tester.view.viewInsets = const FakeViewPadding(bottom: 700);
+    // A bar over the keyboard, whose larger margin is the one below it.
+    const bar = Rect.fromLTWH(0, 300, 800, 42);
+    await pump(tester, bar);
+
+    expect(tester.takeException(), isNull);
+    expect(card(tester).bottom, lessThanOrEqualTo(size.height - 700));
+  });
 }
