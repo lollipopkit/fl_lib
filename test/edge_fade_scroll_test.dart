@@ -14,9 +14,12 @@ void main() {
 
   const ink = Color(0xFF336699);
 
-  /// A row of [itemWidth] squares in a place 400 wide.
+  /// A row of [itemWidth] squares in a place [width]x[height].
   Widget row({
+    double width = 400,
+    double height = 60,
     double itemWidth = 300,
+    double fade = EdgeFadeScroll.defaultFade,
     bool reverse = false,
     TextDirection textDirection = TextDirection.ltr,
     Color? fadeColor,
@@ -27,9 +30,10 @@ void main() {
     child: Center(
       child: RepaintBoundary(
         child: SizedBox(
-          width: 400,
-          height: 60,
+          width: width,
+          height: height,
           child: EdgeFadeRow(
+            fade: fade,
             reverse: reverse,
             fadeColor: fadeColor,
             controller: controller,
@@ -38,7 +42,7 @@ void main() {
                 Row(
                   children: [
                     for (var i = 0; i < 4; i++)
-                      Container(width: itemWidth, height: 60, color: ink),
+                      Container(width: itemWidth, height: height, color: ink),
                   ],
                 ),
           ),
@@ -64,8 +68,9 @@ void main() {
       final bytes = (await image.toByteData(
         format: ui.ImageByteFormat.rawStraightRgba,
       ))!;
+      final rowY = image.height ~/ 2;
       Color at(int x) {
-        final i = (30 * image.width + x) * 4;
+        final i = (rowY * image.width + x) * 4;
         return Color.fromARGB(
           bytes.getUint8(i + 3),
           bytes.getUint8(i),
@@ -74,7 +79,7 @@ void main() {
         );
       }
 
-      final colors = [at(1), at(image.width ~/ 2), at(image.width - 2)];
+      final colors = [at(0), at(image.width ~/ 2), at(image.width - 1)];
       image.dispose();
       return colors;
     }))!;
@@ -127,7 +132,7 @@ void main() {
     await tester.pumpWidget(
       row(textDirection: TextDirection.rtl, reverse: true),
     );
-    await scrollTo(tester, 0);
+    await tester.pump();
     expect(await faded(tester), (false, true));
   });
 
@@ -267,6 +272,54 @@ void main() {
     );
 
     expect(mask(tester), isNotNull);
+  });
+
+  testWidgets('zero fade or empty bounds skips masking', (tester) async {
+    await tester.pumpWidget(row(fade: 0));
+    expect(mask(tester), isNull);
+
+    await tester.pumpWidget(row(width: 0));
+    expect(mask(tester), isNull);
+
+    await tester.pumpWidget(row(height: 0));
+    expect(mask(tester), isNull);
+  });
+
+  testWidgets('the unfaded edge stays opaque to the outermost pixel', (
+    tester,
+  ) async {
+    await tester.pumpWidget(row());
+    final [startLeft, _, _] = await ends(tester);
+    expect(startLeft.a, 1);
+
+    await scrollTo(tester, 800);
+    final [_, _, endRight] = await ends(tester);
+    expect(endRight.a, 1);
+  });
+
+  test('negative or NaN fade is rejected', () {
+    expect(
+      () => EdgeFadeRow(fade: -1, child: const SizedBox()),
+      throwsAssertionError,
+    );
+    expect(
+      () => EdgeFadeRow(fade: double.nan, child: const SizedBox()),
+      throwsAssertionError,
+    );
+    expect(
+      () => EdgeFadeScroll(
+        fade: -1,
+        builder: (_, _) => const SizedBox(),
+      ),
+      throwsAssertionError,
+    );
+    expect(
+      () => EdgeFadeScroll(
+        fade: double.nan,
+        builder: (_, _) => const SizedBox(),
+      ),
+      throwsAssertionError,
+    );
   });
 }
 

@@ -17,7 +17,7 @@ class EdgeFadeRow extends StatelessWidget {
     this.controller,
     this.fade = EdgeFadeScroll.defaultFade,
     this.fadeColor,
-  });
+  }) : assert(fade >= 0);
 
   /// Laid out at its own width, so a `Row` in it takes no `Expanded`.
   final Widget child;
@@ -74,7 +74,7 @@ class EdgeFadeScroll extends StatefulWidget {
     this.controller,
     this.fade = defaultFade,
     this.fadeColor,
-  });
+  }) : assert(fade >= 0);
 
   /// Wide enough that what is fading reads as something continuing, narrow
   /// enough that it is not mistaken for the row being dim.
@@ -120,8 +120,10 @@ class _EdgeFadeScrollState extends State<EdgeFadeScroll> {
     // A row also gets longer, or its place narrower, with nobody scrolling,
     // which the controller does not tell.
     return NotificationListener<ScrollMetricsNotification>(
-      onNotification: (_) {
-        (context.findRenderObject() as _RenderEdgeFade?)?.follow();
+      onNotification: (notification) {
+        if (notification.depth == 0) {
+          (context.findRenderObject() as _RenderEdgeFade?)?.follow();
+        }
         return false;
       },
       child: _EdgeFade(
@@ -183,6 +185,7 @@ class _RenderEdgeFade extends RenderProxyBox {
   double _fade;
   set fade(double value) {
     if (_fade == value) return;
+    if ((_fade > 0) != (value > 0)) markNeedsCompositingBitsUpdate();
     _fade = value;
     markNeedsPaint();
   }
@@ -211,7 +214,7 @@ class _RenderEdgeFade extends RenderProxyBox {
   // Said before the row is laid out, so before it is known whether it is
   // masked at all. A row that is not pushes no layer.
   @override
-  bool get alwaysNeedsCompositing => child != null && _cover == null;
+  bool get alwaysNeedsCompositing => child != null && _cover == null && _fade > 0;
 
   /// The [_widths] last painted.
   (double, double)? _painted;
@@ -224,13 +227,14 @@ class _RenderEdgeFade extends RenderProxyBox {
 
   /// How wide the fade is at the left and at the right, in whole pixels.
   (double, double) get _widths {
+    if (!(_fade > 0) || size.isEmpty) return (0, 0);
     if (_controller.positions.length != 1) return (0, 0);
     final position = _controller.position;
     if (!position.hasPixels || !position.hasContentDimensions) return (0, 0);
     assert(position.axis == Axis.horizontal);
     final most = math.min(_fade, size.width / 2);
-    final before = math.min(position.extentBefore.roundToDouble(), most);
-    final after = math.min(position.extentAfter.roundToDouble(), most);
+    final before = position.extentBefore.roundToDouble().clamp(0.0, most);
+    final after = position.extentAfter.roundToDouble().clamp(0.0, most);
     // By the way the row runs, which `reverse` turns as well as the text
     // direction.
     return position.axisDirection == AxisDirection.left
@@ -288,7 +292,12 @@ class _RenderEdgeFade extends RenderProxyBox {
     if (_shader case final shader? when _shaderFor == key) return shader;
     _shaderFor = key;
     return _shader = LinearGradient(
-      colors: const [_clear, _opaque, _opaque, _clear],
+      colors: [
+        left > 0 ? _clear : _opaque,
+        _opaque,
+        _opaque,
+        right > 0 ? _clear : _opaque,
+      ],
       stops: [0, left / size.width, 1 - right / size.width, 1],
     ).createShader(Offset.zero & size);
   }
