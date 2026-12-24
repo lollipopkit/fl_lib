@@ -34,7 +34,6 @@ dependencies:
       path: flutter_secure_storage
   flutter_svg: ^2.2.1
   freezed_annotation: ^3.0.0
-  hive_ce: ^2.11.3
   hive_ce_flutter: ^2.3.1
   icloud_storage_plus: ^4.0.0
   image: ^4.2.0
@@ -89,7 +88,6 @@ dev_dependencies:
   freezed: ^4.0.1
   json_serializable: ^6.8.0
   riverpod_generator: ^4.0.3
-  riverpod_lint: ^3.1.3
 
 flutter:
   plugin:
