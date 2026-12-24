@@ -67,6 +67,7 @@ Note: `AdaptiveReorderableList<T>` still exists and is exported.
 - **Exports**: Maintain `lib/fl_lib.dart` directly, preserving manual `show`/`hide` exports (`src/core/lkc/auth.dart hide LkcIdp`, `src/rust/api/*.dart`) and `src/view/component_styles.dart`.
 - **Theme exports**: Edit `lib/theme.dart` for `src/theme/**`.
 - **Optional scanner package**: `packages/fl_lib_scan/` (`BarcodeScannerPage`); if consumed via `git:` instead of a submodule, pin both `fl_lib` and `fl_lib_scan` to the same 40-char commit SHA.
+- **Lints**: `packages/fl_lib_lints/` (`analysis_server_plugin`). A component that replaces a raw widget gets a row in `SKILL.md`'s replacement map and an entry in `lib/src/raw.dart`; `dart test` there compares the two. Its `analyzer` constraint moves with the Dart SDK.
 - **Codegen & checks**:
   - Localization: edit `lib/generated/l10n/source/app_*.arb`, then run `flutter gen-l10n`.
   - Freezed / Riverpod / JSON: `dart run build_runner build --delete-conflicting-outputs`.

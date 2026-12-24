@@ -39,6 +39,13 @@ jobs:
           dart format --output=none --set-exit-if-changed .
           dart analyze
 
+      - name: Check fl_lib_lints
+        working-directory: packages/fl_lib_lints
+        run: |
+          dart pub get
+          dart analyze
+          dart test
+
       - name: Check example
         working-directory: example
         run: |
