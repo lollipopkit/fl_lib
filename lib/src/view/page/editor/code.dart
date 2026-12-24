@@ -7,9 +7,9 @@ import 'dart:typed_data';
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_highlight/themes/a11y-light.dart';
-import 'package:flutter_highlight/themes/monokai.dart';
 import 'package:re_editor/re_editor.dart';
+import 'package:re_highlight/styles/a11y-light.dart';
+import 'package:re_highlight/styles/monokai.dart';
 
 const _kSoftWrap = false;
 const _kEnableHighlight = true;
@@ -222,7 +222,7 @@ class _EditorPageState extends State<EditorPage> {
     if (context.isDark) {
       _codeTheme = widget.args?.darkTheme?.theme ?? monokaiTheme;
     } else {
-      _codeTheme = widget.args?.lightTheme?.theme ?? a11yLightTheme;
+      _codeTheme = widget.args?.lightTheme?.theme ?? a11YLightTheme;
     }
     if (!_previewing) _focusNode.requestFocus();
   }

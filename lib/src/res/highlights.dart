@@ -1,7 +1,7 @@
 // ignore_for_file: constant_identifier_names
 import 'package:flutter/widgets.dart';
-import 'package:flutter_highlight/theme_map.dart';
 import 'package:re_editor/re_editor.dart';
+import 'package:re_highlight/styles/all.dart';
 import 'package:re_highlight/languages/apache.dart';
 import 'package:re_highlight/languages/applescript.dart';
 import 'package:re_highlight/languages/arduino.dart';
@@ -173,10 +173,57 @@ enum HighlightTheme {
 
   /// Returns the corresponding theme colors map.
   Map<String, TextStyle>? get theme {
-    return themeMap[themeMapKey];
+    return builtinAllThemes[_reHighlightKey];
   }
 
-  /// Returns the corresponding key in flutter_highlight's theme map.
+  /// Key in `re_highlight`'s [builtinAllThemes], mapping legacy highlight.js
+  /// theme names that moved under `base16-*` or changed punctuation.
+  String get _reHighlightKey {
+    return switch (this) {
+      HighlightTheme.atelier_cave_dark => 'base16-atelier-cave',
+      HighlightTheme.atelier_cave_light => 'base16-atelier-cave-light',
+      HighlightTheme.atelier_dune_dark => 'base16-atelier-dune',
+      HighlightTheme.atelier_dune_light => 'base16-atelier-dune-light',
+      HighlightTheme.atelier_estuary_dark => 'base16-atelier-estuary',
+      HighlightTheme.atelier_estuary_light => 'base16-atelier-estuary-light',
+      HighlightTheme.atelier_forest_dark => 'base16-atelier-forest',
+      HighlightTheme.atelier_forest_light => 'base16-atelier-forest-light',
+      HighlightTheme.atelier_heath_dark => 'base16-atelier-heath',
+      HighlightTheme.atelier_heath_light => 'base16-atelier-heath-light',
+      HighlightTheme.atelier_lakeside_dark => 'base16-atelier-lakeside',
+      HighlightTheme.atelier_lakeside_light => 'base16-atelier-lakeside-light',
+      HighlightTheme.atelier_plateau_dark => 'base16-atelier-plateau',
+      HighlightTheme.atelier_plateau_light => 'base16-atelier-plateau-light',
+      HighlightTheme.atelier_savanna_dark => 'base16-atelier-savanna',
+      HighlightTheme.atelier_savanna_light => 'base16-atelier-savanna-light',
+      HighlightTheme.atelier_seaside_dark => 'base16-atelier-seaside',
+      HighlightTheme.atelier_seaside_light => 'base16-atelier-seaside-light',
+      HighlightTheme.atelier_sulphurpool_dark => 'base16-atelier-sulphurpool',
+      HighlightTheme.atelier_sulphurpool_light =>
+        'base16-atelier-sulphurpool-light',
+      HighlightTheme.darcula => 'base16-darcula',
+      HighlightTheme.dracula => 'base16-dracula',
+      HighlightTheme.github_gist => 'github',
+      HighlightTheme.gruvbox_dark => 'base16-gruvbox-dark-medium',
+      HighlightTheme.gruvbox_light => 'base16-gruvbox-light-medium',
+      HighlightTheme.hopscotch => 'base16-hopscotch',
+      HighlightTheme.kimbie_dark => 'kimbie-dark',
+      HighlightTheme.kimbie_light => 'kimbie-light',
+      HighlightTheme.ocean => 'base16-ocean',
+      HighlightTheme.qtcreator_dark => 'qtcreator-dark',
+      HighlightTheme.qtcreator_light => 'qtcreator-light',
+      HighlightTheme.railscasts => 'base16-railscasts',
+      HighlightTheme.solarized_dark => 'base16-solarized-dark',
+      HighlightTheme.solarized_light => 'base16-solarized-light',
+      HighlightTheme.tomorrow => 'base16-tomorrow',
+      HighlightTheme.tomorrow_night => 'base16-tomorrow-night',
+      HighlightTheme.tomorrow_night_eighties => 'base16-eighties',
+      HighlightTheme.zenburn => 'base16-zenburn',
+      _ => themeMapKey,
+    };
+  }
+
+  /// Stable serialized key persisted in user settings.
   String get themeMapKey {
     return switch (this) {
       HighlightTheme.defaultTheme => 'default',
