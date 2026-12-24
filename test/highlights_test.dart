@@ -2,9 +2,13 @@ import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('all highlight themes resolve to flutter_highlight theme maps', () {
+  test('all highlight themes resolve to non-empty re_highlight theme maps', () {
     for (final theme in HighlightTheme.values) {
-      expect(theme.theme, isNotNull, reason: theme.name);
+      final map = theme.theme;
+      expect(map, isNotNull, reason: theme.name);
+      expect(map, isNotEmpty, reason: theme.name);
+      expect(map!.containsKey('root'), isTrue, reason: theme.name);
+      expect(HighlightTheme.fromThemeMapKey(theme.themeMapKey), theme);
     }
   });
 

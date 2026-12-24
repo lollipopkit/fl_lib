@@ -105,14 +105,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.0.1"
-  choice:
-    dependency: transitive
-    description:
-      name: choice
-      sha256: "52d07065e8056beba5b26cff7786134cbfa24927b1f5bf60a05d50058597b2d9"
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.3.2"
   cli_util:
     dependency: transitive
     description:
@@ -364,14 +356,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "13.2.0"
-  flutter_highlight:
-    dependency: transitive
-    description:
-      name: flutter_highlight
-      sha256: "7b96333867aa07e122e245c033b8ad622e4e3a42a1a2372cbb098a2541d8782c"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.7.0"
   flutter_lints:
     dependency: "direct dev"
     description:
@@ -541,14 +525,6 @@ packages:
       url: "https://github.com/lollipopkit/gtk.dart"
     source: git
     version: "2.1.0"
-  highlight:
-    dependency: transitive
-    description:
-      name: highlight
-      sha256: "5353a83ffe3e3eca7df0abfb72dcf3fa66cc56b953728e7113ad4ad88497cf21"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.7.0"
   hive_ce:
     dependency: transitive
     description:
@@ -1078,14 +1054,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.1.1"
-  responsive_framework:
-    dependency: transitive
-    description:
-      name: responsive_framework
-      sha256: a8e1c13d4ba980c60cbf6fa1e9907cd60662bf2585184d7c96ca46c43de91552
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.5.1"
   riverpod:
     dependency: transitive
     description:

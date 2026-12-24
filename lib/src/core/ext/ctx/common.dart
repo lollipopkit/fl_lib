@@ -1,9 +1,9 @@
 import 'package:fl_lib/generated/l10n/lib_l10n.dart';
 import 'package:fl_lib/generated/l10n/lib_l10n_en.dart';
 import 'package:fl_lib/src/core/ext/ctx/sheet.dart';
+import 'package:fl_lib/src/core/utils/responsive.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:responsive_framework/responsive_framework.dart';
 
 extension ContextX on BuildContext {
   /// Pops the current route off the navigator if possible.
