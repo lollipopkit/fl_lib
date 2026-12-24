@@ -65,8 +65,7 @@ class CodeFindPanelView extends StatelessWidget implements PreferredSizeWidget {
       alignment: Alignment.topRight,
       height: preferredSize.height,
       child: InkBoundary(
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
+        child: EdgeFadeRow(
           child: SizedBox(
             width: _kDefaultFindPanelWidth,
             child: Column(

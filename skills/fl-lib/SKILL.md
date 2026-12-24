@@ -46,6 +46,8 @@ Always prefer the right column in apps using `fl_lib`:
 | `AppBar` | `CustomAppBar` or `SwitcherBar` | Auto `PaneScope` close button + `WindowControlsInset` |
 | `ValueListenableBuilder` | `listenable.listenVal((v) => ...)` / `ValBuilder` | Concise reactive rebuilds (`RNode` uses `.listen(() => ...)`) |
 
+**A row of controls that scrolls sideways** (tabs, filters, chips, keys) is an `EdgeFadeRow(child: ..., padding: ...)`, never a bare horizontal `SingleChildScrollView`: it fades at whichever end has more behind it. One that needs another scroll view (`ListView.builder`, `ReorderableListView`) builds it in an `EdgeFadeScroll`. Not for content that scrolls sideways: code, logs, tables, drawings.
+
 Primary CTAs like `FilledButton.icon` / `FilledButton.tonalIcon` and standard `ListTile` rows (paired with `SwitchX`) remain idiomatic alongside `fl_lib`.
 
 ## Reference Guide

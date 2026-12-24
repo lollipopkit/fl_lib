@@ -15,8 +15,8 @@ class TagSwitcher extends StatelessWidget implements PreferredSizeWidget {
   /// {@macro tag-swicther-empty}
   final String initTag;
 
-  /// If true, the tags will be wrapped in a [SingleChildScrollView].
-  /// Or in a [Wrap].
+  /// If true, the tags are one line that scrolls, faded where it runs off
+  /// ([EdgeFadeScroll]). Or a [Wrap].
   final bool singleLine;
 
   /// If true, the tags will be reversed.
@@ -97,16 +97,19 @@ class TagSwitcher extends StatelessWidget implements PreferredSizeWidget {
   }
 
   Widget _buildListView(List<String> items, ChoiceController<String> state) {
-    return ListView.builder(
-      scrollDirection: Axis.horizontal,
-      shrinkWrap: shrinkWrap,
-      itemCount: items.length,
-      reverse: reversed,
-      padding: padding,
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return _buildItem(item, state);
-      },
+    return EdgeFadeScroll(
+      builder: (_, controller) => ListView.builder(
+        controller: controller,
+        scrollDirection: Axis.horizontal,
+        shrinkWrap: shrinkWrap,
+        itemCount: items.length,
+        reverse: reversed,
+        padding: padding,
+        itemBuilder: (context, index) {
+          final item = items[index];
+          return _buildItem(item, state);
+        },
+      ),
     );
   }
 

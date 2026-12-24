@@ -79,6 +79,12 @@ Toast.dismissAll();
   - `obscureText: true` adds a compact eye toggle and supports async `onReveal` gate; cannot be combined with `suffix != null`.
 - `InputDropdown<T>({required value, required items, required itemText, onChanged, label, icon, noWrap = false})` — identical form geometry to `Input`, opens `showContextMenu`.
 
+### `EdgeFadeRow` / `EdgeFadeScroll`
+- `EdgeFadeRow({required child, EdgeInsetsGeometry? padding, bool reverse = false, ScrollController? controller, double fade = 32, Color? fadeColor})`: a row of controls that scrolls sideways and fades at whichever end has more behind it, by the way it runs (RTL and `reverse` included).
+- `EdgeFadeScroll({required builder, controller, fade, fadeColor})`: the same around a scroll view of another kind; `builder(context, controller)` has to give it the controller.
+- `fadeColor`: only where the row is over one opaque colour, whose ends are then painted instead of masked (no `saveLayer`).
+- The fade is painted, not built: the child keeps its state while it comes and goes. In a test: `tester.renderObject(find.byType(EdgeFadeScroll)).debugLayer` is null where nothing is faded.
+
 ### `SegmentedTabs<T>`
 - `SegmentedTabs<T>({required segments, required selected, required onSelected, bool expand = false, bool collapse = false, Color? trackColor})`
   - Every `SegmentedTab.value` must be unique.

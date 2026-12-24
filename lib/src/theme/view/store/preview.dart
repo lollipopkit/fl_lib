@@ -99,8 +99,7 @@ class _ThemeStorePreviewState extends State<ThemeStorePreview> {
               runSpacing: 9,
               children: [
                 if (showVariantBar)
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
+                  EdgeFadeRow(
                     child: SegmentedTabs<ThemeVariant>(
                       segments: [
                         for (final variant in _theme.variants)
