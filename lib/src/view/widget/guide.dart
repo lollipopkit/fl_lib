@@ -104,7 +104,11 @@ class GuideView extends StatelessWidget {
                   ),
           ),
         ),
-        _place(card, spot, MediaQuery.paddingOf(context)),
+        _place(
+          card,
+          spot,
+          MediaQuery.paddingOf(context) + MediaQuery.viewInsetsOf(context),
+        ),
       ],
     );
   }
@@ -138,7 +142,7 @@ final class _CardBesideSpot extends SingleChildLayoutDelegate {
 
   final Rect spot;
 
-  /// System bars and cutouts, which the card stays clear of.
+  /// System bars, cutouts and an open keyboard, which the card stays clear of.
   final EdgeInsets safe;
 
   static const _gap = 20.0;
