@@ -115,7 +115,13 @@ class GuideView extends StatelessWidget {
 
   Widget _place(Widget card, Rect? spot, EdgeInsets safe) {
     if (spot == null) {
-      return Positioned(left: 13, right: 13, bottom: 13, child: card);
+      return Positioned.fill(
+        left: _CardBesideSpot._edge,
+        top: _CardBesideSpot._edge,
+        right: _CardBesideSpot._edge,
+        bottom: _CardBesideSpot._edge,
+        child: Align(alignment: Alignment.bottomCenter, child: card),
+      );
     }
     return Positioned.fill(
       child: CustomSingleChildLayout(
@@ -146,6 +152,9 @@ final class _CardBesideSpot extends SingleChildLayoutDelegate {
   final EdgeInsets safe;
 
   static const _gap = 20.0;
+
+  /// Between the card and the edges where it cannot have [_gap].
+  static const _edge = 13.0;
   static const _maxWidth = 360.0;
 
   @override
@@ -153,7 +162,7 @@ final class _CardBesideSpot extends SingleChildLayoutDelegate {
     final room = safe.deflateSize(constraints.biggest);
     return BoxConstraints(
       maxWidth: math.max(0, math.min(_maxWidth, room.width - 2 * _gap)),
-      maxHeight: math.max(0, room.height - 2 * _gap),
+      maxHeight: math.max(0, room.height - 2 * _edge),
     );
   }
 
@@ -183,7 +192,7 @@ final class _CardBesideSpot extends SingleChildLayoutDelegate {
     }
     return Offset(
       area.center.dx - card.width / 2,
-      area.bottom - 13 - card.height,
+      area.bottom - _edge - card.height,
     );
   }
 
@@ -351,14 +360,18 @@ final class _GuideCard extends StatelessWidget {
                 ),
               ],
             ),
-            Padding(
-              padding: const EdgeInsets.only(right: 8, top: 3, bottom: 13),
-              child: Text(
-                body,
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.35,
-                  color: scheme.onSurfaceVariant,
+            // What gives where the room is short — a phone on its side with the
+            // keyboard up — so that the buttons never do.
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.only(right: 8, top: 3, bottom: 13),
+                child: Text(
+                  body,
+                  style: TextStyle(
+                    fontSize: 14,
+                    height: 1.35,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
               ),
             ),

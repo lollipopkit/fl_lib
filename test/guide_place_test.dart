@@ -68,4 +68,40 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(card(tester).bottom, lessThanOrEqualTo(size.height - 700));
   });
+
+  testWidgets('short of room, the text scrolls and the button stays', (
+    tester,
+  ) async {
+    Future<void> check(Rect? spot, double bottom) async {
+      var done = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: const [LibLocalizations.delegate],
+          supportedLocales: LibLocalizations.supportedLocales,
+          home: GuideView(
+            steps: [GuideStep(title: 'Keys', body: body * 6, spot: spot)],
+            step: 0,
+            onStep: (_) {},
+            onDone: () => done++,
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final button = find.byType(TextButton);
+      expect(tester.getRect(button).bottom, lessThanOrEqualTo(bottom));
+      await tester.tap(button);
+      expect(done, 1);
+    }
+
+    // A phone on its side, the keyboard up and a bar over it.
+    tester.view.physicalSize = const Size(874, 402);
+    tester.view.devicePixelRatio = 1;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 209);
+    addTearDown(tester.view.reset);
+    await check(const Rect.fromLTWH(0, 151, 874, 42), 402 - 209);
+
+    tester.view.viewInsets = FakeViewPadding.zero;
+    tester.view.physicalSize = const Size(874, 190);
+    await check(null, 190);
+  });
 }
