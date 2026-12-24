@@ -337,41 +337,54 @@ final class _GuideCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: title == null
-                      ? const SizedBox.shrink()
-                      : Text(
-                          title,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                ),
-                // No label on it: every word here would need translating to
-                // say what a ✕ already says.
-                IconButton(
-                  icon: const Icon(Icons.close, size: 18),
-                  color: scheme.onSurfaceVariant,
-                  tooltip: libL10n.close,
-                  onPressed: onSkip,
-                ),
-              ],
-            ),
             // What gives where the room is short — a phone on its side with the
-            // keyboard up — so that the buttons never do.
+            // keyboard up — so that the button never does. By step: the next
+            // one starts at its top.
             Flexible(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.only(right: 8, top: 3, bottom: 13),
-                child: Text(
-                  body,
-                  style: TextStyle(
-                    fontSize: 14,
-                    height: 1.35,
-                    color: scheme.onSurfaceVariant,
-                  ),
+                key: ValueKey(step),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: title == null
+                              ? const SizedBox.shrink()
+                              : Text(
+                                  title,
+                                  style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                        ),
+                        // No label on it: every word here would need
+                        // translating to say what a ✕ already says.
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          color: scheme.onSurfaceVariant,
+                          tooltip: libL10n.close,
+                          onPressed: onSkip,
+                        ),
+                      ],
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        right: 8,
+                        top: 3,
+                        bottom: 13,
+                      ),
+                      child: Text(
+                        body,
+                        style: TextStyle(
+                          fontSize: 14,
+                          height: 1.35,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

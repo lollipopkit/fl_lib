@@ -101,7 +101,38 @@ void main() {
     await check(const Rect.fromLTWH(0, 151, 874, 42), 402 - 209);
 
     tester.view.viewInsets = FakeViewPadding.zero;
-    tester.view.physicalSize = const Size(874, 190);
-    await check(null, 190);
+    for (final height in [190.0, 110.0]) {
+      tester.view.physicalSize = Size(874, height);
+      await check(null, height);
+    }
+  });
+
+  testWidgets('a step starts at its top, wherever the last was left', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(400, 190);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Future<void> show(int step) => tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: const [LibLocalizations.delegate],
+        supportedLocales: LibLocalizations.supportedLocales,
+        home: GuideView(
+          steps: [GuideStep(body: body * 6), GuideStep(body: body * 6)],
+          step: step,
+          onStep: (_) {},
+          onDone: () {},
+        ),
+      ),
+    );
+    double offset() =>
+        tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
+
+    await show(0);
+    await tester.drag(find.byType(Scrollable), const Offset(0, -60));
+    await tester.pump();
+    expect(offset(), greaterThan(0));
+    await show(1);
+    expect(offset(), 0);
   });
 }
