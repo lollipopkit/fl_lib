@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:fl_lib/src/core/rust.dart';
 import 'package:fl_lib/src/rust/api/highlight.dart' as rust_hl;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show InlineSpan, TextSpan, TextStyle;
 import 'package:re_editor/re_editor.dart';
 
 /// Maximum number of per-line decoded span lists cached on the Dart side.
@@ -250,6 +251,107 @@ final class _CachedLineSpans {
   final List<CodeHighlightSpan> spans;
 
   const _CachedLineSpans(this.limit, this.text, this.spans);
+}
+
+/// Highlights [code] into a [TextSpan] using `fl_lib`'s pure-Rust `syntect` +
+/// `two-face` engine.
+///
+/// Returns `null` when native Rust is not initialized ([FlRust.ready] is
+/// false), [code] is empty, or [language] is empty/unsupported.
+///
+/// Per-line tokenization is bounded to [maxLineUtf16Len] (`>= 0`) so a
+/// minified line never stalls the UI isolate; any suffix beyond that offset is
+/// preserved as plain text. Passing `0` skips tokenization and returns plain
+/// text for supported languages.
+TextSpan? highlightCodeToTextSpan({
+  required String code,
+  required String language,
+  required TextStyle baseStyle,
+  required Map<String, TextStyle> theme,
+  int maxLineUtf16Len = _kDefaultMaxHighlightUtf16,
+}) {
+  RangeError.checkNotNegative(maxLineUtf16Len, 'maxLineUtf16Len');
+  if (!FlRust.ready || code.isEmpty || language.trim().isEmpty) {
+    return null;
+  }
+  if (maxLineUtf16Len == 0 || theme.isEmpty) {
+    return rust_hl.highlightSupportsLanguage(languageHint: language)
+        ? TextSpan(text: code, style: baseStyle)
+        : null;
+  }
+  final clampedMaxLen = maxLineUtf16Len > 0xFFFFFFFF
+      ? 0xFFFFFFFF
+      : maxLineUtf16Len;
+  final session = rust_hl.CodeHighlightSession(languageHint: language);
+  try {
+    if (!session.hasSyntax()) return null;
+    final names = RustCodeHighlightDelegate._scopeNames ??=
+        rust_hl.highlightScopeNames();
+    final lines = code.split('\n');
+    session.setText(text: code);
+    final rawLines = session.highlightRange(
+      startLine: 0,
+      count: lines.length,
+      maxUtf16Len: clampedMaxLen,
+    );
+
+    final children = <InlineSpan>[];
+    final plain = StringBuffer();
+
+    void flushPlain() {
+      if (plain.isEmpty) return;
+      children.add(TextSpan(text: plain.toString()));
+      plain.clear();
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      final raw = i < rawLines.length ? rawLines[i] : null;
+      var cursor = 0;
+      if (raw != null && raw.length >= 3) {
+        final limit = line.length;
+        for (var j = 0; j + 2 < raw.length; j += 3) {
+          final start = raw[j].clamp(cursor, limit);
+          final end = raw[j + 1].clamp(start, limit);
+          if (start > cursor) {
+            plain.write(line.substring(cursor, start));
+          }
+          if (end > start) {
+            final scopeId = raw[j + 2];
+            final className =
+                scopeId > 0 && scopeId < names.length ? names[scopeId] : null;
+            final tokenStyle = className != null ? theme[className] : null;
+            if (tokenStyle != null) {
+              flushPlain();
+              children.add(
+                TextSpan(text: line.substring(start, end), style: tokenStyle),
+              );
+            } else {
+              plain.write(line.substring(start, end));
+            }
+          }
+          cursor = end;
+        }
+      }
+      if (cursor < line.length) {
+        plain.write(line.substring(cursor));
+      }
+      if (i + 1 < lines.length) {
+        plain.write('\n');
+      }
+    }
+    flushPlain();
+
+    if (children.length == 1) {
+      final only = children.first;
+      if (only is TextSpan && only.children == null) {
+        return TextSpan(text: only.text, style: baseStyle.merge(only.style));
+      }
+    }
+    return TextSpan(style: baseStyle, children: children);
+  } finally {
+    session.dispose();
+  }
 }
 
 /// Minimal line-range diff between two [CodeLines] snapshots.
