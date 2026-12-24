@@ -27,6 +27,29 @@ void main() {
   }
 
   // Pure-Dart tests: run even in CI jobs that do not build `fl_lib_ffi`.
+  test('highlightCodeToTextSpan returns null before FlRust is ready and rejects negative limit', () {
+    const baseStyle = TextStyle(fontSize: 12);
+    expect(
+      highlightCodeToTextSpan(
+        code: 'final x = 1;',
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: const {},
+      ),
+      isNull,
+    );
+    expect(
+      () => highlightCodeToTextSpan(
+        code: 'final x = 1;',
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: const {},
+        maxLineUtf16Len: -1,
+      ),
+      throwsRangeError,
+    );
+  });
+
   group('diffCodeLinesForHighlight', () {
     test('produces minimal 1-line diff on single-line edit in 5,000-line doc', () {
       final raw = List<CodeLine>.generate(5000, (i) => CodeLine('line_$i'));
@@ -644,5 +667,149 @@ void main() {
       },
       skip: Platform.isWindows,
     );
+
+    test('highlightCodeToTextSpan styles known languages and preserves text verbatim', () {
+      const baseStyle = TextStyle(fontSize: 12, color: Color(0xffcccccc));
+      const theme = <String, TextStyle>{
+        'keyword': TextStyle(color: Color(0xfff92672)),
+        'string': TextStyle(color: Color(0xffe6db74)),
+        'number': TextStyle(color: Color(0xffae81ff)),
+        'comment': TextStyle(color: Color(0xff75715e)),
+        'title': TextStyle(color: Color(0xffa6e22e)),
+      };
+
+      // CJK + emoji surrogate pair before tokens verifies UTF-16 offset alignment.
+      const dartCode = 'final s = "中文🚀"; final n = 42;\n\n// comment\n';
+      final dartSpan = highlightCodeToTextSpan(
+        code: dartCode,
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+      );
+      expect(dartSpan, isNotNull);
+      expect(dartSpan!.toPlainText(), dartCode);
+      final dartChildren = dartSpan.children!.whereType<TextSpan>().toList();
+      final numSpan = dartChildren.firstWhere((s) => s.text == '42');
+      expect(numSpan.style?.color, theme['number']?.color);
+
+      // Aliases (js, py, sh) and CRLF line endings.
+      for (final (lang, sample) in const [
+        ('js', 'function hi() {\r\n  return "ok";\r\n}'),
+        ('py', 'def hi():\n    return 1'),
+        ('sh', 'echo "hello"'),
+      ]) {
+        final span = highlightCodeToTextSpan(
+          code: sample,
+          language: lang,
+          baseStyle: baseStyle,
+          theme: theme,
+        );
+        expect(span, isNotNull, reason: lang);
+        expect(span!.toPlainText(), sample, reason: lang);
+        expect(
+          span.children!.whereType<TextSpan>().any((s) => s.style != null),
+          isTrue,
+          reason: lang,
+        );
+      }
+
+      // Bounding per-line tokenization keeps suffix unstyled and intact,
+      // including when the limit falls mid-surrogate-pair.
+      final longLine = 'final x = "${'a' * 100}"; final tail = 99;';
+      final bounded = highlightCodeToTextSpan(
+        code: longLine,
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+        maxLineUtf16Len: 12,
+      );
+      expect(bounded, isNotNull);
+      expect(bounded!.toPlainText(), longLine);
+      final lastSpan = bounded.children!.last as TextSpan;
+      expect(lastSpan.style, isNull);
+      expect(lastSpan.text, contains('final tail = 99;'));
+
+      const emojiLine = 'final s = "🚀";';
+      final midSurrogate = highlightCodeToTextSpan(
+        code: emojiLine,
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+        maxLineUtf16Len: 12,
+      );
+      expect(midSurrogate, isNotNull);
+      expect(midSurrogate!.toPlainText(), emojiLine);
+
+      // maxLineUtf16Len=0 and empty theme return a flat plain TextSpan for
+      // supported languages without wrapping in children.
+      final zeroLimit = highlightCodeToTextSpan(
+        code: 'final x = 1;',
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+        maxLineUtf16Len: 0,
+      );
+      expect(zeroLimit, isNotNull);
+      expect(zeroLimit!.children, isNull);
+      expect(zeroLimit.text, 'final x = 1;');
+
+      final emptyTheme = highlightCodeToTextSpan(
+        code: 'final x = 1;',
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: const {},
+      );
+      expect(emptyTheme, isNotNull);
+      expect(emptyTheme!.children, isNull);
+      expect(emptyTheme.text, 'final x = 1;');
+
+      // Single styled token unwraps into a flat merged TextSpan.
+      final singleToken = highlightCodeToTextSpan(
+        code: '42',
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+      );
+      expect(singleToken, isNotNull);
+      expect(singleToken!.children, isNull);
+      expect(singleToken.text, '42');
+      expect(singleToken.style?.color, theme['number']?.color);
+      expect(singleToken.style?.fontSize, baseStyle.fontSize);
+
+      // >512 lines multi-line block comment stays exact past checkpoint/cache bounds.
+      final manyLines = '/*\n${List.filled(598, 'inside comment').join('\n')}\n*/\nfinal after = 1;';
+      final bigSpan = highlightCodeToTextSpan(
+        code: manyLines,
+        language: 'dart',
+        baseStyle: baseStyle,
+        theme: theme,
+      );
+      expect(bigSpan, isNotNull);
+      expect(bigSpan!.toPlainText(), manyLines);
+      final bigChildren = bigSpan.children!.whereType<TextSpan>().toList();
+      expect(
+        bigChildren.lastWhere((s) => s.text == '1').style?.color,
+        theme['number']?.color,
+      );
+
+      // Unknown, plaintext, whitespace, or empty inputs return null.
+      for (final (lang, sample) in const [
+        ('no-such-lang', 'hello'),
+        ('plaintext', 'hello'),
+        ('   ', 'hello'),
+        ('dart', ''),
+      ]) {
+        expect(
+          highlightCodeToTextSpan(
+            code: sample,
+            language: lang,
+            baseStyle: baseStyle,
+            theme: theme,
+          ),
+          isNull,
+          reason: '$lang / $sample',
+        );
+      }
+    });
   });
 }
