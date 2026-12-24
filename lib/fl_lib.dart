@@ -176,6 +176,7 @@ export 'src/view/widget/code/ctx_menu.dart';
 export 'src/view/widget/code/find_panel.dart';
 export 'src/view/widget/color_picker.dart';
 export 'src/view/widget/dispose_with.dart';
+export 'src/view/widget/edge_fade_scroll.dart';
 export 'src/view/widget/error.dart';
 export 'src/view/widget/empty_pane.dart';
 export 'src/view/widget/page_columns.dart';

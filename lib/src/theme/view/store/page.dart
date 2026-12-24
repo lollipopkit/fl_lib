@@ -596,8 +596,7 @@ extension on _ThemeStorePageState {
           padding: const EdgeInsets.fromLTRB(13, 0, 13, 11),
           child: Align(
             alignment: Alignment.centerLeft,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
+            child: EdgeFadeRow(
               child: SegmentedTabs<String>(
                 segments: [
                   for (final variant in theme.variants)

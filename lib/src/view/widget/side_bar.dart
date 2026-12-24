@@ -551,8 +551,7 @@ class SideBarActions extends StatelessWidget {
   Widget build(BuildContext context) {
     final row = InkBoundary(
       child: LayoutBuilder(
-        builder: (_, constraints) => SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
+        builder: (_, constraints) => EdgeFadeRow(
           reverse: true,
           child: ConstrainedBox(
             constraints: BoxConstraints(minWidth: constraints.maxWidth),
