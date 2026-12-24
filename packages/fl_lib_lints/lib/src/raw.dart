@@ -14,6 +14,8 @@ final class Replacement {
     this.use, {
     this.constructor,
     this.arguments = const {},
+    this.requiredArguments = const {},
+    this.nonNullableArguments = const {},
     this.unless,
   });
 
@@ -27,6 +29,14 @@ final class Replacement {
   /// The raw constructor's arguments that [constructor] has, by the name they
   /// have there. A call with any other is not rewritten.
   final Map<String, String> arguments;
+
+  /// Raw argument names that must be present in the call because the
+  /// replacement requires them.
+  final Set<String> requiredArguments;
+
+  /// Raw argument names whose value must be statically non-nullable in the
+  /// replacement even though the raw constructor accepts `null`.
+  final Set<String> nonNullableArguments;
 
   /// Whether a call with these arguments is for something [use] does not do.
   final bool Function(ArgumentList arguments)? unless;
@@ -142,6 +152,7 @@ const rawWidgets = {
       'scrolledUnderElevation': 'scrolledUnderElevation',
       'surfaceTintColor': 'surfaceTintColor',
     },
+    nonNullableArguments: {'scrolledUnderElevation', 'surfaceTintColor'},
   ),
   'Card': Replacement(
     'CardX',
@@ -152,12 +163,15 @@ const rawWidgets = {
       'color': 'color',
       'margin': 'margin',
     },
+    requiredArguments: {'child'},
+    nonNullableArguments: {'child'},
   ),
   'CircularProgressIndicator': Replacement(
     'SizedLoading with SizedLoading.circularBuilder',
     unless: _isGauge,
   ),
   'DropdownButton': Replacement('InputDropdown'),
+  'DropdownButtonFormField': Replacement('InputDropdown'),
   'DropdownMenu': Replacement('InputDropdown'),
   'ExpansionTile': Replacement('ExpandTile or ExpandableTile'),
   'IconButton': Replacement(
@@ -169,6 +183,8 @@ const rawWidgets = {
       'tooltip': 'text',
       'onPressed': 'onTap',
     },
+    requiredArguments: {'icon', 'onPressed'},
+    nonNullableArguments: {'tooltip'},
   ),
   'PopupMenuButton': Replacement('ContextMenuButton or showContextMenu'),
   'SegmentedButton': Replacement('SegmentedTabs'),
@@ -176,6 +192,7 @@ const rawWidgets = {
     'SwitchX',
     constructor: 'SwitchX',
     arguments: {'key': 'key', 'value': 'value', 'onChanged': 'onChanged'},
+    requiredArguments: {'value', 'onChanged'},
   ),
   'SwitchListTile': Replacement('ListTile with a SwitchX or StoreSwitch'),
   'TextButton': Replacement('Btn.text, Btn.row, Btn.ok or Btn.cancel'),
@@ -247,6 +264,7 @@ const rawRoutes = {
       'arguments': 'arguments',
       'restorationId': 'restorationId',
     },
+    requiredArguments: {'child'},
   ),
   'MaterialPageRoute': Replacement(
     'AppRoute or AppPageRoute',
@@ -262,6 +280,7 @@ const rawRoutes = {
       'traversalEdgeBehavior': 'traversalEdgeBehavior',
       'directionalTraversalEdgeBehavior': 'directionalTraversalEdgeBehavior',
     },
+    requiredArguments: {'builder'},
   ),
 };
 

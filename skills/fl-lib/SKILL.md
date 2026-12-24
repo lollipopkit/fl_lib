@@ -34,7 +34,7 @@ Always prefer the right column in apps using `fl_lib`:
 | `IconButton` | `Btn.icon(icon: ..., text: tooltip, onTap: ...)` | Consistent `Tooltip`, `onSurfaceVariant` tint, right-click support |
 | `TextButton` / `TextButton.icon` | `Btn.text` / `Btn.row` / `Btn.ok` / `Btn.cancel` / `Btnx.*` | `Btn.row` handles unbounded widths safely; `Btn.cancel` pops `null` |
 | `TextField` / `TextFormField` | `Input` (or `StoreField`) | Auto-wrapped in `CardX` (`noWrap: true` to disable); matches 44pt tile geometry. A `TextField` drawn into a surface of its own takes `bareInputDecoration(...)` |
-| `DropdownButton` / `DropdownMenu` | `InputDropdown<T>` | Shares `Input` geometry; opens `showContextMenu` |
+| `DropdownButton` / `DropdownButtonFormField` / `DropdownMenu` | `InputDropdown<T>` | Shares `Input` geometry; opens `showContextMenu` |
 | `ExpansionTile` | `ExpandTile` (inside card) or `ExpandableTile` (sibling cards) | See collapsible rule below; use `Reveal` for headless inline disclosure |
 | `SegmentedButton` | `SegmentedTabs<T>` | Sliding `primaryContainer` thumb, optional `expand`, `collapse`, and nested `SegmentedSub` |
 | `PopupMenuButton` | `ContextMenuButton` / `showContextMenu` | Popover at cursor on desktop (`at`), sheet on mobile; closes before running `onTap` |

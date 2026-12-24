@@ -160,23 +160,28 @@ class UseEdgeFadeRow extends ResolvedCorrectionProducer {
     }
     final arguments = call.argumentList.arguments;
     NamedArgument? direction;
+    NamedArgument? child;
     for (final argument in arguments) {
       if (argument is! NamedArgument) return;
-      if (argument.name.lexeme == 'scrollDirection') {
+      final name = argument.name.lexeme;
+      if (name == 'scrollDirection') {
         direction = argument;
-      } else if (!_arguments.contains(argument.name.lexeme)) {
+      } else if (!_arguments.contains(name)) {
         return;
+      } else if (name == 'child') {
+        child = argument;
       }
     }
-    if (direction == null) return;
+    if (direction == null || child == null) return;
+    if (!isNonNullableExpression(typeSystem, child.argumentExpression)) return;
 
     await builder.addDartFileEdit(file, (builder) {
+      final target = builder.qualifyFlLib('EdgeFadeRow');
       builder.addSimpleReplacement(
         range.node(call.constructorName),
-        'EdgeFadeRow',
+        target,
       );
       builder.addDeletion(range.nodeInList(arguments, direction!));
-      builder.importFlLib();
     });
   }
 }

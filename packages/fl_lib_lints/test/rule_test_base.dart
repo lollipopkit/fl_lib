@@ -43,6 +43,10 @@ class Btn extends Widget {
   const Btn.icon({super.key, required Widget icon, String text = '', Object? onTap});
 }
 class CardX extends Widget { const CardX({super.key, required Widget child, Object? color, Object? margin}); }
+class CustomAppBar extends Widget {
+  const CustomAppBar({super.key, Widget? title, double scrolledUnderElevation = 0, Object surfaceTintColor = 0});
+}
+class Toast {}
 class AppPageRoute<T> { AppPageRoute({required Object builder}); }
 class SegmentedTabs<T> extends Widget { const SegmentedTabs({super.key, List<T> segments = const []}); }
 class ChoiceChipX<T> extends Widget { const ChoiceChipX({super.key}); }
@@ -60,6 +64,12 @@ class EdgeFadeScroll extends Widget {
 export 'package:flutter/widgets.dart';
 import 'package:flutter/widgets.dart';
 class Card extends Widget { const Card({super.key, Object? color, Object? shape, Widget? child}); }
+class AppBar extends Widget {
+  const AppBar({super.key, Widget? title, double? scrolledUnderElevation, Object? surfaceTintColor});
+}
+class DropdownButtonFormField<T> extends Widget {
+  const DropdownButtonFormField({super.key, T? initialValue});
+}
 class IconButton extends Widget {
   const IconButton({super.key, required Widget icon, String? tooltip, Object? style, required void Function()? onPressed});
   const IconButton.filled({super.key, required Widget icon, required void Function()? onPressed});

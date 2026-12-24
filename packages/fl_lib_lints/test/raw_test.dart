@@ -102,6 +102,11 @@ class AvoidRawWidgetTest extends FlRuleTest {
   Future<void> test_bare_field() =>
       expectClean('final a = TextField(decoration: bareInputDecoration());');
 
+  Future<void> test_dropdown_form_field() => expectReported(
+    'Widget f() => DropdownButtonFormField<int>();',
+    ['DropdownButtonFormField<int>'],
+  );
+
   Future<void> test_in_a_test_is_left_alone() async {
     final file = newFile(
       '$testPackageRootPath/test/some_test.dart',
@@ -157,6 +162,91 @@ m.Widget f() => const CardX(child: m.Text(''));
         '${FlRuleTest.imports}Widget f() => IconButton.filled(icon: Text(""), onPressed: null);',
       ),
       isNull,
+    );
+  }
+
+  Future<void> test_no_fix_when_required_argument_is_missing() async {
+    expect(
+      await _fixed('${FlRuleTest.imports}Widget f() => Card(color: 0);'),
+      isNull,
+    );
+  }
+
+  Future<void> test_no_fix_when_non_nullable_argument_is_nullable() async {
+    expect(
+      await _fixed(
+        '${FlRuleTest.imports}Widget f(Widget? child) => Card(child: child);',
+      ),
+      isNull,
+    );
+    expect(
+      await _fixed(
+        '${FlRuleTest.imports}Widget f<T extends Widget?>(T child) => Card(child: child);',
+      ),
+      isNull,
+    );
+    expect(
+      await _fixed(
+        '${FlRuleTest.imports}Widget f(String? tip) => IconButton(icon: Text(""), tooltip: tip, onPressed: null);',
+      ),
+      isNull,
+    );
+    expect(
+      await _fixed(
+        '${FlRuleTest.imports}Widget f() => AppBar(scrolledUnderElevation: null);',
+      ),
+      isNull,
+    );
+    expect(
+      await _fixed(
+        '${FlRuleTest.imports}Widget f(Object? tint) => AppBar(surfaceTintColor: tint);',
+      ),
+      isNull,
+    );
+  }
+
+  Future<void> test_fix_updates_show_combinator_and_prefixed_import() async {
+    expect(
+      await _fixed('''
+import 'package:fl_lib/fl_lib.dart' show Toast;
+import 'package:material_ui/material_ui.dart';
+final _ = Toast();
+Widget f() => const Card(child: Text(''));
+'''),
+      '''
+import 'package:fl_lib/fl_lib.dart' show CardX, Toast;
+import 'package:material_ui/material_ui.dart';
+final _ = Toast();
+Widget f() => const CardX(child: Text(''));
+''',
+    );
+    expect(
+      await _fixed('''
+import 'package:fl_lib/fl_lib.dart' as fl;
+import 'package:material_ui/material_ui.dart';
+final _ = fl.Toast();
+Widget f() => const Card(child: Text(''));
+'''),
+      '''
+import 'package:fl_lib/fl_lib.dart' as fl;
+import 'package:material_ui/material_ui.dart';
+final _ = fl.Toast();
+Widget f() => const fl.CardX(child: Text(''));
+''',
+    );
+    expect(
+      await _fixed('''
+import 'package:fl_lib/fl_lib.dart' hide CardX;
+import 'package:material_ui/material_ui.dart';
+final _ = Toast();
+Widget f() => const Card(child: Text(''));
+'''),
+      '''
+import 'package:fl_lib/fl_lib.dart';
+import 'package:material_ui/material_ui.dart';
+final _ = Toast();
+Widget f() => const CardX(child: Text(''));
+''',
     );
   }
 

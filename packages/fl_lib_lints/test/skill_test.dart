@@ -11,7 +11,7 @@ void main() {
   const unchecked = {'ScaffoldMessenger'};
 
   test('every widget of the replacement map has its rule, and back', () {
-    final skill = File('../../skills/fl-lib/SKILL.md').readAsStringSync();
+    final skill = _findSkillFile().readAsStringSync();
     final map = skill.split('## Material to `fl_lib` Replacement Map').last.split('\n## ').first;
     final mapped = {
       for (final line in map.split('\n').where((line) => line.startsWith('| `')))
@@ -25,4 +25,17 @@ void main() {
       mapped.difference(unchecked),
     );
   });
+}
+
+File _findSkillFile() {
+  var dir = Directory.current.absolute;
+  while (true) {
+    final candidate = File('${dir.path}/skills/fl-lib/SKILL.md');
+    if (candidate.existsSync()) return candidate;
+    final parent = dir.parent;
+    if (parent.path == dir.path) {
+      fail('Could not locate skills/fl-lib/SKILL.md from ${Directory.current.path}');
+    }
+    dir = parent;
+  }
 }

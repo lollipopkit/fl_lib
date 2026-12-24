@@ -101,4 +101,36 @@ final row = EdgeFadeRow(
       isNull,
     );
   }
+
+  Future<void> test_no_fix_when_child_is_nullable() async {
+    expect(
+      await fixed(
+        '${FlRuleTest.imports}Widget f(bool on) => SingleChildScrollView('
+        'scrollDirection: Axis.horizontal, '
+        'child: on ? SegmentedTabs<int>() : null);',
+        UseEdgeFadeRow.new,
+      ),
+      isNull,
+    );
+  }
+
+  Future<void> test_fix_qualifies_prefixed_fl_lib() async {
+    expect(
+      await fixed('''
+import 'package:fl_lib/fl_lib.dart' as fl;
+import 'package:material_ui/material_ui.dart' as m;
+final row = m.SingleChildScrollView(
+  scrollDirection: m.Axis.horizontal,
+  child: fl.SegmentedTabs<int>(),
+);
+''', UseEdgeFadeRow.new),
+      '''
+import 'package:fl_lib/fl_lib.dart' as fl;
+import 'package:material_ui/material_ui.dart' as m;
+final row = fl.EdgeFadeRow(
+  child: fl.SegmentedTabs<int>(),
+);
+''',
+    );
+  }
 }
