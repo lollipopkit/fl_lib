@@ -286,4 +286,23 @@ void main() {
     expect(active, 'prod');
     expect(tester.widget<ChoiceChip>(_chip('#prod')).selected, isTrue);
   });
+
+  test('ChoiceController applies back-to-back toggles before rebuild', () {
+    final emitted = <List<String>>[];
+    final ctrl = ChoiceController<String>(
+      value: const [],
+      multiple: true,
+      clearable: true,
+      onChange: emitted.add,
+    );
+
+    ctrl.onSelected('a')(true);
+    ctrl.onSelected('b')(true);
+
+    expect(ctrl.value, ['a', 'b']);
+    expect(emitted, [
+      ['a'],
+      ['a', 'b'],
+    ]);
+  });
 }

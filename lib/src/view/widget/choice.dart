@@ -28,7 +28,7 @@ final class ChoiceController<T> {
          _normalizeSelection(value, multiple: multiple),
        );
 
-  final List<T> _value;
+  List<T> _value;
   final bool multiple;
   final bool clearable;
   final ValueChanged<List<T>> onChange;
@@ -58,6 +58,7 @@ final class ChoiceController<T> {
       }
     }
     if (!listEquals(next, _value)) {
+      _value = List<T>.unmodifiable(next);
       onChange(next);
     }
   };
