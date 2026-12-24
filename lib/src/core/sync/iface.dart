@@ -39,6 +39,9 @@ abstract class RemoteStorage<ListItemType> {
   Future<void> download({required String relativePath, String? localPath});
 
   /// Check if a file exists in remote storage
+  ///
+  /// Throws when that cannot be told (the network, a refusal, a server too
+  /// busy): false has a sync upload over what may be there.
   Future<bool> exists(String relativePath);
 
   /// List files in remote storage

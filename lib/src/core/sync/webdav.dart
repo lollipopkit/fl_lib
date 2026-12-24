@@ -172,15 +172,15 @@ final class Webdav implements RemoteStorage<String> {
   /// Check if a file exists in WebDAV storage
   @override
   Future<bool> exists(String relativePath) async {
+    final safe = _requireSafeRelativePath(relativePath);
     try {
-      final safe = _requireSafeRelativePath(relativePath);
-      final path = prefix + safe;
-      return await client!.exists(path);
-    } on ArgumentError {
+      return await client!.exists(prefix + safe);
+    } on WebdavException<Object> catch (e) {
+      // How some servers say that the folder it would be in is not there.
+      if (e.response?.statusCode case HttpStatus.conflict || HttpStatus.gone) {
+        return false;
+      }
       rethrow;
-    } catch (e) {
-      Loggers.app.warning('Check if file exists in WebDAV', e);
-      return false;
     }
   }
 

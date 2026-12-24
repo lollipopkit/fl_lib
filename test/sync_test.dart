@@ -114,6 +114,19 @@ void main() {
     expect(sync.saveCount, 0);
   });
 
+  test('sync never uploads over a remote it could not look at', () async {
+    final error = TimeoutException('no answer');
+    final remote = _TestRemoteStorage(remoteExists: true, existsError: error);
+    final sync = _TestSync(remote);
+
+    await sync.sync(throttleMilli: 0);
+
+    expect(remote.downloadCount, 0);
+    expect(remote.uploadCount, 0);
+    expect(sync.saveCount, 0);
+    expect(sync.lastFailure.value, same(error));
+  });
+
   // #1562 in server_box: `fromFile` ran inside `compute`, where `PrefStore`
   // is uninitialized and answers the default, so a pref deciding what to
   // merge was read as its default on every sync, with no error anywhere.
@@ -195,6 +208,7 @@ final class _TestMergeable implements Mergeable {
 final class _TestRemoteStorage extends RemoteStorage<String> {
   _TestRemoteStorage({
     this.remoteExists = false,
+    this.existsError,
     this.uploadGate,
     this.firstUploadStarted,
     this.uploadError,
@@ -203,6 +217,7 @@ final class _TestRemoteStorage extends RemoteStorage<String> {
   });
 
   final bool remoteExists;
+  final Object? existsError;
   final Completer<void>? uploadGate;
   final Completer<void>? firstUploadStarted;
   final Object? uploadError;
@@ -223,7 +238,10 @@ final class _TestRemoteStorage extends RemoteStorage<String> {
   }
 
   @override
-  Future<bool> exists(String relativePath) async => remoteExists;
+  Future<bool> exists(String relativePath) async {
+    if (existsError case final error?) throw error;
+    return remoteExists;
+  }
 
   @override
   Future<List<String>> list() async => const [];
