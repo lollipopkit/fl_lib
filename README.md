@@ -54,6 +54,22 @@ dependencies:
 
 If consumed via `git:` instead of a submodule, pin both `fl_lib` and `fl_lib_scan` to the same full 40-character commit SHA (or add a `dependency_overrides` entry for `fl_lib`), because `fl_lib_scan` references `fl_lib` via `path: ../..`.
 
+#### `fl_lib_lints` (`packages/fl_lib_lints`)
+Analyzer rules against the raw widgets `fl_lib` replaces, shown in the IDE and by `flutter analyze` (Dart 3.14+). Every rule is off until the app's root `analysis_options.yaml` turns it on; it is not a dependency in `pubspec.yaml`.
+
+```yaml
+plugins:
+  fl_lib_lints:
+    path: packages/fl_lib/packages/fl_lib_lints # from this file
+    diagnostics:
+      avoid_raw_widget: true
+      avoid_raw_dialog: true
+      avoid_material_page_route: true
+      avoid_bare_scroll_row: true
+```
+
+Without a submodule: `git: {url: https://github.com/lollipopkit/fl_lib, path: packages/fl_lib_lints, ref: <commit>}`. Suppress one place with `// ignore: fl_lib_lints/<rule>`.
+
 ### Agent Skill
 
 ```bash

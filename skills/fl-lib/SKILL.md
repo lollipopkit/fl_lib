@@ -33,22 +33,40 @@ Always prefer the right column in apps using `fl_lib`:
 | `Switch` / `SwitchListTile` | `SwitchX` (or `StoreSwitch`) inside `ListTile` | Compact 25pt height without M3 60x40 bloat; let `ListTile.onTap` handle row tap |
 | `IconButton` | `Btn.icon(icon: ..., text: tooltip, onTap: ...)` | Consistent `Tooltip`, `onSurfaceVariant` tint, right-click support |
 | `TextButton` / `TextButton.icon` | `Btn.text` / `Btn.row` / `Btn.ok` / `Btn.cancel` / `Btnx.*` | `Btn.row` handles unbounded widths safely; `Btn.cancel` pops `null` |
-| `TextField` / `TextFormField` | `Input` (or `StoreField`) | Auto-wrapped in `CardX` (`noWrap: true` to disable); matches 44pt tile geometry |
+| `TextField` / `TextFormField` | `Input` (or `StoreField`) | Auto-wrapped in `CardX` (`noWrap: true` to disable); matches 44pt tile geometry. A `TextField` drawn into a surface of its own takes `bareInputDecoration(...)` |
 | `DropdownButton` / `DropdownMenu` | `InputDropdown<T>` | Shares `Input` geometry; opens `showContextMenu` |
 | `ExpansionTile` | `ExpandTile` (inside card) or `ExpandableTile` (sibling cards) | See collapsible rule below; use `Reveal` for headless inline disclosure |
 | `SegmentedButton` | `SegmentedTabs<T>` | Sliding `primaryContainer` thumb, optional `expand`, `collapse`, and nested `SegmentedSub` |
 | `PopupMenuButton` | `ContextMenuButton` / `showContextMenu` | Popover at cursor on desktop (`at`), sheet on mobile; closes before running `onTap` |
-| `showDialog` / `AlertDialog` | `context.showSheet` / `showRowsSheet` / `showResizableSheet` | Never use centered Material dialogs; sheets stack in `SheetStack` and float on desktop |
+| `showDialog` / `showAdaptiveDialog` / `showGeneralDialog` / `AlertDialog` / `SimpleDialog` / `Dialog` | `context.showSheet` / `showRowsSheet` / `showResizableSheet` | Never use centered Material dialogs; sheets stack in `SheetStack` and float on desktop |
 | `SnackBar` / `ScaffoldMessenger` | `Toast.show` (`.success`/`.error`/`.warn`/`.info`) | Context-free, dedup via `tag`, piles cleanly; requires `ToastHost` in `MaterialApp.builder` |
-| `CircularProgressIndicator` | `SizedLoading` (`builder: SizedLoading.circularBuilder`) | Default builder is linear; sizes `.small`(25) / `.medium`(45) / `.large`(65) |
+| `CircularProgressIndicator` | `SizedLoading` (`builder: SizedLoading.circularBuilder`) | Default builder is linear; sizes `.small`(25) / `.medium`(45) / `.large`(65). A determinate ring (`value:`) stays raw |
 | Custom divider alpha / width | `Hairline.color(context)` / `Hairline.thickness` / `PaneDivider` | Unified 1px hairline across seams, headers, and borders |
 | `Card` | `CardX` or `widget.cardx` | 13px radius, `elevation: 0`, `Clip.hardEdge` |
 | `AppBar` | `CustomAppBar` or `SwitcherBar` | Auto `PaneScope` close button + `WindowControlsInset` |
+| `MaterialPageRoute` / `MaterialPage` | `AppRoute.go` / `AppPageRoute` / `AppPage` | A predictive back pops every raw one that is current in its own navigator, on screen or not |
 | `ValueListenableBuilder` | `listenable.listenVal((v) => ...)` / `ValBuilder` | Concise reactive rebuilds (`RNode` uses `.listen(() => ...)`) |
 
 **A row of controls that scrolls sideways** (tabs, filters, chips, keys) is an `EdgeFadeRow(child: ..., padding: ...)`, never a bare horizontal `SingleChildScrollView`: it fades at whichever end has more behind it. One that needs another scroll view (`ListView.builder`, `ReorderableListView`) builds it in an `EdgeFadeScroll`. Not for content that scrolls sideways: code, logs, tables, drawings.
 
 Primary CTAs like `FilledButton.icon` / `FilledButton.tonalIcon` and standard `ListTile` rows (paired with `SwitchX`) remain idiomatic alongside `fl_lib`.
+
+### Checked by `fl_lib_lints`
+
+`packages/fl_lib_lints` reports the raw widgets above in the IDE and in `flutter analyze`. An app turns the rules on one by one in its **root** `analysis_options.yaml` (a relative `path` starts at that file; restart the analysis server after a change):
+
+```yaml
+plugins:
+  fl_lib_lints:
+    path: packages/fl_lib/packages/fl_lib_lints
+    diagnostics:
+      avoid_raw_widget: true
+      avoid_raw_dialog: true
+      avoid_material_page_route: true
+      avoid_bare_scroll_row: true
+```
+
+Where a raw widget is meant, say why above `// ignore: fl_lib_lints/<rule>`. Tests and fl_lib itself are not checked. A new row in the map comes with its entry in `packages/fl_lib_lints/lib/src/raw.dart` (`test/skill_test.dart` there compares the two).
 
 ## Reference Guide
 

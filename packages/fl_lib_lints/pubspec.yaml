@@ -1,0 +1,21 @@
+name: fl_lib_lints
+description: "Analyzer rules against the raw widgets fl_lib replaces."
+version: 0.0.1
+homepage: https://github.com/lollipopkit/fl_lib
+publish_to: none
+
+environment:
+  sdk: ">=3.14.0 <4.0.0"
+
+dependencies:
+  # The analysis server builds plugins against these, so they move with the
+  # Dart SDK.
+  analysis_server_plugin: ^0.3.22
+  analyzer: ^14.3.0
+  analyzer_plugin: ^0.14.16
+
+dev_dependencies:
+  analyzer_testing: ^0.4.1
+  lints: ^6.0.0
+  test: ^1.25.0
+  test_reflective_loader: ^0.6.0
