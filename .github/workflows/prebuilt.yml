@@ -19,9 +19,9 @@ permissions:
 
 jobs:
   prebuilt:
-    uses: lollipopkit/rust_prebuilt/.github/workflows/prebuilt-rust.yml@24883381586cdd723a668c10d12956e61538bfd3
+    uses: lollipopkit/rust_prebuilt/.github/workflows/prebuilt-rust.yml@326b01776d10b8e0a2f1bad61fc1f36d153c5262
     with:
-      prebuilt-ref: 24883381586cdd723a668c10d12956e61538bfd3
+      prebuilt-ref: 326b01776d10b8e0a2f1bad61fc1f36d153c5262
       crate-path: rust/ffi
       crate-name: fl_lib_ffi
       input-paths: rust
