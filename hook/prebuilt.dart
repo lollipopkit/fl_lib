@@ -104,11 +104,7 @@ final class PrebuiltRustConfig {
 /// Result of computing the deterministic `inputsBlake3` digest over package
 /// sources and ABI metadata.
 final class PrebuiltInputsDigest {
-  const PrebuiltInputsDigest({
-    required this.digest,
-    required this.files,
-    required this.directories,
-  });
+  const PrebuiltInputsDigest({required this.digest, required this.files});
 
   /// Full 64-char lowercase hex BLAKE3 digest.
   final String digest;
@@ -116,15 +112,14 @@ final class PrebuiltInputsDigest {
   /// 16-char lowercase hex prefix used in release asset filenames.
   String get hash16 => digest.substring(0, 16);
 
-  /// All hashed input files.
+  /// All hashed input files to register with `BuildOutputBuilder.dependencies`.
+  ///
+  /// Only files (never directories) are registered: `hooks_runner` walks
+  /// directory dependencies recursively with no exclusion list, which both
+  /// scans `rust/target/` and crashes on `.dSYM` symlinks via
+  /// `TracingDirectory.wrapLink`. In Rust, adding a compiled source file
+  /// already requires modifying an existing `mod`/`Cargo.toml` file.
   final List<Uri> files;
-
-  /// All traversed non-excluded directories (trailing `/` URIs), so adding a
-  /// new source file invalidates `hooks_runner`'s cache.
-  final List<Uri> directories;
-
-  /// Combined dependency URIs to register with `BuildOutputBuilder.dependencies`.
-  List<Uri> get dependencies => <Uri>[...files, ...directories];
 }
 
 /// Attempts to satisfy [input] with a verified prebuilt native library.
@@ -215,7 +210,7 @@ Future<bool> tryFetchPrebuiltRustAsset({
       output: output,
       config: config,
       file: cachedLib,
-      dependencies: inputs.dependencies,
+      dependencies: inputs.files,
     );
     return true;
   }
@@ -310,7 +305,7 @@ Future<bool> tryFetchPrebuiltRustAsset({
       output: output,
       config: config,
       file: cachedLib,
-      dependencies: inputs.dependencies,
+      dependencies: inputs.files,
     );
     return true;
   } on Object catch (e) {
@@ -355,7 +350,6 @@ PrebuiltInputsDigest? computeInputsBlake3(
     isWindows: Platform.isWindows,
   );
   final seenFiles = <String, File>{};
-  final seenDirs = <String, Directory>{};
 
   for (final rawRel in config.inputPaths) {
     final normalized = _normalizeRelPosix(rawRel);
@@ -381,12 +375,10 @@ PrebuiltInputsDigest? computeInputsBlake3(
     if (type == FileSystemEntityType.file) {
       seenFiles[normalized] = File(curPath);
     } else if (type == FileSystemEntityType.directory) {
-      seenDirs[normalized] = Directory(curPath);
       if (!_collectDirectoryFiles(
         dir: Directory(curPath),
         relPrefix: normalized,
         outFiles: seenFiles,
-        outDirs: seenDirs,
       )) {
         return null;
       }
@@ -424,16 +416,9 @@ PrebuiltInputsDigest? computeInputsBlake3(
     fileUris.add(file.uri);
   }
 
-  final sortedDirKeys = seenDirs.keys.toList()..sort(_compareUtf8);
-  final dirUris = <Uri>[
-    for (final rel in sortedDirKeys)
-      Uri.directory(seenDirs[rel]!.path, windows: Platform.isWindows),
-  ];
-
   return PrebuiltInputsDigest(
     digest: manifestHasher.hexdigest(),
     files: fileUris,
-    directories: dirUris,
   );
 }
 
@@ -441,7 +426,6 @@ bool _collectDirectoryFiles({
   required Directory dir,
   required String relPrefix,
   required Map<String, File> outFiles,
-  required Map<String, Directory> outDirs,
 }) {
   final entries = dir.listSync(followLinks: false);
   for (final entity in entries) {
@@ -455,12 +439,10 @@ bool _collectDirectoryFiles({
       if (_excludedDirNames.contains(name)) continue;
       final childRel = '$relPrefix/$name';
       final childDir = Directory(entity.path);
-      outDirs[childRel] = childDir;
       if (!_collectDirectoryFiles(
         dir: childDir,
         relPrefix: childRel,
         outFiles: outFiles,
-        outDirs: outDirs,
       )) {
         return false;
       }
