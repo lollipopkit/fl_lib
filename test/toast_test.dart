@@ -33,6 +33,19 @@ void main() {
     expect(find.byIcon(Icons.keyboard_arrow_down), findsNothing);
   });
 
+  // Two in one frame, so no widget has picked the first up yet.
+  testWidgets('one with a tag replaces the last before it was drawn', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(builder: (_, child) => ToastHost(child: child!), home: const SizedBox()),
+    );
+    Toast.show('first', tag: 'closed', duration: Duration.zero);
+    Toast.show('second', tag: 'closed', duration: Duration.zero);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('first'), findsNothing);
+    expect(find.text('second'), findsOneWidget);
+  });
+
   // A throw-out that is interrupted is the reader's: the settle being cancelled
   // used to count as the throw finishing, and the toast left anyway.
   testWidgets('a toast caught on its way out stays', (tester) async {
