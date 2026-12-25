@@ -4,7 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 /// Android's predictive back — the page shrinks and follows the finger, the
 /// one below shows through — on a platform with no such system gesture: a
-/// swipe from the left edge drives it.
+/// swipe from the edge that reading starts at drives it, the left one, or the
+/// right one in a right-to-left language.
 ///
 /// The swipe is turned into the events Android sends on
 /// [SystemChannels.backGesture], so the gesture, the route and the
@@ -17,7 +18,7 @@ class SwipeBackPageTransitionsBuilder extends PageTransitionsBuilder {
   /// See [PredictiveBackPageTransitionsBuilder.fallbackColor].
   final Color? fallbackColor;
 
-  /// How far in from the left edge a swipe may start, beyond the safe area.
+  /// How far in from the edge a swipe may start, beyond the safe area.
   static const double edgeWidth = 20;
 
   /// A swipe let go past this part of the width goes back; short of it, the
@@ -52,7 +53,8 @@ class SwipeBackPageTransitionsBuilder extends PageTransitionsBuilder {
   }
 }
 
-/// The left edge of a page, where a horizontal drag is a back gesture.
+/// The edge of a page that reading starts at, where a horizontal drag is a
+/// back gesture.
 class _EdgeSwipe extends StatefulWidget {
   const _EdgeSwipe({required this.route, required this.child});
 
@@ -86,15 +88,23 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
     ServicesBinding.instance.channelBuffers.push(SystemChannels.backGesture.name, data, (_) {});
   }
 
-  /// [global] where the finger is; [x] how far it is into the page (the
-  /// strip this listens on starts at its left edge).
-  Map<String, Object?> _event(Offset global, double x) => {
+  bool get _rtl => Directionality.of(context) == TextDirection.rtl;
+
+  double get _dragAreaWidth {
+    final safe = MediaQuery.paddingOf(context);
+    return SwipeBackPageTransitionsBuilder.edgeWidth + (_rtl ? safe.right : safe.left);
+  }
+
+  /// [global] where the finger is, and [local] in the strip this listens on.
+  Map<String, Object?> _event(Offset global, Offset local) => {
     'touchOffset': [global.dx, global.dy],
-    'progress': _progress(x),
-    'swipeEdge': SwipeEdge.left.index,
+    'progress': _progress(local),
+    'swipeEdge': (_rtl ? SwipeEdge.right : SwipeEdge.left).index,
   };
 
-  double _progress(double x) => (x / context.size!.width).clamp(0.0, 1.0);
+  /// How much of the page the finger is over, from the edge it came from.
+  double _progress(Offset local) =>
+      ((_rtl ? _dragAreaWidth - local.dx : local.dx) / context.size!.width).clamp(0.0, 1.0);
 
   void _onStart(DragStartDetails d) {
     final route = widget.route;
@@ -102,18 +112,18 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
     // (a pop scope, an animation still running) is no gesture at all.
     if (!route.isCurrent || !route.popGestureEnabled) return;
     _active = true;
-    _send('startBackGesture', _event(d.globalPosition, d.localPosition.dx));
+    _send('startBackGesture', _event(d.globalPosition, d.localPosition));
   }
 
   void _onUpdate(DragUpdateDetails d) {
-    if (_active) _send('updateBackGestureProgress', _event(d.globalPosition, d.localPosition.dx));
+    if (_active) _send('updateBackGestureProgress', _event(d.globalPosition, d.localPosition));
   }
 
   void _onEnd(DragEndDetails d) {
     if (!_active) return;
     _active = false;
-    final v = d.velocity.pixelsPerSecond.dx;
-    final progress = _progress(d.localPosition.dx);
+    final v = d.velocity.pixelsPerSecond.dx * (_rtl ? -1 : 1);
+    final progress = _progress(d.localPosition);
     final commit = v.abs() >= SwipeBackPageTransitionsBuilder.flingVelocity
         ? v > 0
         : progress >= SwipeBackPageTransitionsBuilder.commitFraction;
@@ -128,14 +138,13 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
 
   @override
   Widget build(BuildContext context) {
-    final dragAreaWidth = SwipeBackPageTransitionsBuilder.edgeWidth + MediaQuery.paddingOf(context).left;
     return Stack(
       fit: StackFit.passthrough,
       children: [
         widget.child,
         PositionedDirectional(
           start: 0,
-          width: dragAreaWidth,
+          width: _dragAreaWidth,
           top: 0,
           bottom: 0,
           child: Listener(
