@@ -5,7 +5,7 @@ import 'package:flutter_rust_bridge_hooks/flutter_rust_bridge_hooks.dart';
 import 'prebuilt.dart';
 
 const _prebuiltConfig = PrebuiltRustConfig(
-  baseUrl: 'https://github.com/lppcg/fl_lib/releases/download/prebuilt/',
+  baseUrl: 'https://github.com/lollipopkit/fl_lib/releases/download/prebuilt/',
   crateName: 'fl_lib_ffi',
   assetName: 'src/rust/frb_generated.io.dart',
 );
