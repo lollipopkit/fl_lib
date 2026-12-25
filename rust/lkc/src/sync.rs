@@ -477,13 +477,9 @@ impl<S: Store> SyncClient<S> {
         let put = self
             .session
             .client()
-            .transfer()
-            .put(url)
-            .header(header::CONTENT_LENGTH, bytes.len())
-            .body(bytes)
-            .send()
+            .put(url, bytes)
             .await
-            .map_err(|e| Error::new(Kind::Unreachable, unreachable("the store", e).detail))?;
+            .map_err(|e| Error::new(Kind::Unreachable, e.detail))?;
         if !put.status().is_success() {
             return Err(Error::new(Kind::Unreachable, format!("the store: HTTP {}", put.status())));
         }

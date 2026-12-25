@@ -836,6 +836,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.4.4",
+ "libc",
  "reqwest",
  "rust-embed",
  "rustls",
