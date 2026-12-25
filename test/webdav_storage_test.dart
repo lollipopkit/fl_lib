@@ -63,6 +63,41 @@ void main() {
     expect(requests, containsAll(['PUT /dav/lpkt-apps/a.json', 'GET /dav/lpkt-apps/a.json']));
   });
 
+  test('exists tells absent from not known', () async {
+    var status = HttpStatus.notFound;
+    final other = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => other.close(force: true));
+    other.listen((request) async {
+      await request.drain<void>();
+      request.response.statusCode = status;
+      if (status == 207) {
+        request.response.headers.contentType = ContentType('application', 'xml');
+        request.response.write(_fileProp);
+      }
+      await request.response.close();
+    });
+    final storage = Webdav(
+      client: WebdavClient.basicAuth(
+        url: 'http://127.0.0.1:${other.port}/dav/',
+        user: 'user',
+        pwd: 'pwd',
+      ),
+    );
+
+    status = 207;
+    expect(await storage.exists('a.json'), isTrue, reason: '207');
+
+    // 409/410: its folder is not there either, or the resource is gone.
+    for (status in [HttpStatus.notFound, HttpStatus.conflict, HttpStatus.gone]) {
+      expect(await storage.exists('a.json'), isFalse, reason: '$status');
+    }
+    for (status in [HttpStatus.tooManyRequests, HttpStatus.serviceUnavailable, HttpStatus.unauthorized]) {
+      await expectLater(storage.exists('a.json'), throwsA(isA<WebdavException<Object?>>()), reason: '$status');
+    }
+    await other.close(force: true);
+    await expectLater(storage.exists('a.json'), throwsA(anything));
+  });
+
   group('Webdav.test', () {
     test('rejects invalid URLs without issuing a request', () async {
       await expectLater(Webdav.test('', 'u', 'p'), throwsFormatException);

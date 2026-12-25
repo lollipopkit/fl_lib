@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpStatus;
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
@@ -340,7 +341,15 @@ abstract class SyncIface<T extends Mergeable, I> {
   Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote) async {
     final localBefore = await localVersionTag;
     final uploaded = await _uploaded(rs, localBefore);
-    final remoteExists = await rs.exists(Paths.bakName);
+    final bool remoteExists;
+    try {
+      remoteExists = await rs.exists(Paths.bakName);
+    } catch (e, s) {
+      // Not known to be absent: what this device has must not replace it.
+      Loggers.app.warning('Look for the remote backup', e, s);
+      lastFailure.value = e;
+      return;
+    }
 
     // Only try to merge if the remote backup file exists
     if (remoteExists) {
