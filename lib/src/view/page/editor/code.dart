@@ -610,22 +610,30 @@ final class EditorLoadedFile {
 /// Reads [path] in 64 KB UTF-8 chunks directly into [CodeLines], avoiding
 /// full-file byte buffers and monolithic joined strings in RAM.
 /// Returns `null` when the bytes are not valid UTF-8.
-EditorLoadedFile? editorReadCodeLines(String path) {
-  const chunkSize = 64 * 1024;
+EditorLoadedFile? editorReadCodeLines(
+  String path, {
+  @visibleForTesting int chunkSize = 64 * 1024,
+}) {
+  assert(chunkSize > 0);
   final raf = File(path).openSync(mode: FileMode.read);
   try {
     final collector = _StreamingLineCollector();
     final byteSink = utf8.decoder.startChunkedConversion(collector);
     final buffer = Uint8List(chunkSize);
+    final bomHead = Uint8List(_kBom.length);
+    var bomLen = 0;
     var totalBytes = 0;
-    var bom = false;
     try {
       while (true) {
         final n = raf.readIntoSync(buffer);
         if (n == 0) break;
-        // The decoder drops it without a word.
-        if (totalBytes == 0) {
-          bom = n >= 3 && _kBom.indexed.every((b) => buffer[b.$1] == b.$2);
+        // The decoder drops it without a word; accumulate across short reads.
+        if (bomLen < _kBom.length) {
+          final remaining = _kBom.length - bomLen;
+          final take = n < remaining ? n : remaining;
+          for (var i = 0; i < take; i++) {
+            bomHead[bomLen++] = buffer[i];
+          }
         }
         totalBytes += n;
         byteSink.addSlice(buffer, 0, n, false);
@@ -634,6 +642,9 @@ EditorLoadedFile? editorReadCodeLines(String path) {
     } on FormatException {
       return null;
     }
+    final bom =
+        bomLen == _kBom.length &&
+        _kBom.indexed.every((b) => bomHead[b.$1] == b.$2);
     return EditorLoadedFile(
       codeLines: collector.buildCodeLines(),
       byteLength: totalBytes,

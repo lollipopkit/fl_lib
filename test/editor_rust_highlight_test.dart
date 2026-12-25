@@ -136,6 +136,17 @@ void main() {
       unchanged(utf8.encode('a\nb'));
       unchanged(utf8.encode('a\rb\rc'));
       unchanged(const []);
+
+      // Short reads of 1 or 2 bytes must still detect a 3-byte UTF-8 BOM.
+      final bomBytes = [...mark, ...utf8.encode('hello\n')];
+      file.writeAsBytesSync(bomBytes);
+      for (final chunk in [1, 2]) {
+        final loaded = editorReadCodeLines(file.path, chunkSize: chunk)!;
+        expect(loaded.bom, isTrue, reason: 'chunkSize=$chunk');
+        expect(loaded.codeLines.asString(loaded.lineBreak), 'hello\n');
+      }
+      file.writeAsBytesSync(utf8.encode('hi'));
+      expect(editorReadCodeLines(file.path, chunkSize: 1)!.bom, isFalse);
     });
 
     test('a file of mixed line endings has the one of most lines', () {
