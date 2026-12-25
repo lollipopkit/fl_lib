@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -111,6 +112,53 @@ void main() {
       expect(loaded.codeLines[2].text, '');
       expect(loaded.maxLineLength, 65535);
       expect(loaded.codeLines.asString(loaded.lineBreak), content);
+    });
+
+    test('a save changes only what was edited', () {
+      final file = File('${dir.path}/file');
+      const mark = [0xEF, 0xBB, 0xBF];
+      void unchanged(List<int> bytes, {bool bom = false}) {
+        file.writeAsBytesSync(bytes);
+        final loaded = editorReadCodeLines(file.path)!;
+        expect(loaded.bom, bom);
+        editorWriteCodeLinesSync(
+          file.path,
+          loaded.codeLines,
+          loaded.lineBreak,
+          bom: loaded.bom,
+        );
+        expect(file.readAsBytesSync(), bytes);
+      }
+
+      unchanged([...mark, ...utf8.encode('Write-Host "é"\r\n')], bom: true);
+      unchanged([...mark, ...utf8.encode('x' * 70000)], bom: true);
+      unchanged(mark, bom: true);
+      unchanged(utf8.encode('a\nb'));
+      unchanged(utf8.encode('a\rb\rc'));
+      unchanged(const []);
+
+      // Short reads of 1 or 2 bytes must still detect a 3-byte UTF-8 BOM.
+      final bomBytes = [...mark, ...utf8.encode('hello\n')];
+      file.writeAsBytesSync(bomBytes);
+      for (final chunk in [1, 2]) {
+        final loaded = editorReadCodeLines(file.path, chunkSize: chunk)!;
+        expect(loaded.bom, isTrue, reason: 'chunkSize=$chunk');
+        expect(loaded.codeLines.asString(loaded.lineBreak), 'hello\n');
+      }
+      file.writeAsBytesSync(utf8.encode('hi'));
+      expect(editorReadCodeLines(file.path, chunkSize: 1)!.bom, isFalse);
+    });
+
+    test('a file of mixed line endings has the one of most lines', () {
+      TextLineBreak of(String text) {
+        final file = File('${dir.path}/mixed')..writeAsStringSync(text);
+        return editorReadCodeLines(file.path)!.lineBreak;
+      }
+
+      expect(of('#!/bin/sh\r\na\nb\n'), TextLineBreak.lf);
+      expect(of('a\nb\r\nc\r\n'), TextLineBreak.crlf);
+      expect(of('progress\rdone\na\nb\n'), TextLineBreak.lf);
+      expect(of('a\r\nb\n'), TextLineBreak.lf);
     });
 
     test('handles empty file and rejects invalid UTF-8 binary file', () {

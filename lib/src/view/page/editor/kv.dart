@@ -144,7 +144,7 @@ class _KvEditorState extends State<KvEditor> {
         ],
       ),
       actions: [
-        TextButton(onPressed: context.pop, child: Text(l10n.cancel)),
+        Btn.cancel(),
         TextButton(onPressed: onSave, child: Text(l10n.ok)),
       ],
     );
@@ -189,7 +189,7 @@ class _KvEditorState extends State<KvEditor> {
         ],
       ),
       actions: [
-        TextButton(onPressed: context.pop, child: Text(l10n.cancel)),
+        Btn.cancel(),
         TextButton(onPressed: onSave, child: Text(l10n.ok)),
       ],
     );

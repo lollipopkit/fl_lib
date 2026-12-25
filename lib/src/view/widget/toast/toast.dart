@@ -396,7 +396,8 @@ abstract final class _ToastCtrl {
     final list = [...entries.value];
     final tag = data.tag;
     if (tag != null) {
-      for (final entry in list) {
+      // A copy: one no widget has picked up yet leaves the list at once.
+      for (final entry in [...list]) {
         if (entry.data.tag == tag) _dismiss(entry, list);
       }
     }

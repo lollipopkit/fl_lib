@@ -140,6 +140,9 @@ class _EditorPageState extends State<EditorPage> {
   RustCodeHighlightDelegate? _rustHighlighter;
   var _lineBreak = TextLineBreak.lf;
 
+  /// Whether the file starts with a byte order mark, which is no text of it.
+  var _bom = false;
+
   /// Snapshot of what was last read or written: shares immutable line segments
   /// with [_controller.codeLines] so dirty checks neither duplicate the full
   /// file in RAM nor rejoin the document on every keystroke.
@@ -478,6 +481,7 @@ extension on _EditorPageState {
       _contentBytes = content.byteLength;
       _maxLineLength = content.maxLineLength;
       _lineBreak = content.lineBreak;
+      _bom = content.bom;
       if (_isMarkdown && _contentBytes > kEditorHighlightMaxBytes) {
         _previewing = false;
       }
@@ -522,6 +526,7 @@ extension on _EditorPageState {
             path: path,
             lines: savedLines,
             lineBreak: _lineBreak,
+            bom: _bom,
           )),
         );
         if (res == null) {
@@ -585,13 +590,19 @@ final class EditorLoadedFile {
   final CodeLines codeLines;
   final int byteLength;
   final int maxLineLength;
+
+  /// The one most lines end with.
   final TextLineBreak lineBreak;
+
+  /// Whether it starts with a byte order mark, which [codeLines] leave out.
+  final bool bom;
 
   const EditorLoadedFile({
     required this.codeLines,
     required this.byteLength,
     required this.maxLineLength,
     required this.lineBreak,
+    this.bom = false,
   });
 }
 
@@ -599,18 +610,31 @@ final class EditorLoadedFile {
 /// Reads [path] in 64 KB UTF-8 chunks directly into [CodeLines], avoiding
 /// full-file byte buffers and monolithic joined strings in RAM.
 /// Returns `null` when the bytes are not valid UTF-8.
-EditorLoadedFile? editorReadCodeLines(String path) {
-  const chunkSize = 64 * 1024;
+EditorLoadedFile? editorReadCodeLines(
+  String path, {
+  @visibleForTesting int chunkSize = 64 * 1024,
+}) {
+  assert(chunkSize > 0);
   final raf = File(path).openSync(mode: FileMode.read);
   try {
     final collector = _StreamingLineCollector();
     final byteSink = utf8.decoder.startChunkedConversion(collector);
     final buffer = Uint8List(chunkSize);
+    final bomHead = Uint8List(_kBom.length);
+    var bomLen = 0;
     var totalBytes = 0;
     try {
       while (true) {
         final n = raf.readIntoSync(buffer);
         if (n == 0) break;
+        // The decoder drops it without a word; accumulate across short reads.
+        if (bomLen < _kBom.length) {
+          final remaining = _kBom.length - bomLen;
+          final take = n < remaining ? n : remaining;
+          for (var i = 0; i < take; i++) {
+            bomHead[bomLen++] = buffer[i];
+          }
+        }
         totalBytes += n;
         byteSink.addSlice(buffer, 0, n, false);
       }
@@ -618,21 +642,28 @@ EditorLoadedFile? editorReadCodeLines(String path) {
     } on FormatException {
       return null;
     }
+    final bom =
+        bomLen == _kBom.length &&
+        _kBom.indexed.every((b) => bomHead[b.$1] == b.$2);
     return EditorLoadedFile(
       codeLines: collector.buildCodeLines(),
       byteLength: totalBytes,
       maxLineLength: collector.maxLineLength,
       lineBreak: collector.lineBreak,
+      bom: bom,
     );
   } finally {
     raf.closeSync();
   }
 }
 
+/// U+FEFF in UTF-8.
+const _kBom = [0xEF, 0xBB, 0xBF];
+
 bool _writeCodeLinesWorker(
-  ({String path, CodeLines lines, TextLineBreak lineBreak}) req,
+  ({String path, CodeLines lines, TextLineBreak lineBreak, bool bom}) req,
 ) {
-  editorWriteCodeLinesSync(req.path, req.lines, req.lineBreak);
+  editorWriteCodeLinesSync(req.path, req.lines, req.lineBreak, bom: req.bom);
   return true;
 }
 
@@ -662,6 +693,7 @@ void editorWriteCodeLinesSync(
   String path,
   CodeLines lines,
   TextLineBreak lineBreak, {
+  bool bom = false,
   void Function(String tmpPath)? createTempOverride,
   void Function(String from, String to)? renameOverride,
   ({int nlink, int uid, int gid})? Function(String path)? statMetaOverride,
@@ -683,7 +715,7 @@ void editorWriteCodeLinesSync(
   }
 
   if (isLink) {
-    _writeChunkedSync(path, lines, lineBreak);
+    _writeChunkedSync(path, lines, lineBreak, bom: bom);
     return;
   }
 
@@ -702,7 +734,7 @@ void editorWriteCodeLinesSync(
         meta.nlink > 1 ||
         hasAcl != false ||
         hasUserXattr != false) {
-      _writeChunkedSync(path, lines, lineBreak);
+      _writeChunkedSync(path, lines, lineBreak, bom: bom);
       return;
     }
     origUid = meta.uid;
@@ -739,7 +771,7 @@ void editorWriteCodeLinesSync(
     // Parent directory may be non-writable even when the existing file itself
     // is writable; fall back to direct in-place write (preserving inode/mode).
     if (existed && _isWritableWithoutTruncate(path)) {
-      _writeChunkedSync(path, lines, lineBreak);
+      _writeChunkedSync(path, lines, lineBreak, bom: bom);
       return;
     }
     rethrow;
@@ -754,14 +786,14 @@ void editorWriteCodeLinesSync(
       // Lock down the empty temp file to 0600 before writing any content.
       if (!_chmodSync(tmpPath, 0x180 /* 0600 */)) {
         if (existed && _isWritableWithoutTruncate(path)) {
-          _writeChunkedSync(path, lines, lineBreak);
+          _writeChunkedSync(path, lines, lineBreak, bom: bom);
           return;
         }
         throw FileSystemException('Failed to restrict temp file mode', tmpPath);
       }
     }
 
-    _writeChunkedSync(tmpPath, lines, lineBreak);
+    _writeChunkedSync(tmpPath, lines, lineBreak, bom: bom);
 
     if (!Platform.isWindows && existed) {
       // Restore original owner, group ownership, and mode before atomic
@@ -785,7 +817,7 @@ void editorWriteCodeLinesSync(
       }
       if (!metadataOk) {
         if (_isWritableWithoutTruncate(path)) {
-          _writeChunkedSync(path, lines, lineBreak);
+          _writeChunkedSync(path, lines, lineBreak, bom: bom);
           return;
         }
         throw FileSystemException('Failed to preserve file metadata', tmpPath);
@@ -809,7 +841,7 @@ void editorWriteCodeLinesSync(
           _isPermissionDenied(e) &&
           _isWritableWithoutTruncate(path)) {
         // Keep temp file intact until the in-place fallback finishes.
-        _writeChunkedSync(path, lines, lineBreak);
+        _writeChunkedSync(path, lines, lineBreak, bom: bom);
         return;
       }
       rethrow;
@@ -850,8 +882,9 @@ bool _isPermissionDenied(FileSystemException e) {
 void _writeChunkedSync(
   String path,
   CodeLines lines,
-  TextLineBreak lineBreak,
-) {
+  TextLineBreak lineBreak, {
+  required bool bom,
+}) {
   const maxSliceUnits = 16 * 1024; // <= 48 KiB UTF-8 per slice
   const byteFlushThreshold = 64 * 1024;
   final raf = File(path).openSync(mode: FileMode.writeOnly);
@@ -869,6 +902,7 @@ void _writeChunkedSync(
   );
   final strSink = utf8.encoder.startChunkedConversion(byteSink);
   try {
+    if (bom) pendingBytes.add(_kBom);
     final sep = lineBreak.value;
     final total = lines.length;
     var written = 0;
@@ -1197,10 +1231,19 @@ final class _StreamingLineCollector extends StringConversionSinkBase {
   var _pendingCr = false;
   var _closed = false;
   var _maxLineLength = 0;
-  TextLineBreak? _detectedBreak;
+  var _lf = 0;
+  var _crlf = 0;
+  var _cr = 0;
 
   int get maxLineLength => _maxLineLength;
-  TextLineBreak get lineBreak => _detectedBreak ?? TextLineBreak.lf;
+
+  /// The one there is most of: a stray one, the first line's say, does not
+  /// decide for the others.
+  TextLineBreak get lineBreak => _lf >= _crlf && _lf >= _cr
+      ? TextLineBreak.lf
+      : _crlf >= _cr
+      ? TextLineBreak.crlf
+      : TextLineBreak.cr;
 
   void _emitLine(String text) {
     if (text.length > _maxLineLength) _maxLineLength = text.length;
@@ -1234,17 +1277,17 @@ final class _StreamingLineCollector extends StringConversionSinkBase {
     if (_pendingCr) {
       _pendingCr = false;
       if (i < end && str.codeUnitAt(i) == 0x0A) {
-        _detectedBreak ??= TextLineBreak.crlf;
+        _crlf++;
         i++;
       } else {
-        _detectedBreak ??= TextLineBreak.cr;
+        _cr++;
       }
     }
     var sliceStart = i;
     while (i < end) {
       final unit = str.codeUnitAt(i);
       if (unit == 0x0A) {
-        _detectedBreak ??= TextLineBreak.lf;
+        _lf++;
         _finishLine(str, sliceStart, i);
         i++;
         sliceStart = i;
@@ -1252,10 +1295,10 @@ final class _StreamingLineCollector extends StringConversionSinkBase {
         _finishLine(str, sliceStart, i);
         if (i + 1 < end) {
           if (str.codeUnitAt(i + 1) == 0x0A) {
-            _detectedBreak ??= TextLineBreak.crlf;
+            _crlf++;
             i += 2;
           } else {
-            _detectedBreak ??= TextLineBreak.cr;
+            _cr++;
             i++;
           }
           sliceStart = i;
@@ -1282,7 +1325,7 @@ final class _StreamingLineCollector extends StringConversionSinkBase {
     _closed = true;
     if (_pendingCr) {
       _pendingCr = false;
-      _detectedBreak ??= TextLineBreak.cr;
+      _cr++;
     }
     final tail = _lineBuf.toString();
     _lineBuf.clear();

@@ -149,7 +149,7 @@ class _JsonListEditorState extends State<JsonListEditor> {
         children: [Input(controller: ctrl, hint: 'Value (JSON, bool, number, or string)', maxLines: 10, minLines: 3)],
       ),
       actions: [
-        TextButton(onPressed: context.pop, child: Text(l10n.cancel)),
+        Btn.cancel(),
         TextButton(onPressed: onSave, child: Text(l10n.ok)),
       ],
     );
@@ -188,7 +188,7 @@ class _JsonListEditorState extends State<JsonListEditor> {
         children: [Input(controller: ctrl, hint: 'Value (JSON, bool, number, or string)', maxLines: 8, minLines: 3)],
       ),
       actions: [
-        TextButton(onPressed: context.pop, child: Text(l10n.cancel)),
+        Btn.cancel(),
         TextButton(onPressed: onSave, child: Text(l10n.ok)),
       ],
     );
