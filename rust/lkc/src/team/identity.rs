@@ -223,6 +223,20 @@ impl<S: Store> AccountKeyFile<S> {
         Ok(next)
     }
 
+    /// The account's key replaced by a new one, published with [keys].
+    ///
+    /// The one read goes first: a device that replaced it may have been cut
+    /// off before publishing it, and only the key published last can sign the
+    /// next. Skipped, the next would be a reset, and to its teams a stranger's
+    /// key: one that may not make another epoch, however many it rotates.
+    pub async fn replace(&self, keys: &TeamClient<S>, passphrase: &str) -> Result<AccountKey, TeamError> {
+        let (key, etag) = self.fetch(passphrase).await?.ok_or(TeamError::NotFound)?;
+        keys.publish(&key).await?;
+        let next = self.rotate(&key, &etag, passphrase).await?;
+        keys.publish(&next).await?;
+        Ok(next)
+    }
+
     /// The file sealed with [new], from [old]: the password changed.
     pub async fn change_passphrase(&self, old: &str, new: &str) -> Result<(), TeamError> {
         let Some((key, etag)) = self.fetch(old).await? else { return Err(TeamError::NotFound) };

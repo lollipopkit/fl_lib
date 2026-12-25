@@ -328,10 +328,7 @@ impl LkcTeams {
     /// lost trust. Then open them and [LkcTeamKeys::rewrap_teams].
     pub async fn rotate_account_key(&self, passphrase: String) -> Result<LkcAccountKey, LkcTeamError> {
         let passphrase = Zeroizing::new(passphrase);
-        let (old, etag) = self.files.fetch(&passphrase).await?.ok_or(TeamError::NotFound)?;
-        let next = self.files.rotate(&old, &etag, &passphrase).await?;
-        self.api().publish(&next).await?;
-        Ok(LkcAccountKey(next))
+        Ok(LkcAccountKey(self.files.replace(&self.api(), &passphrase).await?))
     }
 
     pub async fn change_key_passphrase(&self, old: String, new: String) -> Result<(), LkcTeamError> {

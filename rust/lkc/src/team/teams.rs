@@ -106,16 +106,23 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         self.key.user_id()
     }
 
-    /// [f] on a copy of the trust, kept (written first) only when it succeeds.
+    /// [f] on a copy of the trust, kept (written first) when it succeeds, or
+    /// ends in a question to the person. What was checked before the question
+    /// is part of its answer: an account's earlier key, whose records come
+    /// first, is only known for theirs beside the one accepted now.
     async fn trusting<T>(&self, f: impl AsyncFnOnce(&mut Trust) -> Result<T, TeamError>) -> Result<T, TeamError> {
         let mut held = self.trust.lock().await;
         let mut trust = held.clone();
-        let out = f(&mut trust).await?;
-        if trust != *held {
-            self.keeper.save(trust.to_json()).await.map_err(|e| TeamError::Invalid(format!("trust not kept: {e}")))?;
-            *held = trust;
+        let out = f(&mut trust).await;
+        let asks = matches!(out, Err(TeamError::SigningKeyChanged { .. } | TeamError::RecoveryEpoch { .. }));
+        if trust != *held && (out.is_ok() || asks) {
+            match self.keeper.save(trust.to_json()).await {
+                Ok(()) => *held = trust,
+                Err(e) if out.is_ok() => return Err(TeamError::Invalid(format!("trust not kept: {e}"))),
+                Err(_) => {}
+            }
         }
-        Ok(out)
+        out
     }
 
     /// Recovery epoch [epoch] of [team] taken, made by [user_id] under
