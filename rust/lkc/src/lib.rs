@@ -9,6 +9,7 @@
 //! ahead of time. Homebase is sent the IdP's access token; who signed in is
 //! what it answers ([`User`]), so no ID token is read.
 
+mod clock;
 mod error;
 mod session;
 pub mod push;
@@ -20,6 +21,7 @@ pub use session::{Session, Store, Stored};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -45,6 +47,11 @@ pub const REFRESH_WINDOW: Duration = Duration::from_secs(45);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How much of an upload is sent at a time.
+const UPLOAD_CHUNK: usize = 64 * 1024;
+/// How long the answer to an upload may take once all of it was handed over:
+/// the system may hold some megabytes of it still to send.
+const UPLOAD_ANSWER: Duration = Duration::from_secs(300);
 /// What one answer may be.
 const MAX_BODY: usize = 1 << 20;
 /// What a device sign-in waits between polls when the IdP does not say.
@@ -107,28 +114,38 @@ pub struct Tokens {
     /// on a board without an RTC) would otherwise make them due early, and
     /// an early refresh ends every session of the person.
     pub deadline: Option<Instant>,
+    /// The [deadline](Self::deadline) on a clock that a sleep does not stop
+    /// ([`clock::since_boot`]). By the other alone, a phone that slept past the
+    /// expiry took the token for a live one, and homebase refusing it signed
+    /// the person out.
+    awake: Option<Duration>,
 }
 
 impl Tokens {
     /// Tokens as stored, without a [deadline](Self::deadline).
     pub fn stored(access: String, refresh: Option<String>, expires_at_ms: i64) -> Self {
-        Self { access, refresh, expires_at_ms, deadline: None }
+        Self { access, refresh, expires_at_ms, deadline: None, awake: None }
     }
 
     /// Tokens this process was just handed by a sign-in made elsewhere (the
     /// app's browser sign-in): due by this process's monotonic clock from now.
     pub fn received(access: String, refresh: Option<String>, expires_at_ms: i64) -> Self {
-        let left = Duration::from_millis(expires_at_ms.saturating_sub(now_ms()).max(0) as u64);
-        Self { access, refresh, expires_at_ms, deadline: Some(Instant::now() + left.min(MAX_LIFETIME)) }
+        let left = Duration::from_millis(expires_at_ms.saturating_sub(now_ms()).max(0) as u64).min(MAX_LIFETIME);
+        Self { access, refresh, expires_at_ms, deadline: Some(Instant::now() + left), awake: clock::since_boot().map(|now| now + left) }
     }
 
     /// Whether [`Client::refresh`] may be asked at [now_ms]: within
     /// [`REFRESH_WINDOW`] of the expiry, by [deadline](Self::deadline) when
     /// known.
     pub fn due(&self, now_ms: i64) -> bool {
-        match self.deadline {
-            Some(deadline) => Instant::now() + REFRESH_WINDOW >= deadline,
-            None => self.expires_at_ms - now_ms < REFRESH_WINDOW.as_millis() as i64,
+        self.due_at(now_ms, Instant::now(), clock::since_boot())
+    }
+
+    fn due_at(&self, now_ms: i64, now: Instant, since_boot: Option<Duration>) -> bool {
+        match (self.awake.zip(since_boot), self.deadline) {
+            (Some((expiry, now)), _) => now + REFRESH_WINDOW >= expiry,
+            (None, Some(deadline)) => now + REFRESH_WINDOW >= deadline,
+            (None, None) => self.expires_at_ms - now_ms < REFRESH_WINDOW.as_millis() as i64,
         }
     }
 
@@ -148,6 +165,7 @@ impl Tokens {
             refresh: text("refresh_token").or_else(|| previous.and_then(|p| p.refresh.clone())),
             expires_at_ms: now_ms + lifetime.as_millis() as i64,
             deadline: Some(Instant::now() + lifetime),
+            awake: clock::since_boot().map(|now| now + lifetime),
         })
     }
 }
@@ -226,6 +244,8 @@ pub struct Client {
     /// For files (homebase's sync, the object store): no bound on the whole
     /// request, which 32 MiB on a slow link would outlast, only on a stall.
     transfer: reqwest::Client,
+    /// For what is sent to the object store: bound by [`Client::put`].
+    upload: reqwest::Client,
     issuer: String,
     client_id: String,
     api: String,
@@ -273,9 +293,11 @@ impl Client {
         };
         let http = built(builder()?.timeout(TIMEOUT))?;
         let transfer = built(builder()?.read_timeout(TIMEOUT))?;
+        let upload = built(builder()?)?;
         Ok(Self {
             http,
             transfer,
+            upload,
             issuer: issuer.to_string(),
             client_id: client_id.to_string(),
             api: api.trim_end_matches('/').to_string(),
@@ -431,6 +453,41 @@ impl Client {
 
     pub(crate) fn transfer(&self) -> &reqwest::Client {
         &self.transfer
+    }
+
+    /// Sends [body] to [url] for as long as it takes, given up only when none of
+    /// it has gone for [`TIMEOUT`]. [`transfer`](Self::transfer)'s bound is on
+    /// the time to the answer, which for an upload is all of it.
+    ///
+    /// No error names [url]: a presigned one is all it takes to write there.
+    pub(crate) async fn put(&self, url: &str, body: Bytes) -> Result<reqwest::Response, Error> {
+        self.put_within(url, body, TIMEOUT, UPLOAD_ANSWER).await
+    }
+
+    async fn put_within(&self, url: &str, body: Bytes, stall: Duration, answer: Duration) -> Result<reqwest::Response, Error> {
+        let size = body.len();
+        let (moved, mut moving) = tokio::sync::watch::channel(0usize);
+        let chunks = futures_util::stream::unfold((body, moved), |(mut rest, moved)| async move {
+            // Asked for a chunk: the one before it is on its way.
+            moved.send_modify(|n| *n += 1);
+            let chunk = rest.split_to(rest.len().min(UPLOAD_CHUNK));
+            (!chunk.is_empty()).then_some((Ok::<_, std::convert::Infallible>(chunk), (rest, moved)))
+        });
+        let request = self.upload.put(url).header(reqwest::header::CONTENT_LENGTH, size).body(reqwest::Body::wrap_stream(chunks));
+        let stalled = async {
+            // The channel closes with the last chunk taken.
+            while let Ok(changed) = tokio::time::timeout(stall, moving.changed()).await {
+                if changed.is_err() {
+                    // What the system still holds of it, and the answer.
+                    tokio::time::sleep(answer).await;
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            response = request.send() => response.map_err(|e| unreachable("the store", e.without_url())),
+            () = stalled => Err(Error::new(Failure::Unreachable, "the store: the upload stalled")),
+        }
     }
 
     async fn send(&self, request: reqwest::RequestBuilder, url: &str) -> Result<(u16, Vec<u8>), Error> {

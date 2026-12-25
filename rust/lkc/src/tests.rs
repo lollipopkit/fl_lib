@@ -158,6 +158,56 @@ fn a_wall_clock_stepped_forward_does_not_make_tokens_due() {
     assert!(!format!("{tokens:?}").contains("secret"));
 }
 
+/// A phone asleep past the expiry: the process's clock stood still with it.
+#[test]
+fn tokens_are_due_after_a_sleep() {
+    let answer = json!({ "access_token": "a", "expires_in": 300 });
+    let tokens = Tokens::from_response(&answer, now_ms(), None).unwrap();
+    let Some(boot) = clock::since_boot() else { return };
+    let now = Instant::now();
+    assert!(!tokens.due_at(now_ms(), now, Some(boot)));
+    assert!(tokens.due_at(now_ms(), now, Some(boot + Duration::from_secs(3600))));
+    // One given its deadline alone (the agent keeps that much) goes by it.
+    let mut kept = Tokens::stored("a".into(), None, 0);
+    kept.deadline = Some(now + Duration::from_secs(300));
+    assert!(!kept.due_at(now_ms(), now, Some(boot)));
+}
+
+/// Takes one upload, a megabyte at a time with [pause] between, up to [limit]
+/// bytes; answers when it has them all.
+async fn slow_store(pause: Duration, limit: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/bucket?X-Amz-Signature=secret", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut buffer, mut taken) = (vec![0u8; 1 << 20], 0);
+        while taken < limit {
+            let n = socket.read_exact(&mut buffer).await.unwrap();
+            taken += n;
+            tokio::time::sleep(pause).await;
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_upload_takes_as_long_as_it_goes_on() {
+    let client = Client::with("http://127.0.0.1:1/", "app", "http://127.0.0.1:1").unwrap();
+    let body = Bytes::from(vec![7u8; 24 << 20]);
+    let (stall, answer) = (Duration::from_millis(400), Duration::from_secs(20));
+    let url = slow_store(Duration::from_millis(50), 24 << 20).await;
+    let started = Instant::now();
+    assert_eq!(client.put_within(&url, body.clone(), stall, answer).await.unwrap().status(), 200);
+    assert!(started.elapsed() > stall * 2, "{:?}", started.elapsed());
+
+    let url = slow_store(Duration::from_secs(60), usize::MAX).await;
+    let error = client.put_within(&url, body, stall, answer).await.unwrap_err();
+    assert!(error.detail.contains("stalled") && !error.detail.contains("secret"), "{}", error.detail);
+}
+
 #[tokio::test]
 async fn a_refresh_waits_until_due() {
     let tokens = Tokens::stored("a".into(), Some("r".into()), now_ms() + 120_000);

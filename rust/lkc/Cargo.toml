@@ -29,5 +29,8 @@ bech32 = "0.12"
 getrandom = "0.4"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1.53", features = ["full"] }

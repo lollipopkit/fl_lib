@@ -62,16 +62,20 @@ fn stored(secs: i64) -> Stored {
     Stored { access: "a1".into(), refresh: Some("r1".into()), expires_at: now_ms() + secs * 1000, refreshing: false }
 }
 
+async fn restore(client: Arc<Client>, store: Memory, stored: Option<Stored>) -> Arc<Session<Memory>> {
+    Arc::new(Session::restore(client, store, stored).await)
+}
+
 #[tokio::test]
 async fn a_token_not_due_is_not_refreshed() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(3600))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(3600))).await;
     assert_eq!(session.access_token().await.unwrap(), "a1");
     assert_eq!(session.fresh_access_token().as_deref(), Some("a1"));
     assert!(fake.requests("/auth/v1/oidc/token").is_empty());
 
-    let due = Session::restore(client(&fake), Memory::default(), Some(stored(10))).await;
+    let due = restore(client(&fake), Memory::default(), Some(stored(10))).await;
     assert_eq!(due.fresh_access_token(), None, "a due one is the refresh's");
 }
 
@@ -86,7 +90,7 @@ async fn a_refresh_is_marked_before_it_is_sent_and_saved_after() {
         granted()
     })
     .await;
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
     assert_eq!(session.access_token().await.unwrap(), "a2");
     let last = store.last().unwrap().unwrap();
     assert_eq!((last.access.as_str(), last.refresh.as_deref(), last.refreshing), ("a2", Some("r2"), false));
@@ -99,7 +103,7 @@ async fn a_refresh_is_marked_before_it_is_sent_and_saved_after() {
 async fn a_refresh_whose_answer_is_lost_signs_out() {
     let fake = idp(|_| Response::dropped()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
     assert_eq!(session.access_token().await.unwrap_err().failure, Failure::Rejected);
     assert!(!session.signed_in());
     assert_eq!(store.last(), Some(None));
@@ -109,7 +113,7 @@ async fn a_refresh_whose_answer_is_lost_signs_out() {
 async fn a_session_saved_marked_is_over() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(Stored { refreshing: true, ..stored(3600) })).await;
+    let session = restore(client(&fake), store.clone(), Some(Stored { refreshing: true, ..stored(3600) })).await;
     assert!(!session.signed_in());
     assert_eq!(store.last(), Some(None));
     assert!(fake.seen.lock().unwrap().is_empty(), "nothing is sent for it");
@@ -120,7 +124,7 @@ async fn a_session_saved_marked_is_over() {
 async fn a_refresh_token_the_idp_says_is_gone_signs_out() {
     let fake = idp(|_| Response::json(401, json!({ "error": "JwtToken", "message": "Invalid `iss`" }))).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
     assert_eq!(session.access_token().await.unwrap_err().failure, Failure::Rejected);
     assert_eq!(store.last(), Some(None));
     assert!(store.outs.lock().unwrap().first().is_some_and(|w| w.starts_with("the refresh failed")));
@@ -133,7 +137,7 @@ async fn a_refresh_that_never_reached_the_idp_keeps_the_session() {
         let answer = Arc::new(Mutex::new(Some(answer)));
         let fake = idp(move |_| answer.lock().unwrap().take().unwrap_or_else(granted)).await;
         let store = Memory::default();
-        let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+        let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
         assert_eq!(session.access_token().await.unwrap(), "a1", "the old token, good until it runs out");
         assert!(session.signed_in());
         assert!(!store.last().unwrap().unwrap().refreshing, "the mark is cleared");
@@ -149,7 +153,7 @@ async fn a_discovery_that_fails_keeps_the_session() {
     })
     .await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
     assert_eq!(session.access_token().await.unwrap(), "a1");
     assert!(session.signed_in());
     assert!(fake.requests("/auth/v1/oidc/token").is_empty());
@@ -159,7 +163,7 @@ async fn a_discovery_that_fails_keeps_the_session() {
 async fn tokens_due_on_receipt_are_refused() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), None).await;
+    let session = restore(client(&fake), store.clone(), None).await;
     let tokens = Tokens::received("b1".into(), Some("s1".into()), now_ms());
     assert_eq!(session.sign_in(tokens).await.unwrap_err().failure, Failure::InvalidResponse);
     assert!(!session.signed_in());
@@ -170,7 +174,7 @@ async fn tokens_due_on_receipt_are_refused() {
 async fn a_refresh_is_not_sent_when_its_mark_cannot_be_saved() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(10))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
     store.fail.store(true, Ordering::SeqCst);
     assert_eq!(session.access_token().await.unwrap_err().failure, Failure::Unreachable);
     assert!(fake.requests("/auth/v1/oidc/token").is_empty());
@@ -180,7 +184,7 @@ async fn a_refresh_is_not_sent_when_its_mark_cannot_be_saved() {
 #[tokio::test]
 async fn callers_at_once_share_one_refresh() {
     let fake = idp(|_| granted()).await;
-    let session = Arc::new(Session::restore(client(&fake), Memory::default(), Some(stored(10))).await);
+    let session = restore(client(&fake), Memory::default(), Some(stored(10))).await;
     let calls = (0..5).map(|_| {
         let s = session.clone();
         tokio::spawn(async move { s.access_token().await.unwrap() })
@@ -192,10 +196,31 @@ async fn callers_at_once_share_one_refresh() {
 }
 
 #[tokio::test]
+async fn a_refresh_nobody_waits_for_anymore_is_not_sent_again() {
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let fake = idp(move |_| {
+        arrived.send(()).unwrap();
+        // Time for the caller to go.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        granted()
+    })
+    .await;
+    let store = Memory::default();
+    let session = restore(client(&fake), store.clone(), Some(stored(10))).await;
+    tokio::select! {
+        _ = session.access_token() => panic!("answered too early"),
+        _ = arrivals.recv() => {}
+    }
+    assert_eq!(session.access_token().await.unwrap(), "a2");
+    assert_eq!(fake.requests("/auth/v1/oidc/token").len(), 1);
+    assert!(!store.last().unwrap().unwrap().refreshing);
+}
+
+#[tokio::test]
 async fn a_sign_in_saves_and_lets_the_session_it_replaces_go() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(3600))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(3600))).await;
     let tokens = Tokens::received("b1".into(), Some("s1".into()), now_ms() + 300_000);
     session.sign_in(tokens).await.unwrap();
     assert_eq!(session.access_token().await.unwrap(), "b1");
@@ -209,7 +234,7 @@ async fn a_sign_in_saves_and_lets_the_session_it_replaces_go() {
 async fn signing_out_revokes_and_forgetting_does_not() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(3600))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(3600))).await;
     session.forget("refused".into()).await;
     assert!(!session.signed_in());
     // Once: a session already over ends no more.
@@ -217,7 +242,7 @@ async fn signing_out_revokes_and_forgetting_does_not() {
     assert_eq!(*store.outs.lock().unwrap(), ["refused"]);
     assert!(fake.requests("/auth/v1/oidc/token/revoke").is_empty());
 
-    let session = Session::restore(client(&fake), store.clone(), Some(stored(3600))).await;
+    let session = restore(client(&fake), store.clone(), Some(stored(3600))).await;
     session.sign_out("test".into()).await;
     assert_eq!(store.last(), Some(None));
     assert_eq!(fake.requests("/auth/v1/oidc/token/revoke").len(), 1);
@@ -227,7 +252,7 @@ async fn signing_out_revokes_and_forgetting_does_not() {
 async fn a_due_token_with_nothing_to_renew_it_signs_out_and_says_why() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();
-    let session = Session::restore(client(&fake), store.clone(), Some(Stored { refresh: None, ..stored(10) })).await;
+    let session = restore(client(&fake), store.clone(), Some(Stored { refresh: None, ..stored(10) })).await;
     assert_eq!(session.access_token().await.unwrap_err().failure, Failure::Rejected);
     assert_eq!(*store.outs.lock().unwrap(), ["the access token ran out and there is no refresh token"]);
 }

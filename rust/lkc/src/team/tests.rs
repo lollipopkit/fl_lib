@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::crypto::{Committed, InviteSecret, NO_KEY, TeamKey};
-use super::identity::AccountKey;
+use super::identity::{self, AccountKey, AccountKeyFile};
 use super::*;
 use crate::fake::{Fake, Request, Response};
 use crate::session::{Session, Store, Stored};
@@ -1190,6 +1190,78 @@ async fn a_recovery_epoch_waits_for_the_person() {
     assert_eq!((committed_by.as_str(), fingerprint), ("alice", Some(alice.fingerprint())));
     bob.teams.accept_recovery(TEAM, 2, &committed_by, &signing_key).await.unwrap();
     assert_eq!(bob.teams.keyring(TEAM).await.unwrap().epoch(), 2);
+}
+
+/// A device that never met alice reads epoch 1, by a key she has lost, then
+/// her recovery: accepting the one is all it is asked.
+#[tokio::test]
+async fn a_new_device_is_not_asked_about_the_key_a_recovery_replaced() {
+    let (state, fake, alice, bob) = setup().await;
+    keyed(&state, &alice, &bob).await;
+    let reset = person_with(&fake, AccountKey::generate("alice"), Kept::default()).await;
+    let next = TeamKey::generate();
+    {
+        let mut s = state.lock().unwrap();
+        let mut r = record(2, next.id(), NO_KEY, "alice", reset.key(), &[reset.committed("owner"), bob.committed("member")], None);
+        r["recovery"] = json!(true);
+        s.epochs.insert(2, r);
+        s.wraps.insert((2, "bob".into()), W { recipient: bob.key().recipient(), wrap: b64(&next.wrap(&bob.key().recipient()).unwrap()), signed: None });
+        s.epoch = 2;
+    }
+    let bob2 = person_with(&fake, AccountKey::from_text(&bob.key().to_text()).unwrap(), Kept::default()).await;
+    let Some(TeamError::RecoveryEpoch { epoch, committed_by, signing_key, .. }) = bob2.teams.keyring(TEAM).await.err() else { panic!("a recovery") };
+    assert_eq!(signing_key, reset.key().signing_public());
+    bob2.teams.accept_recovery(TEAM, epoch, &committed_by, &signing_key).await.unwrap();
+    assert_eq!(bob2.teams.keyring(TEAM).await.unwrap().epoch(), 2);
+    // Her earlier key was kept for what it signed, over a restart too.
+    let kept = Trust::from_json(&bob2.kept.0.lock().unwrap()).unwrap();
+    assert_eq!(kept.pinned("alice").unwrap().earlier, [alice.key().signing_public()]);
+}
+
+/// The account key replaced twice, the first time cut off before it was
+/// published: its records are still one chain, no reset in it.
+#[tokio::test]
+async fn an_account_key_replaced_again_after_a_lost_answer_is_no_reset() {
+    let state = Arc::new(Mutex::new(State::default()));
+    // The account key's file (version, bytes), and whether `/v2/keys` answers.
+    let file = Arc::new(Mutex::new((0u32, Vec::<u8>::new())));
+    let up = Arc::new(Mutex::new(true));
+    let (st, f, u) = (state.clone(), file.clone(), up.clone());
+    let path = format!("/v2/sync/{}/{}", identity::APP, identity::FILE);
+    let fake = Fake::start(move |r| {
+        let mut f = f.lock().unwrap();
+        let etag = format!("\"{}\"", f.0);
+        if r.path() == path && r.method == "PUT" {
+            let wanted = if f.0 == 0 { r.header("if-none-match") == Some("*") } else { r.header("if-match") == Some(etag.as_str()) };
+            if !wanted {
+                return Response::status(412);
+            }
+            *f = (f.0 + 1, r.body.clone());
+            return Response::status(204).header("etag", &format!("\"{}\"", f.0));
+        }
+        if r.path() == path {
+            return if f.0 == 0 { Response::status(404) } else { Response::status(200).header("etag", &etag).body(f.1.clone()) };
+        }
+        if r.method == "PUT" && !*u.lock().unwrap() {
+            return Response::dropped();
+        }
+        handle(&st, r)
+    })
+    .await;
+
+    let keys = TeamClient::new(session(&fake, "alice").await);
+    let files = AccountKeyFile::new(session(&fake, "alice").await, "alice");
+    let first = files.load_or_create("pw").await.unwrap();
+    keys.publish(&first).await.unwrap();
+    *up.lock().unwrap() = false;
+    assert!(files.replace(&keys, "pw").await.is_err());
+    *up.lock().unwrap() = true;
+    let last = files.replace(&keys, "pw").await.unwrap();
+
+    let records = state.lock().unwrap().records["alice"].clone();
+    assert_eq!(records.iter().map(|r| r["reset"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!(records[2]["signing_key"], last.signing_public());
+    assert_eq!(files.fetch("pw").await.unwrap().unwrap().0.signing_public(), last.signing_public());
 }
 
 /// Carol's device meets bob first in epoch 1's signed record: a key
