@@ -3,7 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
-  Widget app() => MaterialApp(
+  Widget app({TextDirection direction = TextDirection.ltr}) => MaterialApp(
+    builder: (_, child) => Directionality(textDirection: direction, child: child!),
     theme: ThemeData(
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
@@ -26,8 +27,8 @@ void main() {
     ),
   );
 
-  Future<void> open(WidgetTester tester) async {
-    await tester.pumpWidget(app());
+  Future<void> open(WidgetTester tester, {TextDirection direction = TextDirection.ltr}) async {
+    await tester.pumpWidget(app(direction: direction));
     await tester.tap(find.text('first'));
     await tester.pumpAndSettle();
     expect(find.text('second'), findsOneWidget);
@@ -46,6 +47,37 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('second'), findsNothing);
     expect(find.text('first'), findsOneWidget);
+  });
+
+  testWidgets('from the right edge where reading starts there', (tester) async {
+    await open(tester, direction: TextDirection.rtl);
+    final width = tester.view.physicalSize.width / tester.view.devicePixelRatio;
+    Future<TestGesture> drag(Offset from, Offset by, {int steps = 10}) async {
+      final g = await tester.startGesture(from);
+      for (var i = 0; i < steps; i++) {
+        await g.moveBy(by);
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      return g;
+    }
+
+    // The left edge is where a line ends: no gesture there.
+    await (await drag(const Offset(5, 300), const Offset(40, 0))).up();
+    await tester.pumpAndSettle();
+    expect(find.text('second'), findsOneWidget);
+
+    // A little way, and let go slowly.
+    final short = await drag(Offset(width - 5, 300), const Offset(-10, 0), steps: 5);
+    await tester.pump(const Duration(milliseconds: 300));
+    await short.up();
+    await tester.pumpAndSettle();
+    expect(find.text('second'), findsOneWidget);
+
+    final g = await drag(Offset(width - 5, 300), const Offset(-40, 0));
+    expect(find.text('first'), findsOneWidget, reason: 'shows through');
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(find.text('second'), findsNothing);
   });
 
   testWidgets('a short, slow swipe returns to the page', (tester) async {
