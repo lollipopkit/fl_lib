@@ -1,0 +1,28 @@
+name: Prebuilt native libraries
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'hook/**'
+      - '.github/workflows/prebuilt.yml'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: Rebuild even if the current inputsBlake3 batch is already published
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prebuilt:
+    uses: lollipopkit/rust_prebuilt/.github/workflows/prebuilt-rust.yml@24883381586cdd723a668c10d12956e61538bfd3
+    with:
+      prebuilt-ref: 24883381586cdd723a668c10d12956e61538bfd3
+      crate-path: rust/ffi
+      crate-name: fl_lib_ffi
+      input-paths: rust
+      force-rebuild: ${{ inputs.force_rebuild || false }}

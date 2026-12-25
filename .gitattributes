@@ -1,0 +1,4 @@
+# Keep hashed Rust inputs on LF across platforms so prebuilt inputsBlake3 matches CI on Windows.
+rust/**/*.rs text eol=lf
+rust/**/*.toml text eol=lf
+rust/**/Cargo.lock text eol=lf
