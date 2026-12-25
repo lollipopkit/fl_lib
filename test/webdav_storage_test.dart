@@ -70,6 +70,10 @@ void main() {
     other.listen((request) async {
       await request.drain<void>();
       request.response.statusCode = status;
+      if (status == 207) {
+        request.response.headers.contentType = ContentType('application', 'xml');
+        request.response.write(_fileProp);
+      }
       await request.response.close();
     });
     final storage = Webdav(
@@ -80,12 +84,15 @@ void main() {
       ),
     );
 
-    // 409: its folder is not there either.
-    for (status in [HttpStatus.notFound, HttpStatus.conflict]) {
+    status = 207;
+    expect(await storage.exists('a.json'), isTrue, reason: '207');
+
+    // 409/410: its folder is not there either, or the resource is gone.
+    for (status in [HttpStatus.notFound, HttpStatus.conflict, HttpStatus.gone]) {
       expect(await storage.exists('a.json'), isFalse, reason: '$status');
     }
     for (status in [HttpStatus.tooManyRequests, HttpStatus.serviceUnavailable, HttpStatus.unauthorized]) {
-      await expectLater(storage.exists('a.json'), throwsA(isA<WebdavException<Object>>()), reason: '$status');
+      await expectLater(storage.exists('a.json'), throwsA(isA<WebdavException<Object?>>()), reason: '$status');
     }
     await other.close(force: true);
     await expectLater(storage.exists('a.json'), throwsA(anything));

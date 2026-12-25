@@ -175,9 +175,9 @@ final class Webdav implements RemoteStorage<String> {
     final safe = _requireSafeRelativePath(relativePath);
     try {
       return await client!.exists(prefix + safe);
-    } on WebdavException<Object> catch (e) {
+    } on WebdavException catch (e) {
       // How some servers say that the folder it would be in is not there.
-      if (e.response?.statusCode case HttpStatus.conflict || HttpStatus.gone) {
+      if (e.statusCode case HttpStatus.conflict || HttpStatus.gone) {
         return false;
       }
       rethrow;
