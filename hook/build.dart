@@ -2,14 +2,26 @@ import 'dart:io';
 
 import 'package:flutter_rust_bridge_hooks/flutter_rust_bridge_hooks.dart';
 
-import 'deployment_target.dart';
-import 'rust_build_environment.dart';
+import 'prebuilt.dart';
 
-/// Builds `rust/ffi` (theme packages and the theme store, `fl_theme`) and
-/// hands the library to the Dart/Flutter SDK as a code asset: no pod, Swift
-/// package or Gradle plugin, and an app on fl_lib needs nothing else.
+const _prebuiltConfig = PrebuiltRustConfig(
+  baseUrl: 'https://github.com/lollipopkit/fl_lib/releases/download/prebuilt/',
+  crateName: 'fl_lib_ffi',
+  assetName: 'src/rust/frb_generated.io.dart',
+);
+
+/// Downloads a verified prebuilt `fl_lib_ffi` library for the current target
+/// when available, or builds `rust/ffi` from source via Cargo as a fallback.
 void main(List<String> args) async {
   await build(args, (input, output) async {
+    if (await tryFetchPrebuiltRustAsset(
+      input: input,
+      output: output,
+      config: _prebuiltConfig,
+    )) {
+      return;
+    }
+
     await FlutterRustBridgeNativeAssetsBuilder(
       cratePath: 'rust/ffi',
       extraCargoEnvironmentVariables: {
@@ -17,8 +29,11 @@ void main(List<String> args) async {
           environment: Platform.environment,
           packageRoot: Directory.fromUri(input.packageRoot).path,
           isWindows: Platform.isWindows,
+          input: input,
         ),
-        ...debugBuildCargoEnvironment(linkingEnabled: input.config.linkingEnabled),
+        ...debugBuildCargoEnvironment(
+          linkingEnabled: input.config.linkingEnabled,
+        ),
         ...deploymentTargetEnvironment(input),
       },
     ).run(input: input, output: output);
