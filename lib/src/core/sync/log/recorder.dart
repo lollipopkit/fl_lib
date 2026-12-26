@@ -55,13 +55,14 @@ abstract final class SyncRecorder {
   /// it, and two devices that adopted different ones each keep theirs until
   /// one is edited. A record already here is newer: nothing is written then.
   /// TODO: remove with the keychain adoptions.
-  static void adopt(SqliteStore store, String key, Object value) {
+  static bool adopt(SqliteStore store, String key, Object value) {
     final synced = _ready && syncedStores.containsKey(store.name) && !store.isDeviceLocalKey(key) && !store.isInternalKey(key);
     final c = kvOf(store);
-    if (synced && stampsOf([(c, key)]).isNotEmpty) return;
-    store.set(key, value, updateLastUpdateTsOnSet: false);
-    if (!synced) return;
+    if (synced && stampsOf([(c, key)]).isNotEmpty) return true;
+    if (!store.set(key, value, updateLastUpdateTsOnSet: false)) return false;
+    if (!synced) return true;
     receiving(syncStampOf(ms: BigInt.zero, device: legacy), () => record(c, key));
+    return true;
   }
 
   /// A stamp's wall-clock part.
