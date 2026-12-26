@@ -247,9 +247,13 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
     initialPage: widget.controller.index,
   );
 
+  /// The session shown before the controller's latest change.
+  SessionTab<T>? _shown;
+
   @override
   void initState() {
     super.initState();
+    _shown = widget.controller.current;
     widget.controller.addListener(_onControllerChanged);
   }
 
@@ -258,6 +262,7 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller == widget.controller) return;
     oldWidget.controller.removeListener(_onControllerChanged);
+    _shown = widget.controller.current;
     widget.controller.addListener(_onControllerChanged);
   }
 
@@ -273,6 +278,11 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
 
   void _onControllerChanged() {
     if (!mounted) return;
+    // A focused node that goes gives the focus to the one that had it before,
+    // which may be a session out of sight: what is typed next would go there.
+    final shown = _shown;
+    _shown = widget.controller.current;
+    final hadFocus = shown != null && !widget.controller.tabs.contains(shown) && shown.focus.hasFocus;
     setState(() {});
     // The page list may have just grown or shrunk, so the animation target
     // does not exist until this build has been laid out.
@@ -284,6 +294,7 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
       // Not while an earlier move is still on its way somewhere else.
       if (_pageCtrl.page == target && !position.isScrollingNotifier.value) {
         widget.controller.syncVisibility();
+        if (hadFocus) _focusCurrent();
         return;
       }
       if (!position.hasContentDimensions ||
@@ -301,10 +312,14 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
       // Interrupted by a later move, which shows and focuses its own tab.
       if (!mounted || move != _move) return;
       widget.controller.syncVisibility();
-      final focus = widget.controller.current?.focus;
-      if (focus == null || !(widget.mayFocus?.call() ?? true)) return;
-      FocusScope.of(context).requestFocus(focus);
+      _focusCurrent();
     });
+  }
+
+  void _focusCurrent() {
+    final focus = widget.controller.current?.focus;
+    if (focus == null || !(widget.mayFocus?.call() ?? true)) return;
+    FocusScope.of(context).requestFocus(focus);
   }
 
   @override
