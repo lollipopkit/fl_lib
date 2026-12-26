@@ -127,13 +127,11 @@ void main() {
     for (final name in ['a', 'b', 'c']) {
       c.add(preferred: name, build: (_, _, _) => name);
     }
-    var may = true;
     await tester.pumpWidget(
       MaterialApp(
         home: Material(
           child: SessionTabsView<String>(
             controller: c,
-            mayFocus: () => may,
             // Mounted out of sight too, as a terminal is.
             builder: (_, tab) => _Kept(key: ValueKey(tab.id), focus: tab.focus),
           ),
