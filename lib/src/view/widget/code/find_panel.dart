@@ -86,9 +86,7 @@ class CodeFindPanelView extends StatelessWidget implements PreferredSizeWidget {
     if (value.result == null) {
       result = libL10n.empty;
     } else {
-      final index = value.result?.index;
-      final count = value.result?.matches.length;
-      result = '$index/$count';
+      result = '${value.result!.index + 1}/${value.result!.matches.length}';
     }
     return Row(
       children: [
