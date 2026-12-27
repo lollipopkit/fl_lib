@@ -106,23 +106,16 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         self.key.user_id()
     }
 
-    /// [f] on a copy of the trust, kept (written first) when it succeeds, or
-    /// ends in a question to the person. What was checked before the question
-    /// is part of its answer: an account's earlier key, whose records come
-    /// first, is only known for theirs beside the one accepted now.
+    /// [f] on a copy of the trust, kept (written first) only when it succeeds.
     async fn trusting<T>(&self, f: impl AsyncFnOnce(&mut Trust) -> Result<T, TeamError>) -> Result<T, TeamError> {
         let mut held = self.trust.lock().await;
         let mut trust = held.clone();
-        let out = f(&mut trust).await;
-        let asks = matches!(out, Err(TeamError::SigningKeyChanged { .. } | TeamError::RecoveryEpoch { .. }));
-        if trust != *held && (out.is_ok() || asks) {
-            match self.keeper.save(trust.to_json()).await {
-                Ok(()) => *held = trust,
-                Err(e) if out.is_ok() => return Err(TeamError::Invalid(format!("trust not kept: {e}"))),
-                Err(_) => {}
-            }
+        let out = f(&mut trust).await?;
+        if trust != *held {
+            self.keeper.save(trust.to_json()).await.map_err(|e| TeamError::Invalid(format!("trust not kept: {e}")))?;
+            *held = trust;
         }
-        out
+        Ok(out)
     }
 
     /// Recovery epoch [epoch] of [team] taken, made by [user_id] under
@@ -140,7 +133,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
     /// [user_id]'s [signing_key] taken as theirs: the person compared it.
     pub async fn accept_signing_key(&self, user_id: &str, signing_key: &str) -> Result<(), TeamError> {
         self.trusting(async |t| {
-            t.accept(user_id, signing_key);
+            t.accept_prompted(user_id, signing_key);
             Ok(())
         })
         .await
@@ -687,9 +680,10 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         }
     }
 
-    /// [user_id]'s [signing_key] checked against the key pinned of them.
-    pub(crate) async fn check_signer(&self, user_id: &str, chain: &Chain, signing_key: &[u8]) -> Result<(), TeamError> {
-        self.trusting(async |t| t.check(user_id, chain, signing_key)).await
+    /// [user_id]'s [signing_key] checked against the key pinned of them (or
+    /// an earlier key scoped to [team] before an accepted break).
+    pub(crate) async fn check_signer(&self, team: &str, epoch: i64, recovered_epoch: i64, user_id: &str, chain: &Chain, signing_key: &[u8]) -> Result<(), TeamError> {
+        self.trusting(async |t| t.check_in_team(team, epoch, recovered_epoch, user_id, chain, signing_key)).await
     }
 
     /// The highest version of [name] (`team:{id}/{app}/{name}`) seen here.

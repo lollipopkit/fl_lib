@@ -143,7 +143,7 @@ impl Tokens {
 
     fn due_at(&self, now_ms: i64, now: Instant, since_boot: Option<Duration>) -> bool {
         match (self.awake.zip(since_boot), self.deadline) {
-            (Some((expiry, now)), _) => now + REFRESH_WINDOW >= expiry,
+            (Some((expiry, now)), _) => now.saturating_add(REFRESH_WINDOW) >= expiry,
             (None, Some(deadline)) => now + REFRESH_WINDOW >= deadline,
             (None, None) => self.expires_at_ms - now_ms < REFRESH_WINDOW.as_millis() as i64,
         }

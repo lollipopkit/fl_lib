@@ -38,6 +38,18 @@ pub struct Pinned {
     pub earlier: Vec<String>,
 }
 
+/// An earlier signing key of [user_id] learned only from epochs before
+/// [before_epoch] in one specific team: scoped to that team and epoch range,
+/// never authorizing keys in other teams or new rotations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamEarlier {
+    pub user_id: String,
+    /// Base64.
+    pub signing_key: String,
+    /// Valid only for epochs strictly before this break epoch.
+    pub before_epoch: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trust {
     v: u32,
@@ -51,6 +63,17 @@ pub struct Trust {
     /// Recovery epochs the person accepted, by team.
     #[serde(default)]
     recoveries: BTreeMap<String, Vec<(i64, String)>>,
+    /// Earlier signing keys learned before an accepted break in one team.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_earlier: BTreeMap<String, Vec<TeamEarlier>>,
+    /// Users first met via [Trust::accept_recovery] for a team, until that
+    /// team finishes verifying.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recovery_fresh: BTreeMap<String, Vec<String>>,
+    /// Users first met via [Trust::accept_prompted] (responding to a
+    /// [TeamError::SigningKeyChanged] prompt), until a keyring verifies them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompted_fresh: Vec<String>,
     /// The highest version read or written of each synced name
     /// (`owner/app/name`): one lower is homebase going back.
     #[serde(default)]
@@ -93,8 +116,66 @@ impl Trust {
         self.users.insert(user_id.to_string(), Pinned { seq: 0, signing_key: signing_key.to_string(), earlier });
     }
 
+    /// [Trust::accept] in response to a [TeamError::SigningKeyChanged] prompt.
+    /// If [user_id] was never met here before, allows a verified team chain to
+    /// record their superseded pre-break key in [team_earlier] for that team.
+    pub(crate) fn accept_prompted(&mut self, user_id: &str, signing_key: &str) {
+        if !self.users.contains_key(user_id) && !self.prompted_fresh.iter().any(|u| u == user_id) {
+            self.prompted_fresh.push(user_id.to_string());
+        }
+        self.accept(user_id, signing_key);
+    }
+
     pub fn pinned(&self, user_id: &str) -> Option<&Pinned> {
         self.users.get(user_id)
+    }
+
+    pub(crate) fn is_fresh_for(&self, team: &str, user_id: &str) -> bool {
+        self.recovery_fresh.get(team).is_some_and(|u| u.iter().any(|x| x == user_id)) || self.prompted_fresh.iter().any(|x| x == user_id)
+    }
+
+    /// Records [key] as an earlier signing key of [user_id] scoped strictly to
+    /// [team] and epochs before [before_epoch].
+    pub(crate) fn note_team_earlier(&mut self, team: &str, user_id: &str, key: &[u8], before_epoch: i64) {
+        let encoded = b64(key);
+        let list = self.team_earlier.entry(team.to_string()).or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.user_id == user_id && e.signing_key == encoded) {
+            existing.before_epoch = existing.before_epoch.max(before_epoch);
+        } else {
+            list.push(TeamEarlier { user_id: user_id.to_string(), signing_key: encoded, before_epoch });
+        }
+    }
+
+    pub(crate) fn has_team_earlier(&self, team: &str, epoch: i64, user_id: &str, key: &[u8]) -> bool {
+        let encoded = b64(key);
+        self.team_earlier
+            .get(team)
+            .is_some_and(|l| l.iter().any(|e| e.user_id == user_id && epoch < e.before_epoch && e.signing_key == encoded))
+    }
+
+    pub(crate) fn clear_fresh(&mut self, team: &str, user_id: &str) {
+        if let Some(list) = self.recovery_fresh.get_mut(team) {
+            list.retain(|u| u != user_id);
+            if list.is_empty() {
+                self.recovery_fresh.remove(team);
+            }
+        }
+        self.prompted_fresh.retain(|u| u != user_id);
+    }
+
+    /// [Trust::check], also accepting an earlier key scoped strictly to [team]
+    /// and epochs before its recorded break. For an epoch before an accepted
+    /// recovery ([before_recovery_epoch]), an unseen signer is recorded only in
+    /// [team_earlier] rather than global [users].
+    pub(crate) fn check_in_team(&mut self, team: &str, epoch: i64, before_recovery_epoch: i64, user_id: &str, chain: &Chain, key: &[u8]) -> Result<(), TeamError> {
+        if self.has_team_earlier(team, epoch, user_id, key) {
+            return Ok(());
+        }
+        if epoch < before_recovery_epoch && !self.users.contains_key(user_id) {
+            self.note_team_earlier(team, user_id, key, before_recovery_epoch);
+            return Ok(());
+        }
+        self.check(user_id, chain, key)
     }
 
     /// [key] is [user_id]'s by their [chain]: the one trusted, one it rotated
@@ -163,6 +244,8 @@ impl Trust {
     pub fn forget_team(&mut self, team: &str) {
         self.teams.remove(team);
         self.recoveries.remove(team);
+        self.team_earlier.remove(team);
+        self.recovery_fresh.remove(team);
         let prefix = format!("team:{team}/");
         self.versions.retain(|k, _| !k.starts_with(&prefix));
     }
@@ -170,6 +253,12 @@ impl Trust {
     /// Recovery epoch [epoch] of [team], made by [user_id] under
     /// [signing_key], taken: the person accepted it, and so that key.
     pub fn accept_recovery(&mut self, team: &str, epoch: i64, user_id: &str, signing_key: &str) {
+        if !self.users.contains_key(user_id) {
+            let fresh = self.recovery_fresh.entry(team.to_string()).or_default();
+            if !fresh.iter().any(|u| u == user_id) {
+                fresh.push(user_id.to_string());
+            }
+        }
         let list = self.recoveries.entry(team.to_string()).or_default();
         let accepted = (epoch, signing_key.to_string());
         if !list.contains(&accepted) {

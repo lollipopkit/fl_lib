@@ -229,11 +229,14 @@ impl<S: Store> AccountKeyFile<S> {
     /// off before publishing it, and only the key published last can sign the
     /// next. Skipped, the next would be a reset, and to its teams a stranger's
     /// key: one that may not make another epoch, however many it rotates.
+    /// Neither publish allows a reset: if another device rotated meanwhile,
+    /// fails with [TeamError::AccountKeyReplaced] instead of rolling `/v2/keys`
+    /// back.
     pub async fn replace(&self, keys: &TeamClient<S>, passphrase: &str) -> Result<AccountKey, TeamError> {
         let (key, etag) = self.fetch(passphrase).await?.ok_or(TeamError::NotFound)?;
-        keys.publish(&key).await?;
+        keys.publish_chained(&key).await?;
         let next = self.rotate(&key, &etag, passphrase).await?;
-        keys.publish(&next).await?;
+        keys.publish_chained(&next).await?;
         Ok(next)
     }
 
@@ -255,6 +258,17 @@ impl<S: Store> TeamClient<S> {
     /// a reset, which every member is asked to confirm. Homebase tells the
     /// teams.
     pub async fn publish(&self, key: &AccountKey) -> Result<(), TeamError> {
+        self.publish_inner(key, true).await
+    }
+
+    /// [TeamClient::publish] without permitting an unchained reset over an
+    /// existing key record: returns [TeamError::AccountKeyReplaced] if another
+    /// device already published a different key.
+    pub(crate) async fn publish_chained(&self, key: &AccountKey) -> Result<(), TeamError> {
+        self.publish_inner(key, false).await
+    }
+
+    async fn publish_inner(&self, key: &AccountKey, allow_reset: bool) -> Result<(), TeamError> {
         for again in [true, false] {
             let head = self.user_key().await?;
             let (recipient, signing_key) = (key.recipient(), key.signing_public());
@@ -266,6 +280,9 @@ impl<S: Store> TeamClient<S> {
             let message = crypto::user_key_message(key.user_id(), seq, &recipient, key.signing_raw(), tail.as_deref());
             // The key before signs only when it is the chain's tail.
             let prev = key.previous.as_ref().filter(|p| tail.as_deref() == Some(p.public_key()));
+            if !allow_reset && tail.is_some() && prev.is_none() {
+                return Err(TeamError::AccountKeyReplaced);
+            }
             let body = serde_json::json!({
                 "seq": seq,
                 "recipient": recipient,

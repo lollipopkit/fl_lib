@@ -158,15 +158,81 @@ pub(crate) fn commit_bytes(team: &[u8; 16], record: &EpochRecord) -> Result<Vec<
     Ok(crypto::commit_message(team, record.epoch, &raw32(&record.key_id, "key_id")?, &raw32(&record.prev_key_id, "prev_key_id")?, &record.committed_by, &members))
 }
 
+/// Returns the earliest epoch after [epoch] where every key [initial_trust]
+/// knows for [user_id] appears in [records] (with any recovery already
+/// accepted) or in a current-epoch wrap, provided [user_id] was freshly
+/// accepted for [team_id] (never met before). Only then is a pre-break key
+/// recorded in team-scoped [Trust::note_team_earlier], and only persisted if
+/// the whole [Keyring::verify] succeeds.
+fn superseded_break_epoch(
+    team_id: &str,
+    records: &[&EpochRecord],
+    wraps: &[WireWrap],
+    current_epoch: i64,
+    epoch: i64,
+    user_id: &str,
+    initial_trust: &Trust,
+) -> Option<i64> {
+    if !initial_trust.is_fresh_for(team_id, user_id) {
+        return None;
+    }
+    let pinned = initial_trust.pinned(user_id)?;
+    let mut later: Vec<(i64, &str)> = records
+        .iter()
+        .filter(|r| r.epoch > epoch && r.committed_by == user_id && (!r.recovery || initial_trust.recovery_accepted(team_id, r.epoch, &r.signing_key)))
+        .map(|r| (r.epoch, r.signing_key.as_str()))
+        .collect();
+    // Only a wrap of the current epoch can stop verification with
+    // SigningKeyChanged (earlier wraps are skipped on error), and its signature
+    // must verify before Keyring::verify succeeds.
+    later.extend(
+        wraps
+            .iter()
+            .filter(|w| w.epoch == current_epoch && w.epoch > epoch && w.signed_by.as_deref() == Some(user_id))
+            .filter_map(|w| w.signing_key.as_deref().map(|k| (w.epoch, k))),
+    );
+    let covered = !later.is_empty()
+        && std::iter::once(pinned.signing_key.as_str())
+            .chain(pinned.earlier.iter().map(String::as_str))
+            .all(|k| later.iter().any(|(_, lk)| *lk == k));
+    covered
+        .then(|| {
+            later
+                .iter()
+                .filter(|(_, lk)| *lk == pinned.signing_key.as_str() || pinned.earlier.iter().any(|ek| ek.as_str() == *lk))
+                .map(|(e, _)| *e)
+                .min()
+        })
+        .flatten()
+}
+
 /// [record]'s signature checked: following [prev] (the record before; none
 /// for the first), committed by one [authorized] after [prev], managing the
 /// team in [record], signed under the signing key [record] names for them,
 /// one [trust] holds of them; a commit MAC after the first. A recovery epoch
 /// follows nothing, so is taken only once the person accepted it.
-fn check_record(team: &[u8; 16], team_id: &str, record: &EpochRecord, prev: Option<&EpochRecord>, chains: &Chains, trust: &mut Trust) -> Result<[u8; KEY_LEN], TeamError> {
+#[allow(clippy::too_many_arguments)]
+fn check_record(
+    team: &[u8; 16],
+    team_id: &str,
+    records: &[&EpochRecord],
+    wraps: &[WireWrap],
+    current_epoch: i64,
+    last_accepted_recovery: i64,
+    record: &EpochRecord,
+    prev: Option<&EpochRecord>,
+    chains: &Chains,
+    initial_trust: &Trust,
+    trust: &mut Trust,
+) -> Result<[u8; KEY_LEN], TeamError> {
     let key_id = raw32(&record.key_id, "key_id")?;
     let prev_id = raw32(&record.prev_key_id, "prev_key_id")?;
     let signing_key = raw_signing_key(&record.signing_key, "signing_key")?;
+    let signer = record.members.iter().find(|m| m.user_id == record.committed_by);
+    if !signer.is_some_and(|m| manages(&m.role) && m.signing_key == record.signing_key) {
+        return Err(untrusted(record.epoch, "committed by one not managing the team"));
+    }
+    crypto::verify(&signing_key, &commit_bytes(team, record)?, &unb64(&record.signature, "signature")?, "a commit signature")?;
     if record.recovery {
         if prev_id != NO_KEY {
             return Err(untrusted(record.epoch, "a recovery following a key"));
@@ -201,14 +267,29 @@ fn check_record(team: &[u8; 16], team_id: &str, record: &EpochRecord, prev: Opti
             }
         }
     }
-    let signer = record.members.iter().find(|m| m.user_id == record.committed_by);
-    if !signer.is_some_and(|m| manages(&m.role) && m.signing_key == record.signing_key) {
-        return Err(untrusted(record.epoch, "committed by one not managing the team"));
+    let before_recovery = record.epoch < last_accepted_recovery;
+    let mut committer_superseded =
+        trust.has_team_earlier(team_id, record.epoch, &record.committed_by, &signing_key) || (before_recovery && trust.pinned(&record.committed_by).is_none());
+    match trust.check_in_team(team_id, record.epoch, last_accepted_recovery, &record.committed_by, chain_of(chains, &record.committed_by), &signing_key) {
+        Ok(()) => {}
+        Err(e @ TeamError::SigningKeyChanged { .. }) => {
+            if let Some(break_epoch) = superseded_break_epoch(team_id, records, wraps, current_epoch, record.epoch, &record.committed_by, initial_trust) {
+                trust.note_team_earlier(team_id, &record.committed_by, &signing_key, break_epoch);
+                committer_superseded = true;
+            } else {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
     }
-    trust.check(&record.committed_by, chain_of(chains, &record.committed_by), &signing_key)?;
-    crypto::verify(&signing_key, &commit_bytes(team, record)?, &unb64(&record.signature, "signature")?, "a commit signature")?;
+    let unauthenticated_history = before_recovery || committer_superseded;
     for m in &record.members {
-        trust.note(&m.user_id, chain_of(chains, &m.user_id), &raw_signing_key(&m.signing_key, "signing_key")?);
+        let member_key = raw_signing_key(&m.signing_key, "signing_key")?;
+        if let Some(break_epoch) = superseded_break_epoch(team_id, records, wraps, current_epoch, record.epoch, &m.user_id, initial_trust) {
+            trust.note_team_earlier(team_id, &m.user_id, &member_key, break_epoch);
+        } else if !unauthenticated_history {
+            trust.note(&m.user_id, chain_of(chains, &m.user_id), &member_key);
+        }
     }
     Ok(key_id)
 }
@@ -218,6 +299,8 @@ pub struct Keyring {
     team: [u8; 16],
     epoch: i64,
     migrated_epoch: i64,
+    /// Latest accepted recovery epoch in this team (0 if none).
+    recovered_epoch: i64,
     keys: BTreeMap<i64, TeamKey>,
     /// [keys]' identities, the newest first: what [Keyring::open] tries.
     identities: Vec<age::pq::Identity>,
@@ -234,7 +317,18 @@ pub struct Keyring {
 }
 
 /// [w]'s key, if every check holds (see [Keyring::verify]).
-fn checked_wrap(team: &[u8; 16], key: &AccountKey, (record, key_id): (&EpochRecord, &[u8; KEY_LEN]), w: &WireWrap, members: &[Member], chains: &Chains, trust: &mut Trust) -> Result<TeamKey, TeamError> {
+#[allow(clippy::too_many_arguments)]
+fn checked_wrap(
+    team: &[u8; 16],
+    team_id: &str,
+    last_accepted_recovery: i64,
+    key: &AccountKey,
+    (record, key_id): (&EpochRecord, &[u8; KEY_LEN]),
+    w: &WireWrap,
+    members: &[Member],
+    chains: &Chains,
+    trust: &mut Trust,
+) -> Result<TeamKey, TeamError> {
     let me = key.user_id();
     let k = TeamKey::unwrap(&unb64(&w.wrap, "wrap")?, &key.identities())?;
     if &k.id() != key_id {
@@ -254,11 +348,11 @@ fn checked_wrap(team: &[u8; 16], key: &AccountKey, (record, key_id): (&EpochReco
                 return Err(untrusted(w.epoch, "granted by one not of the team"));
             }
             let signing_key = raw_signing_key(signing_key, "signing_key")?;
-            if by != me {
-                trust.check(by, chain_of(chains, by), &signing_key)?;
-            }
             let message = crypto::grant_message(team, w.epoch, key_id, by, me, &w.recipient);
             crypto::verify(&signing_key, &message, &unb64(signature, "signature")?, "a grant signature")?;
+            if by != me {
+                trust.check_in_team(team_id, w.epoch, last_accepted_recovery, by, chain_of(chains, by), &signing_key)?;
+            }
         }
         _ => return Err(TeamError::Invalid(format!("epoch {}: a wrap partly signed", w.epoch))),
     }
@@ -304,17 +398,21 @@ impl Keyring {
     pub fn verify(team_id: &str, key: &AccountKey, state: &KeyState, members: &[Member], chains: &Chains, trust: &mut Trust) -> Result<Self, TeamError> {
         let team = team_bytes(team_id)?;
         let me = key.user_id();
+        let canonical = canonical(team_id)?;
+        // Snapshot before verify modifies trust so pre-break epochs check
+        // against what was already trusted on entry.
+        let initial_trust = trust.clone();
         // This account's own keys, the current pinned.
         let own: Vec<String> = key.signing_history().collect();
         for k in own.iter().rev() {
             trust.accept(me, k);
         }
+        trust.clear_fresh(&canonical, me);
         if let Some(m) = members.iter().find(|m| m.user_id == me)
             && m.recipient.as_deref().is_some_and(|r| !key.holds(r))
         {
             return Err(TeamError::AccountKeyReplaced);
         }
-        let canonical = canonical(team_id)?;
         let seen = trust.seen(&canonical).cloned();
         if seen.as_ref().is_some_and(|s| state.epoch < s.epoch) {
             return Err(untrusted(state.epoch, "below the last verified"));
@@ -326,9 +424,27 @@ impl Keyring {
         if !complete {
             return Err(untrusted(state.epoch, "a chain with a gap"));
         }
+        let last_accepted_recovery = records
+            .iter()
+            .filter(|r| r.recovery && initial_trust.recovery_accepted(&canonical, r.epoch, &r.signing_key))
+            .map(|r| r.epoch)
+            .max()
+            .unwrap_or(0);
         let mut ids = BTreeMap::new();
         for (i, record) in records.iter().enumerate() {
-            let key_id = check_record(&team, &canonical, record, i.checked_sub(1).map(|p| records[p]), chains, trust)?;
+            let key_id = check_record(
+                &team,
+                &canonical,
+                &records,
+                &state.wraps,
+                state.epoch,
+                last_accepted_recovery,
+                record,
+                i.checked_sub(1).map(|p| records[p]),
+                chains,
+                &initial_trust,
+                trust,
+            )?;
             if let Some(s) = &seen
                 && record.epoch == s.epoch
                 && b64(&key_id) != s.key_id
@@ -344,7 +460,7 @@ impl Keyring {
         wraps.sort_by_key(|w| w.epoch);
         for w in wraps {
             let checked = match ids.get(&w.epoch) {
-                Some((key_id, record)) => checked_wrap(&team, key, (record, key_id), w, members, chains, trust),
+                Some((key_id, record)) => checked_wrap(&team, &canonical, last_accepted_recovery, key, (record, key_id), w, members, chains, trust),
                 None => Err(untrusted(w.epoch, "no signed record")),
             };
             match checked {
@@ -388,6 +504,9 @@ impl Keyring {
         }
         let (key_id, record) = ids[&state.epoch];
         let may_commit = may_commit_after(&team, record, me, key.signing_raw(), chains)?;
+        for user in users_named(state, members) {
+            trust.clear_fresh(&canonical, &user);
+        }
         trust.see(&canonical, Seen { epoch: state.epoch, key_id: b64(&key_id) });
         let recipient = key.recipient();
         let stale_own = state.wraps.iter().any(|w| keys.contains_key(&w.epoch) && w.recipient != recipient);
@@ -397,6 +516,7 @@ impl Keyring {
             team,
             epoch: state.epoch,
             migrated_epoch: state.migrated_epoch,
+            recovered_epoch: last_accepted_recovery,
             keys,
             identities,
             records,
@@ -427,6 +547,11 @@ impl Keyring {
     /// The epoch every file was sealed again under: none is older.
     pub fn migrated_epoch(&self) -> i64 {
         self.migrated_epoch
+    }
+
+    /// The latest accepted recovery epoch in this team, or `0` if none.
+    pub(crate) fn recovered_epoch(&self) -> i64 {
+        self.recovered_epoch
     }
 
     pub fn current(&self) -> &TeamKey {

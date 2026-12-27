@@ -185,7 +185,7 @@ impl<S: Store, K: Keeper> TeamSpace<S, K> {
         if !verify::may_write(ring.team(), record, signer, signing_key, &chains)? {
             return Err(TeamError::Untrusted(format!("written by one who could not write under epoch {epoch}")));
         }
-        self.teams.check_signer(signer, verify::chain_of(&chains, signer), signing_key).await
+        self.teams.check_signer(&self.team, epoch, ring.recovered_epoch(), signer, verify::chain_of(&chains, signer), signing_key).await
     }
 
     /// [name] opened and checked, and its version; `None` when there is

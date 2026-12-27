@@ -133,7 +133,9 @@ impl<S: Store> Session<S> {
     /// waits (an app left, a stream closed) would otherwise drop it on its way,
     /// and the next one would send the spent token again.
     pub async fn access_token(self: &Arc<Self>) -> Result<String, Error> {
-        if let Some(token) = self.fresh_access_token() {
+        if let Ok(_guard) = self.refreshing.try_lock()
+            && let Some(token) = self.fresh_access_token()
+        {
             return Ok(token);
         }
         let session = self.clone();
