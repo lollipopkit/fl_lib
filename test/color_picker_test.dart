@@ -20,12 +20,12 @@ void main() {
     await tester.pump();
     expect(picked.last, const Color(0xFF8B2252));
 
-    final red = tester.widget<Slider>(find.byType(Slider).first);
-    expect(red.value, 0x8B);
-    red.onChanged!(0xFF);
-    red.onChangeEnd!(0xFF);
+    final sliders = tester.widgetList<Slider>(find.byType(Slider)).toList();
+    expect(sliders.map((s) => s.value), [0x8B, 0x22, 0x52]);
+    sliders.first.onChanged!(0xFF);
+    sliders.first.onChangeEnd!(0xFF);
     await tester.pump();
     expect(picked.last, const Color(0xFFFF2252));
-    expect(find.text('#FF2252', findRichText: true).evaluate().isNotEmpty || find.text('#ff2252').evaluate().isNotEmpty, isTrue);
+    expect(find.text('#ff2252'), findsOneWidget);
   });
 }

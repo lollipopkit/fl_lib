@@ -282,7 +282,7 @@ class _SessionTabsViewState<T> extends State<SessionTabsView<T>> {
     // which may be a session out of sight: what is typed next would go there.
     final shown = _shown;
     _shown = widget.controller.current;
-    final hadFocus = shown != null && !widget.controller.tabs.contains(shown) && shown.focus.hasFocus;
+    final hadFocus = shown != null && widget.controller.byId(shown.id) == null && shown.focus.hasFocus;
     setState(() {});
     // The page list may have just grown or shrunk, so the animation target
     // does not exist until this build has been laid out.
