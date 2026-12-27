@@ -133,7 +133,7 @@ impl<S: Store, K: Keeper> Teams<S, K> {
     /// [user_id]'s [signing_key] taken as theirs: the person compared it.
     pub async fn accept_signing_key(&self, user_id: &str, signing_key: &str) -> Result<(), TeamError> {
         self.trusting(async |t| {
-            t.accept(user_id, signing_key);
+            t.accept_prompted(user_id, signing_key);
             Ok(())
         })
         .await
@@ -680,9 +680,10 @@ impl<S: Store, K: Keeper> Teams<S, K> {
         }
     }
 
-    /// [user_id]'s [signing_key] checked against the key pinned of them.
-    pub(crate) async fn check_signer(&self, user_id: &str, chain: &Chain, signing_key: &[u8]) -> Result<(), TeamError> {
-        self.trusting(async |t| t.check(user_id, chain, signing_key)).await
+    /// [user_id]'s [signing_key] checked against the key pinned of them (or
+    /// an earlier key scoped to [team] before an accepted break).
+    pub(crate) async fn check_signer(&self, team: &str, epoch: i64, recovered_epoch: i64, user_id: &str, chain: &Chain, signing_key: &[u8]) -> Result<(), TeamError> {
+        self.trusting(async |t| t.check_in_team(team, epoch, recovered_epoch, user_id, chain, signing_key)).await
     }
 
     /// The highest version of [name] (`team:{id}/{app}/{name}`) seen here.

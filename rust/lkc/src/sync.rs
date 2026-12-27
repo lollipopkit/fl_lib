@@ -477,13 +477,9 @@ impl<S: Store> SyncClient<S> {
         let put = self
             .session
             .client()
-            .transfer()
-            .put(url)
-            .header(header::CONTENT_LENGTH, bytes.len())
-            .body(bytes)
-            .send()
+            .put(url, bytes)
             .await
-            .map_err(|e| Error::new(Kind::Unreachable, unreachable("the store", e).detail))?;
+            .map_err(|e| Error::new(Kind::Unreachable, e.detail))?;
         if !put.status().is_success() {
             return Err(Error::new(Kind::Unreachable, format!("the store: HTTP {}", put.status())));
         }
@@ -808,7 +804,7 @@ impl<S: Store> SyncClient<S> {
                 .get(&location)
                 .send()
                 .await
-                .map_err(|e| Error::new(Kind::Unreachable, unreachable("the store", e).detail))?;
+                .map_err(|e| Error::new(Kind::Unreachable, unreachable("the store", e.without_url()).detail))?;
             if !stored.status().is_success() {
                 return Err(Error::new(Kind::Unreachable, format!("the store: HTTP {}", stored.status())));
             }
@@ -1004,7 +1000,7 @@ async fn read_file(from: &Path) -> Result<Vec<u8>, Error> {
 
 async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| Error::new(Kind::Unreachable, e.to_string()))? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| Error::new(Kind::Unreachable, e.without_url().to_string()))? {
         body.extend_from_slice(&chunk);
         if body.len() > max {
             return Err(Error::new(Kind::Invalid, "answer too large"));
@@ -1022,7 +1018,7 @@ async fn save(response: reqwest::Response, to: &Path) -> Result<(), Error> {
     let mut stream = response.bytes_stream();
     let mut written = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Error::new(Kind::Unreachable, e.to_string()))?;
+        let chunk = chunk.map_err(|e| Error::new(Kind::Unreachable, e.without_url().to_string()))?;
         written += chunk.len() as u64;
         if written > MAX_READ {
             let _ = tokio::fs::remove_file(&part).await;
