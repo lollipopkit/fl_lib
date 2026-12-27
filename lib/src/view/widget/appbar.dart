@@ -17,6 +17,8 @@ class CustomAppBar extends StatelessWidget implements PreferredSizeWidget {
     // differs between iOS and Android for the same page.
     this.centerTitle = false,
     this.leading,
+    this.leadingWidth,
+    this.titleSpacing,
     this.backgroundColor,
     this.bottom,
     this.scrolledUnderElevation = 0,
@@ -27,6 +29,8 @@ class CustomAppBar extends StatelessWidget implements PreferredSizeWidget {
   final List<Widget>? actions;
   final bool? centerTitle;
   final Widget? leading;
+  final double? leadingWidth;
+  final double? titleSpacing;
   final Color? backgroundColor;
   final PreferredSizeWidget? bottom;
   final double scrolledUnderElevation;
@@ -41,14 +45,60 @@ class CustomAppBar extends StatelessWidget implements PreferredSizeWidget {
     final closeDetail = leading == null
         ? PaneScope.closeDetailOf(context)
         : null;
+    final scaffold = Scaffold.maybeOf(context);
+    final hasLeading =
+        leading != null ||
+        closeDetail != null ||
+        (scaffold?.hasDrawer ?? false) ||
+        (ModalRoute.of(context)?.impliesAppBarDismissal ?? false);
+    final appBarTheme = AppBarTheme.of(context);
+    // Material defaults (`leadingWidth: 56` + `titleSpacing: 16`) leave a
+    // wide gap beside a narrow chevron back button; tighten only when a
+    // leading control is present so root pages keep their 16pt edge inset.
+    final effectiveLeadingWidth =
+        leadingWidth ??
+        appBarTheme.leadingWidth ??
+        (hasLeading ? kMinInteractiveDimension : null);
+    final isCentered =
+        centerTitle ??
+        appBarTheme.centerTitle ??
+        switch (Theme.of(context).platform) {
+          TargetPlatform.iOS || TargetPlatform.macOS =>
+            actions == null || actions!.length < 2,
+          _ => false,
+        };
+    final compactTitleSpacing =
+        hasLeading &&
+        !isCentered &&
+        titleSpacing == null &&
+        appBarTheme.titleSpacing == null;
+    final effectiveTitleSpacing = compactTitleSpacing
+        ? 0.0
+        : (titleSpacing ?? appBarTheme.titleSpacing);
+    final hasTrailing =
+        (actions != null && actions!.isNotEmpty) ||
+        (scaffold?.hasEndDrawer ?? false);
+    // `AppBar` applies `titleSpacing` on both sides of `title`, so when we
+    // collapse it to 0 beside a leading button we preserve a trailing margin
+    // for left-aligned titles to keep long text off the screen edge or actions.
+    final effectiveTitle = title != null && compactTitleSpacing
+        ? Padding(
+            padding: EdgeInsetsDirectional.only(
+              end: hasTrailing ? 8.0 : NavigationToolbar.kMiddleSpacing,
+            ),
+            child: title,
+          )
+        : title;
     final bar = AppBar(
       key: key,
-      title: title,
+      title: effectiveTitle,
       actions: actions,
       centerTitle: centerTitle,
       leading: closeDetail == null
           ? leading
           : BackButton(onPressed: closeDetail),
+      leadingWidth: effectiveLeadingWidth,
+      titleSpacing: effectiveTitleSpacing,
       backgroundColor: backgroundColor,
       toolbarHeight: appBarHeight,
       bottom: bottom,
