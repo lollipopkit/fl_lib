@@ -121,6 +121,44 @@ void main() {
     expect(() => WidgetsBinding.instance.handleDrawFrame(), returnsNormally);
   });
 
+  testWidgets('a session that ends leaves the focus to the one shown', (tester) async {
+    final c = SessionTabsController<String>();
+    addTearDown(c.dispose);
+    for (final name in ['a', 'b', 'c']) {
+      c.add(preferred: name, build: (_, _, _) => name);
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: SessionTabsView<String>(
+            controller: c,
+            // Mounted out of sight too, as a terminal is.
+            builder: (_, tab) => _Kept(key: ValueKey(tab.id), focus: tab.focus),
+          ),
+        ),
+      ),
+    );
+    final [a, b, last] = [...c.tabs];
+    for (final i in [1, 0, 2]) {
+      c.select(i);
+      await tester.pumpAndSettle();
+    }
+    expect(last.focus.hasFocus, isTrue);
+
+    c.remove(last.id);
+    await tester.pumpAndSettle();
+    expect(c.current, b);
+    expect((a.focus.hasFocus, b.focus.hasFocus), (false, true));
+
+    // One that was not typed in asks for nothing.
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+    c.remove(b.id);
+    await tester.pumpAndSettle();
+    expect(c.current, a);
+    expect(a.focus.hasFocus, isFalse);
+  });
+
   testWidgets('only the selected session is marked visible', (tester) async {
     final c = SessionTabsController<String>(leadingName: '+');
     addTearDown(c.dispose);
@@ -312,4 +350,24 @@ void main() {
     expect(find.text('page b'), findsOneWidget);
     expect(second.tabs[0].visible.value, isTrue);
   });
+}
+
+class _Kept extends StatefulWidget {
+  const _Kept({super.key, required this.focus});
+
+  final FocusNode focus;
+
+  @override
+  State<_Kept> createState() => _KeptState();
+}
+
+class _KeptState extends State<_Kept> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return TextField(focusNode: widget.focus);
+  }
 }

@@ -68,6 +68,10 @@ class _ColorPickerState extends State<ColorPicker> {
     void onTextChanged(String v) {
       final c = v.fromColorHexRGB;
       if (c == null) return;
+      // The sliders go on from it.
+      _rVN.value = _r = c.red255;
+      _gVN.value = _g = c.green255;
+      _bVN.value = _b = c.blue255;
       widget.onColorChanged(c);
     }
 

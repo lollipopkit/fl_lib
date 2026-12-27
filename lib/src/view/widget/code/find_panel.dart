@@ -82,13 +82,12 @@ class CodeFindPanelView extends StatelessWidget implements PreferredSizeWidget {
 
   Widget _buildFindInputView(BuildContext context) {
     final CodeFindValue value = controller.value!;
+    final findResult = value.result;
     final String result;
-    if (value.result == null) {
+    if (findResult == null) {
       result = libL10n.empty;
     } else {
-      final index = value.result?.index;
-      final count = value.result?.matches.length;
-      result = '$index/$count';
+      result = '${findResult.index + 1}/${findResult.matches.length}';
     }
     return Row(
       children: [
