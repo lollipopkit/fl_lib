@@ -74,6 +74,19 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
 
   /// A back gesture this drag started.
   var _active = false;
+  var _rtl = false;
+  var _dragAreaWidth = SwipeBackPageTransitionsBuilder.edgeWidth;
+  var _gestureRtl = false;
+  var _gestureDragAreaWidth = SwipeBackPageTransitionsBuilder.edgeWidth;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final safe = MediaQuery.paddingOf(context);
+    _rtl = rtl;
+    _dragAreaWidth = SwipeBackPageTransitionsBuilder.edgeWidth + (rtl ? safe.right : safe.left);
+  }
 
   @override
   void dispose() {
@@ -88,23 +101,19 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
     ServicesBinding.instance.channelBuffers.push(SystemChannels.backGesture.name, data, (_) {});
   }
 
-  bool get _rtl => Directionality.of(context) == TextDirection.rtl;
-
-  double get _dragAreaWidth {
-    final safe = MediaQuery.paddingOf(context);
-    return SwipeBackPageTransitionsBuilder.edgeWidth + (_rtl ? safe.right : safe.left);
-  }
-
   /// [global] where the finger is, and [local] in the strip this listens on.
   Map<String, Object?> _event(Offset global, Offset local) => {
     'touchOffset': [global.dx, global.dy],
     'progress': _progress(local),
-    'swipeEdge': (_rtl ? SwipeEdge.right : SwipeEdge.left).index,
+    'swipeEdge': (_gestureRtl ? SwipeEdge.right : SwipeEdge.left).index,
   };
 
   /// How much of the page the finger is over, from the edge it came from.
-  double _progress(Offset local) =>
-      ((_rtl ? _dragAreaWidth - local.dx : local.dx) / context.size!.width).clamp(0.0, 1.0);
+  double _progress(Offset local) {
+    final width = context.size?.width ?? 0;
+    if (width <= 0) return 0;
+    return ((_gestureRtl ? _gestureDragAreaWidth - local.dx : local.dx) / width).clamp(0.0, 1.0);
+  }
 
   void _onStart(DragStartDetails d) {
     final route = widget.route;
@@ -112,6 +121,8 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
     // (a pop scope, an animation still running) is no gesture at all.
     if (!route.isCurrent || !route.popGestureEnabled) return;
     _active = true;
+    _gestureRtl = _rtl;
+    _gestureDragAreaWidth = _dragAreaWidth;
     _send('startBackGesture', _event(d.globalPosition, d.localPosition));
   }
 
@@ -122,7 +133,7 @@ class _EdgeSwipeState extends State<_EdgeSwipe> {
   void _onEnd(DragEndDetails d) {
     if (!_active) return;
     _active = false;
-    final v = d.velocity.pixelsPerSecond.dx * (_rtl ? -1 : 1);
+    final v = d.velocity.pixelsPerSecond.dx * (_gestureRtl ? -1 : 1);
     final progress = _progress(d.localPosition);
     final commit = v.abs() >= SwipeBackPageTransitionsBuilder.flingVelocity
         ? v > 0
