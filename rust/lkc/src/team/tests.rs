@@ -1314,6 +1314,55 @@ async fn a_forged_pre_recovery_epoch_cannot_poison_global_trust() {
     assert!(matches!(kept.check("alice", &super::chain::Chain::default(), mallory_alice.signing_raw()), Err(TeamError::SigningKeyChanged { .. })));
 }
 
+/// With an unchanged owner key, a non-committing member whose signing key
+/// resets across recovery keeps both their pre-recovery and post-recovery
+/// files readable on a brand-new device without promoting the lost key into
+/// global trust.
+#[tokio::test]
+async fn a_member_reset_across_recovery_keeps_historical_and_current_files_readable() {
+    let (state, fake, alice, bob) = setup().await;
+    let carol = person(&fake, "carol").await;
+    add(&state, "carol", "member");
+    alice.teams.commit_first(TEAM, &[bob.fingerprint(), carol.fingerprint()]).await.unwrap();
+    let space_c1 = carol.teams.space(TEAM, "serverbox").await.unwrap();
+    space_c1.write("old.txt", b"by-carol-k1", Condition::Absent).await.unwrap();
+
+    // Carol resets her key, and Alice (unchanged key) starts a recovery epoch 2.
+    let carol2 = person_with(&fake, AccountKey::generate("carol"), Kept::default()).await;
+    let k2 = TeamKey::generate();
+    {
+        let mut s = state.lock().unwrap();
+        let members = [alice.committed("owner"), bob.committed("member"), carol2.committed("member")];
+        let mut r2 = record(2, k2.id(), NO_KEY, "alice", alice.key(), &members, None);
+        r2["recovery"] = json!(true);
+        s.epochs.insert(2, r2);
+        for who in [alice.key(), bob.key(), carol2.key()] {
+            s.wraps.insert(
+                (2, who.user_id().into()),
+                W { recipient: who.recipient(), wrap: b64(&k2.wrap(&who.recipient()).unwrap()), signed: None },
+            );
+        }
+        s.epoch = 2;
+    }
+    carol2.teams.accept_recovery(TEAM, 2, "alice", &alice.key().signing_public()).await.unwrap();
+    let space_c2 = carol2.teams.space(TEAM, "serverbox").await.unwrap();
+    space_c2.write("new.txt", b"by-carol-k2", Condition::Absent).await.unwrap();
+
+    let bob2 = person_with(&fake, AccountKey::from_text(&bob.key().to_text()).unwrap(), Kept::default()).await;
+    let Some(TeamError::RecoveryEpoch { epoch: 2, committed_by, signing_key, .. }) = bob2.teams.keyring(TEAM).await.err() else { panic!("a recovery") };
+    bob2.teams.accept_recovery(TEAM, 2, &committed_by, &signing_key).await.unwrap();
+    assert_eq!(bob2.teams.keyring(TEAM).await.unwrap().epoch(), 2);
+
+    let space_b = bob2.teams.space(TEAM, "serverbox").await.unwrap();
+    assert_eq!(space_b.read("old.txt").await.unwrap().unwrap().0, b"by-carol-k1");
+    assert_eq!(space_b.read("new.txt").await.unwrap().unwrap().0, b"by-carol-k2");
+
+    let mut kept = Trust::from_json(&bob2.kept.0.lock().unwrap()).unwrap();
+    assert_eq!(kept.pinned("carol").unwrap().signing_key, carol2.key().signing_public());
+    assert!(kept.pinned("carol").unwrap().earlier.is_empty());
+    assert!(matches!(kept.check("carol", &super::chain::Chain::default(), carol.key().signing_raw()), Err(TeamError::SigningKeyChanged { .. })));
+}
+
 /// An invalidly signed recovery epoch is rejected as a signature failure
 /// before the person is prompted to accept it.
 #[tokio::test]

@@ -217,6 +217,46 @@ async fn a_refresh_nobody_waits_for_anymore_is_not_sent_again() {
 }
 
 #[tokio::test]
+async fn canceled_waiters_do_not_queue_behind_a_failed_refresh() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_server = hits.clone();
+    tokio::spawn(async move {
+        let mut arrived_tx = Some(arrived_tx);
+        let mut release_rx = Some(release_rx);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            hits_server.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = arrived_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.take() {
+                let _ = rx.await;
+            }
+            let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+        }
+    });
+    let c = Arc::new(Client::with(&format!("{base}/auth/v1/"), "serverbox", &base).unwrap());
+    let session = restore(c, Memory::default(), Some(stored(10))).await;
+    let first = {
+        let s = session.clone();
+        tokio::spawn(async move { s.access_token().await.unwrap() })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived_rx).await.unwrap().unwrap();
+    // Waiters queued while the first holds the lock drop out when canceled.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(30), session.access_token()).await;
+    let _ = release_tx.send(());
+    assert_eq!(first.await.unwrap(), "a1");
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_sign_in_saves_and_lets_the_session_it_replaces_go() {
     let fake = idp(|_| granted()).await;
     let store = Memory::default();

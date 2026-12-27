@@ -171,6 +171,11 @@ fn tokens_are_due_after_a_sleep() {
     let mut kept = Tokens::stored("a".into(), None, 0);
     kept.deadline = Some(now + Duration::from_secs(300));
     assert!(!kept.due_at(now_ms(), now, Some(boot)));
+    // An explicit deadline override on received tokens is honoured too.
+    let mut overridden = Tokens::received("a".into(), Some("r".into()), now_ms() + 3_600_000);
+    assert!(!overridden.due(now_ms()));
+    overridden.deadline = Some(now);
+    assert!(overridden.due(now_ms()));
 }
 
 /// Takes one upload, a megabyte at a time with [pause] between, up to [limit]

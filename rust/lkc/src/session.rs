@@ -59,7 +59,7 @@ pub struct Session<S: Store> {
     store: S,
     tokens: Mutex<Option<Tokens>>,
     /// Held across a refresh, and by everything that replaces the tokens.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<S: Store> Session<S> {
@@ -78,7 +78,7 @@ impl<S: Store> Session<S> {
             Some(s) => Some(Tokens::stored(s.access, s.refresh, s.expires_at)),
             None => None,
         };
-        Self { client, store, tokens: Mutex::new(tokens), refreshing: tokio::sync::Mutex::new(()) }
+        Self { client, store, tokens: Mutex::new(tokens), refreshing: Arc::new(tokio::sync::Mutex::new(())) }
     }
 
     pub fn client(&self) -> &Arc<Client> {
@@ -138,10 +138,16 @@ impl<S: Store> Session<S> {
         {
             return Ok(token);
         }
+        // Wait for the lock in the caller's future so canceled waiters leave
+        // the queue; once acquired, detach the refresh itself so it finishes.
+        let guard = self.refreshing.clone().lock_owned().await;
+        if let Some(token) = self.fresh_access_token() {
+            return Ok(token);
+        }
         let session = self.clone();
         let refresh = tokio::spawn(async move {
             let (token, ended) = {
-                let _guard = session.refreshing.lock().await;
+                let _guard = guard;
                 session.access_token_held().await
             };
             session.tell(ended).await;

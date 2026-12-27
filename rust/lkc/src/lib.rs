@@ -115,10 +115,10 @@ pub struct Tokens {
     /// an early refresh ends every session of the person.
     pub deadline: Option<Instant>,
     /// The [deadline](Self::deadline) on a clock that a sleep does not stop
-    /// ([`clock::since_boot`]). By the other alone, a phone that slept past the
-    /// expiry took the token for a live one, and homebase refusing it signed
-    /// the person out.
-    awake: Option<Duration>,
+    /// ([`clock::since_boot`]), paired with the process [deadline](Self::deadline)
+    /// it was recorded alongside so an explicit caller override of `deadline`
+    /// still takes effect.
+    awake: Option<(Instant, Duration)>,
 }
 
 impl Tokens {
@@ -131,7 +131,8 @@ impl Tokens {
     /// app's browser sign-in): due by this process's monotonic clock from now.
     pub fn received(access: String, refresh: Option<String>, expires_at_ms: i64) -> Self {
         let left = Duration::from_millis(expires_at_ms.saturating_sub(now_ms()).max(0) as u64).min(MAX_LIFETIME);
-        Self { access, refresh, expires_at_ms, deadline: Some(Instant::now() + left), awake: clock::since_boot().map(|now| now + left) }
+        let deadline = Instant::now() + left;
+        Self { access, refresh, expires_at_ms, deadline: Some(deadline), awake: clock::since_boot().map(|now| (deadline, now + left)) }
     }
 
     /// Whether [`Client::refresh`] may be asked at [now_ms]: within
@@ -142,10 +143,10 @@ impl Tokens {
     }
 
     fn due_at(&self, now_ms: i64, now: Instant, since_boot: Option<Duration>) -> bool {
-        match (self.awake.zip(since_boot), self.deadline) {
-            (Some((expiry, now)), _) => now.saturating_add(REFRESH_WINDOW) >= expiry,
-            (None, Some(deadline)) => now + REFRESH_WINDOW >= deadline,
-            (None, None) => self.expires_at_ms - now_ms < REFRESH_WINDOW.as_millis() as i64,
+        match (self.awake, since_boot, self.deadline) {
+            (Some((orig, expiry)), Some(boot), Some(deadline)) if deadline == orig => boot.saturating_add(REFRESH_WINDOW) >= expiry,
+            (_, _, Some(deadline)) => now + REFRESH_WINDOW >= deadline,
+            (_, _, None) => self.expires_at_ms - now_ms < REFRESH_WINDOW.as_millis() as i64,
         }
     }
 
@@ -160,12 +161,13 @@ impl Tokens {
             .filter(|&secs| secs > 0)
             .map(|secs| Duration::from_secs(secs).min(MAX_LIFETIME))
             .ok_or_else(|| Error::new(Failure::InvalidResponse, "no expires_in"))?;
+        let deadline = Instant::now() + lifetime;
         Ok(Self {
             access: text("access_token").ok_or_else(|| Error::new(Failure::InvalidResponse, "no access_token"))?,
             refresh: text("refresh_token").or_else(|| previous.and_then(|p| p.refresh.clone())),
             expires_at_ms: now_ms + lifetime.as_millis() as i64,
-            deadline: Some(Instant::now() + lifetime),
-            awake: clock::since_boot().map(|now| now + lifetime),
+            deadline: Some(deadline),
+            awake: clock::since_boot().map(|now| (deadline, now + lifetime)),
         })
     }
 }

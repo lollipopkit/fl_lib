@@ -287,8 +287,25 @@ fn check_record(
         let member_key = raw_signing_key(&m.signing_key, "signing_key")?;
         if let Some(break_epoch) = superseded_break_epoch(team_id, records, wraps, current_epoch, record.epoch, &m.user_id, initial_trust) {
             trust.note_team_earlier(team_id, &m.user_id, &member_key, break_epoch);
+        } else if before_recovery && initial_trust.pinned(&m.user_id).is_none() {
+            trust.note_team_earlier(team_id, &m.user_id, &member_key, last_accepted_recovery);
         } else if !unauthenticated_history {
             trust.note(&m.user_id, chain_of(chains, &m.user_id), &member_key);
+        }
+    }
+    // Members who joined after the commit via signed grant/invite in a
+    // pre-recovery epoch also need team-scoped history if their key resets
+    // across recovery.
+    if before_recovery && !record.joins.is_empty() {
+        for (user_id, join_key) in writers(team, record, chains)? {
+            if record.members.iter().any(|m| m.user_id == user_id) {
+                continue;
+            }
+            if let Some(break_epoch) = superseded_break_epoch(team_id, records, wraps, current_epoch, record.epoch, &user_id, initial_trust) {
+                trust.note_team_earlier(team_id, &user_id, &join_key, break_epoch);
+            } else if initial_trust.pinned(&user_id).is_none() {
+                trust.note_team_earlier(team_id, &user_id, &join_key, last_accepted_recovery);
+            }
         }
     }
     Ok(key_id)
