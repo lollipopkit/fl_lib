@@ -519,16 +519,16 @@ abstract final class AppUpdate {
   /// Store version of `1.4.0` reads as build 0 and `1.4.1` as build 1, and
   /// either would reject every release and mute iOS updates permanently.
   ///
-  /// An iOS build can only have been installed from the store, so the store
-  /// does not serve something older than what is running. A value below the
-  /// installed build means the two are not the same numbering, and answering
-  /// null then keeps a misread version out of the comparison entirely —
-  /// obeying it would report a version far below every release and reject
-  /// them all.
+  /// A running build can still be slightly ahead of the store — TestFlight,
+  /// local developer installs, or a regional App Store lookup cache that lags
+  /// behind a fresh release — so a [_storeBuild] in the same magnitude
+  /// (`_build - _storeBuild <= _storeBuild`) is accepted as an older build
+  /// (resulting in "up to date") rather than treated as an error, while small
+  /// patch digits from marketing versioning still yield null.
   static int? get _comparableStoreBuild {
     final storeBuild = _storeBuild;
-    if (storeBuild == null) return null;
-    if (storeBuild <= 0 || storeBuild < _build) return null;
+    if (storeBuild == null || storeBuild <= 0) return null;
+    if (storeBuild < _build && _build - storeBuild > storeBuild) return null;
     return storeBuild;
   }
 

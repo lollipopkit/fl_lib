@@ -739,11 +739,11 @@ void main() {
     });
 
     test('a marketing version scheme silences the check', () {
-      // `1.4.0` reads as build 0 under [_parseBuild], and `1.4.1` as build 1.
-      // Obeying either would report a version below every release. Treated as
+      // `1.4.0` reads as build 0 under [_parseBuild], and `1.4.1`/`1.4.25` as
+      // small patch numbers far below the build-number space. Treated as
       // unknown instead, which on iOS means nothing is offered — so a store
       // that stops using `x.y.<build>` mutes the check until it is noticed.
-      for (final storeBuild in [0, 1]) {
+      for (final storeBuild in [0, 1, 25]) {
         AppUpdate.resetForTest();
         AppUpdate.fromGitHubReleasesStr(
           raw: raw(),
@@ -756,6 +756,79 @@ void main() {
 
         expect(AppUpdate.version, isNull, reason: 'storeBuild $storeBuild');
         expect(AppUpdate.url, isNull, reason: 'storeBuild $storeBuild');
+      }
+    });
+
+    test('an installed build ahead of the store reports up to date', () {
+      // TestFlight, local profile installs, or a lagging App Store lookup
+      // cache can leave the running build ahead of the store build while both
+      // are still in the same build-number space.
+      AppUpdate.fromGitHubReleasesStr(
+        raw: raw(),
+        build: 1491,
+        storeUrl: storeUrl,
+        storeBuild: 1480,
+        platform: Pfs.ios,
+        arch: CpuArch.arm64,
+      );
+
+      expect(AppUpdate.version, (1480, AppUpdateLevel.nil));
+      expect(AppUpdate.versionName, 'v1.0.1480');
+      expect(AppUpdate.url, storeUrl);
+      expect(AppUpdate.releaseNotes, isEmpty);
+      expect(AppUpdate.changelog, isNull);
+    });
+
+    test('an installed build ahead of a store build older than all tags '
+        'still reports up to date', () {
+      AppUpdate.fromGitHubReleasesStr(
+        raw: raw(),
+        build: 1491,
+        storeUrl: storeUrl,
+        storeBuild: 1470,
+        platform: Pfs.ios,
+        arch: CpuArch.arm64,
+      );
+
+      expect(AppUpdate.version, (1470, AppUpdateLevel.nil));
+      expect(AppUpdate.versionName, isNull);
+      expect(AppUpdate.url, storeUrl);
+      expect(AppUpdate.releaseNotes, isEmpty);
+      expect(AppUpdate.changelog, isNull);
+    });
+
+    test('store build magnitude cutoff distinguishes marketing patches', () {
+      for (final (build, rejected, accepted) in [
+        (1480, 739, 740),
+        (1481, 740, 741),
+      ]) {
+        AppUpdate.resetForTest();
+        AppUpdate.fromGitHubReleasesStr(
+          raw: raw(),
+          build: build,
+          storeUrl: storeUrl,
+          storeBuild: rejected,
+          platform: Pfs.ios,
+          arch: CpuArch.arm64,
+        );
+        expect(AppUpdate.version, isNull, reason: 'build $build vs $rejected');
+        expect(AppUpdate.url, isNull, reason: 'build $build vs $rejected');
+
+        AppUpdate.resetForTest();
+        AppUpdate.fromGitHubReleasesStr(
+          raw: raw(),
+          build: build,
+          storeUrl: storeUrl,
+          storeBuild: accepted,
+          platform: Pfs.ios,
+          arch: CpuArch.arm64,
+        );
+        expect(
+          AppUpdate.version,
+          (accepted, AppUpdateLevel.nil),
+          reason: 'build $build vs $accepted',
+        );
+        expect(AppUpdate.url, storeUrl, reason: 'build $build vs $accepted');
       }
     });
 
