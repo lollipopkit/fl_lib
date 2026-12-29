@@ -498,16 +498,85 @@ abstract final class Paths {
       await _deleteAnyEntity(stagingRoot.path);
 
       final renamesFile = File(normDoc.joinPath(_providerFilesRenames));
+      final renamesTmp = File('${renamesFile.path}.tmp');
+      await _deleteAnyEntity(renamesTmp.path);
       final renames = Map<String, String>.of(readIosFileProviderRenames(normDoc));
-      Future<void> saveRename(String srcRel, String dstRel) async {
-        if (srcRel == dstRel || renames[srcRel] == dstRel) return;
-        renames[srcRel] = dstRel;
-        try {
-          await Directory(normDoc).create(recursive: true);
-          await renamesFile.writeAsString(jsonEncode(renames), flush: true);
-        } catch (e, s) {
-          Logger.root.warning('Write migration rename map ${renamesFile.path}', e, s);
+      Future<void> flushRenames() async {
+        await Directory(normDoc).create(recursive: true);
+        await renamesTmp.writeAsString(jsonEncode(renames), flush: true);
+        await renamesTmp.rename(renamesFile.path);
+      }
+
+      /// Persists [srcRel] -> [dstRel] atomically before moving/removing the
+      /// source, returning a rollback callback to undo the change if the move
+      /// fails before taking effect.
+      ///
+      /// Also clears any stale prior mapping when a retry lands back on the
+      /// original name (`srcRel == dstRel`), and ensures rollback removes a
+      /// pre-existing stale mapping matching `dstRel` on failure.
+      Future<Future<void> Function()> prepareRename(
+        String srcRel,
+        String dstRel,
+      ) async {
+        final hadPrev = renames.containsKey(srcRel);
+        final prev = renames[srcRel];
+        if (srcRel == dstRel) {
+          if (!hadPrev) return () async {};
+          renames.remove(srcRel);
+          try {
+            await flushRenames();
+          } catch (_) {
+            renames[srcRel] = prev!;
+            await _deleteAnyEntity(renamesTmp.path);
+            rethrow;
+          }
+          return () async {
+            renames[srcRel] = prev!;
+            try {
+              await flushRenames();
+            } catch (e, s) {
+              await _deleteAnyEntity(renamesTmp.path);
+              Logger.root.warning(
+                'Rollback migration rename map ${renamesFile.path}',
+                e,
+                s,
+              );
+            }
+          };
         }
+
+        final alreadyPersistedSame = hadPrev && prev == dstRel;
+        if (!alreadyPersistedSame) {
+          renames[srcRel] = dstRel;
+          try {
+            await flushRenames();
+          } catch (_) {
+            if (hadPrev) {
+              renames[srcRel] = prev!;
+            } else {
+              renames.remove(srcRel);
+            }
+            await _deleteAnyEntity(renamesTmp.path);
+            rethrow;
+          }
+        }
+        return () async {
+          if (hadPrev && !alreadyPersistedSame) {
+            renames[srcRel] = prev!;
+          } else {
+            renames.remove(srcRel);
+          }
+          try {
+            await flushRenames();
+          } catch (e, s) {
+            await _deleteAnyEntity(renamesTmp.path);
+            Logger.root.warning(
+              'Rollback migration rename map ${renamesFile.path}',
+              e,
+              s,
+            );
+          }
+        };
       }
 
       String joinRel(String base, String name) =>
@@ -589,7 +658,7 @@ abstract final class Paths {
 
             if (entry is Directory &&
                 existing == FileSystemEntityType.directory) {
-              await saveRename(srcRel, defaultDstRel);
+              await prepareRename(srcRel, defaultDstRel);
               return mergeDirectoryInto(entry, dest, srcRel, defaultDstRel);
             }
 
@@ -613,12 +682,19 @@ abstract final class Paths {
                         preserveExtension: true,
                       );
                 final targetName = target.getFileName() ?? name;
+                final rollbackRename = await prepareRename(
+                  srcRel,
+                  joinRel(dstRelParent, targetName),
+                );
                 try {
                   await move(entry, target);
-                  await saveRename(srcRel, joinRel(dstRelParent, targetName));
                   return true;
                 } on FileSystemException catch (e) {
+                  await rollbackRename();
                   if (!_shouldCopyFallback(e)) rethrow;
+                } catch (_) {
+                  await rollbackRename();
+                  rethrow;
                 }
               }
               final created = await _createLinkExclusively(
@@ -627,13 +703,18 @@ abstract final class Paths {
                 linkTarget,
               );
               final createdName = created.getFileName() ?? name;
+              Future<void> Function()? rollbackRename;
               try {
+                rollbackRename = await prepareRename(
+                  srcRel,
+                  joinRel(dstRelParent, createdName),
+                );
                 await Link(entry.path).delete();
               } catch (_) {
                 await _deleteAnyEntity(created);
+                await rollbackRename?.call();
                 rethrow;
               }
-              await saveRename(srcRel, joinRel(dstRelParent, createdName));
               return true;
             }
 
@@ -647,15 +728,19 @@ abstract final class Paths {
                     );
               final targetName = target.getFileName() ?? name;
               final targetRel = joinRel(dstRelParent, targetName);
+              final rollbackRename = await prepareRename(srcRel, targetRel);
               try {
                 await (move ?? _renameEntity)(entry, target);
-                await saveRename(srcRel, targetRel);
                 return true;
               } on FileSystemException catch (e) {
+                await rollbackRename();
                 if (!_shouldCopyFallback(e)) rethrow;
                 Logger.root.info(
                   'Rename ${entry.path} -> $target unavailable, copying: $e',
                 );
+              } catch (_) {
+                await rollbackRename();
+                rethrow;
               }
               final createdDir = await _createDirectoryExclusively(
                 destDir,
@@ -665,7 +750,12 @@ abstract final class Paths {
               final createdRel = joinRel(dstRelParent, createdName);
               // Persist directory mapping before moving children so retries
               // after a partial failure keep merging into the same directory.
-              await saveRename(srcRel, createdRel);
+              try {
+                await prepareRename(srcRel, createdRel);
+              } catch (_) {
+                await _deleteAnyEntity(createdDir);
+                rethrow;
+              }
               final subMoved = await mergeDirectoryInto(
                 entry,
                 createdDir,
@@ -688,33 +778,49 @@ abstract final class Paths {
             // extension is never overwritten by `rename(2)`.
             final claimed = await _claimFileExclusively(destDir, name);
             final claimedName = claimed.getFileName() ?? name;
+            final Future<void> Function() rollbackClaimedRename;
+            try {
+              rollbackClaimedRename = await prepareRename(
+                srcRel,
+                joinRel(dstRelParent, claimedName),
+              );
+            } catch (_) {
+              await _deleteAnyEntity(claimed);
+              rethrow;
+            }
             var movedByRename = false;
             try {
               await (move ?? _renameEntity)(entry, claimed);
               movedByRename = true;
             } on FileSystemException catch (e) {
               await _deleteAnyEntity(claimed);
+              await rollbackClaimedRename();
               if (!_shouldCopyFallback(e)) rethrow;
               Logger.root.info(
                 'Rename ${entry.path} -> $claimed unavailable, copying: $e',
               );
             } catch (_) {
               await _deleteAnyEntity(claimed);
+              await rollbackClaimedRename();
               rethrow;
             }
             if (movedByRename) {
-              await saveRename(srcRel, joinRel(dstRelParent, claimedName));
               return true;
             }
 
             await stagingRoot.create(recursive: true);
             final staged = stagingRoot.path.joinPath('item_${stagingSeq++}');
             String? publishedTarget;
+            Future<void> Function()? rollbackStagedRename;
             try {
               await File(entry.path).copy(staged);
               final finalTarget = await _claimFileExclusively(destDir, name);
               final finalName = finalTarget.getFileName() ?? name;
               try {
+                rollbackStagedRename = await prepareRename(
+                  srcRel,
+                  joinRel(dstRelParent, finalName),
+                );
                 await File(staged).rename(finalTarget);
               } catch (_) {
                 await _deleteAnyEntity(finalTarget);
@@ -722,7 +828,6 @@ abstract final class Paths {
               }
               publishedTarget = finalTarget;
               await File(entry.path).delete();
-              await saveRename(srcRel, joinRel(dstRelParent, finalName));
               return true;
             } catch (_) {
               await _deleteAnyEntity(staged);
@@ -731,6 +836,7 @@ abstract final class Paths {
               if (publishedTarget != null) {
                 await _deleteAnyEntity(publishedTarget);
               }
+              await rollbackStagedRename?.call();
               rethrow;
             }
           };
@@ -754,6 +860,7 @@ abstract final class Paths {
         }
       } finally {
         await _deleteAnyEntity(stagingRoot.path);
+        await _deleteAnyEntity(renamesTmp.path);
       }
 
       if (!hadError) {
@@ -894,9 +1001,9 @@ abstract final class Paths {
   static bool _shouldCopyFallback(FileSystemException e) {
     final code = e.osError?.errorCode;
     if (code == null) return true;
-    // POSIX EXDEV (18 on Darwin/Linux), Windows ERROR_NOT_SAME_DEVICE (17),
-    // ENOTSUP (45 Darwin / 95 Linux).
-    return code == 18 || code == 17 || code == 45 || code == 95;
+    if (Platform.isWindows) return code == 17; // ERROR_NOT_SAME_DEVICE
+    // POSIX EXDEV (18), ENOTSUP (45 Darwin / 95 Linux).
+    return code == 18 || code == 45 || code == 95;
   }
 
   static Future<void> _deleteAnyEntity(String path) async {

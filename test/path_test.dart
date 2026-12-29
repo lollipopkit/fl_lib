@@ -566,5 +566,77 @@ void main() {
         FileSystemEntityType.notFound,
       );
     });
+
+    test('persists collision rename mapping before moving or removing source',
+        () async {
+      await write('$files/mono.ttf', 'existing');
+      await write('$documents/mono.ttf', 'user-font');
+
+      Map<String, String>? persistedDuringMove;
+      final res = await adopt(
+        move: (src, dest) async {
+          persistedDuringMove = Paths.readIosFileProviderRenames(doc);
+          await src.rename(dest);
+        },
+      );
+
+      expect(res, (movedAny: true, completed: true));
+      expect(persistedDuringMove, {'mono.ttf': 'mono 2.ttf'});
+      expect(await File('$files/mono 2.ttf').readAsString(), 'user-font');
+    });
+
+    test('rolls back pending rename mapping when a colliding move fails',
+        () async {
+      await write('$files/mono.ttf', 'existing');
+      await write('$documents/mono.ttf', 'user-font');
+
+      final res = await adopt(
+        move: (_, _) async => throw const FileSystemException(
+          'denied',
+          '',
+          OSError('EACCES', 13),
+        ),
+      );
+
+      expect(res, (movedAny: false, completed: false));
+      expect(Paths.readIosFileProviderRenames(doc), isEmpty);
+      expect(await File('$documents/mono.ttf').exists(), isTrue);
+    });
+
+    test('clears stale rename mapping when retry lands on original name',
+        () async {
+      // Simulate crash after persisting `mono.ttf -> mono 2.ttf` and creating
+      // an empty claimed placeholder, before the original was removed, followed
+      // by `files/mono.ttf` being cleared prior to retry.
+      await write('$doc/.moved-files-to-provider.map', '{"mono.ttf":"mono 2.ttf"}');
+      await write('$doc/.moved-files-to-provider.map.tmp', 'partial');
+      await write('$files/mono 2.ttf', '');
+      await write('$documents/mono.ttf', 'user-font');
+
+      final res = await adopt();
+
+      expect(res, (movedAny: true, completed: true));
+      expect(await File('$files/mono.ttf').readAsString(), 'user-font');
+      expect(Paths.readIosFileProviderRenames(doc), isEmpty);
+      expect(
+        await File('$doc/.moved-files-to-provider.map.tmp').exists(),
+        isFalse,
+      );
+    });
+
+    test('persists rename mapping during EXDEV copy fallback for colliding file',
+        () async {
+      await write('$files/mono.ttf', 'existing');
+      await write('$documents/mono.ttf', 'user-font');
+
+      final res = await adopt(
+        move: (_, _) async => throw const FileSystemException('EXDEV'),
+      );
+
+      expect(res, (movedAny: true, completed: true));
+      expect(Paths.readIosFileProviderRenames(doc), {'mono.ttf': 'mono 2.ttf'});
+      expect(await File('$files/mono 2.ttf').readAsString(), 'user-font');
+      expect(await File('$documents/mono.ttf').exists(), isFalse);
+    });
   });
 }
