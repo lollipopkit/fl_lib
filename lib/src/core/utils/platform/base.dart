@@ -336,10 +336,12 @@ enum Pfs {
 
   /// Open a directory or reveal a file in the system file manager.
   ///
-  /// **Desktop, and iOS** for a path in Documents once the app sets
-  /// `UIFileSharingEnabled`: the Files app opens on the directory (or parent
-  /// directory for files). On Linux, files never fall back to `xdg-open` on
-  /// the file itself so executables/scripts are revealed rather than launched.
+  /// **Desktop, and iOS** for a path exposed to the Files app (via
+  /// `UIFileSharingEnabled` in Documents or an embedded `NSFileProviderExtension`
+  /// under `File Provider Storage`): the Files app opens on the directory (or
+  /// parent directory for files). On Linux, files never fall back to `xdg-open`
+  /// on the file itself so executables/scripts are revealed rather than
+  /// launched.
   static Future<void> revealPath(String path) async {
     if (path.trim().isEmpty) return;
     try {
