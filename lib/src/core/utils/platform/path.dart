@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:fl_lib/src/core/ext/string.dart';
@@ -5,6 +6,7 @@ import 'package:fl_lib/src/core/utils/platform/base.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:logging/logging.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:path_provider_foundation/path_provider_foundation.dart';
 
 /// The working directories [Paths] can create under [Paths.doc].
 ///
@@ -40,30 +42,83 @@ abstract final class Paths {
   /// - [fileInUserDocuments] keeps user-visible files in the platform's
   ///   documents directory. Disable it when the app provides its own browser
   ///   and needs a permission-free default location.
-  /// - [iosFilesApp] makes [file] the iOS Documents directory itself, which the
-  ///   Files app lists under On My iPhone once the app sets
-  ///   `UIFileSharingEnabled`, and moves [doc] to Application Support so none
-  ///   of the app's own data is listed there; [fileInUserDocuments] has no
-  ///   say there. See [adoptIosDocuments].
+  /// - [iosFilesApp] moves [doc] out of iOS Documents into Application Support
+  ///   so none of the app's own data is user-visible; [fileInUserDocuments] has
+  ///   no say there. See [adoptIosDocuments].
+  /// - [iosFileProviderAppGroup] (used with [iosFilesApp]) places [file] in
+  ///   `<App Group>/File Provider Storage/files` and migrates existing user
+  ///   files from iOS Documents there (preserving `Documents/Inbox` and
+  ///   `.Trash`), instead of relying on `UIFileSharingEnabled`.
   static Future<void> init(
     String appName, {
     String? bakName,
     Set<PathDir> dirs = _allDirs,
     bool fileInUserDocuments = true,
     bool iosFilesApp = false,
+    String? iosFileProviderAppGroup,
   }) async {
     if (iosFilesApp && isIOS) {
       final (docs, sup) = await (
         getApplicationDocumentsDirectory(),
         getApplicationSupportDirectory(),
       ).wait;
-      final documents = docs.path;
-      final support = sup.path.joinPath(appName);
+      final documents = _stripTrailingSlash(docs.path);
+      final support = _stripTrailingSlash(sup.path).joinPath(appName);
       // Throws rather than staying on Documents: the Files app lists it.
       await adoptIosDocuments(documents: documents, doc: support);
+      var filesRoot = documents;
+      if (iosFileProviderAppGroup != null) {
+        var fellBackToDocuments = false;
+        try {
+          final rawShared = await PathProviderFoundation().getContainerPath(
+            appGroupIdentifier: iosFileProviderAppGroup,
+          );
+          if (rawShared != null && rawShared.isNotEmpty) {
+            final shared = _stripTrailingSlash(rawShared);
+            final providerFiles = shared
+                .joinPath('File Provider Storage')
+                .joinPath('files');
+            await Directory(providerFiles).create(recursive: true);
+            final migration = await adoptIosDocumentsToFileProvider(
+              documents: documents,
+              files: providerFiles,
+              doc: support,
+            );
+            _iosFileProviderMigrationIncomplete = !migration.completed;
+            if (!migration.completed &&
+                !migration.movedAny &&
+                await Directory(providerFiles).list(followLinks: false).isEmpty) {
+              Logger.root.warning(
+                'File Provider migration could not move any entries; '
+                'keeping Documents for Paths.file until next launch',
+              );
+              fellBackToDocuments = true;
+            } else {
+              filesRoot = providerFiles;
+            }
+          } else {
+            Logger.root.warning(
+              'App Group $iosFileProviderAppGroup unavailable; '
+              'falling back to Documents for Paths.file',
+            );
+            fellBackToDocuments = true;
+          }
+        } catch (e, s) {
+          Logger.root.warning(
+            'Prepare File Provider storage for $iosFileProviderAppGroup; '
+            'falling back to Documents for Paths.file',
+            e,
+            s,
+          );
+          fellBackToDocuments = true;
+        }
+        if (fellBackToDocuments) {
+          await _invalidateProviderFilesMarker(support);
+        }
+      }
       _iosFilesApp = true;
       doc = support;
-      file = documents;
+      file = filesRoot;
     } else {
       doc = await _getDoc(appName);
       file = fileInUserDocuments
@@ -246,17 +301,54 @@ abstract final class Paths {
       : doc;
 
   static var _iosFilesApp = false;
+  static var _iosFileProviderMigrationIncomplete = false;
 
   /// Whether [doc] is out of the iOS Documents directory: [init] was given
   /// `iosFilesApp` and the app's data has moved. Anything that kept its data
   /// in Documents directly follows [doc] instead.
   static bool get iosFilesApp => _iosFilesApp;
 
+  /// Whether the last iOS `Documents/` -> `File Provider Storage/files/`
+  /// migration left entries behind to retry on a later launch.
+  static bool get iosFileProviderMigrationIncomplete =>
+      _iosFileProviderMigrationIncomplete;
+
   /// Names in iOS Documents that the system owns: `Inbox` receives the files
   /// other apps hand over, `.Trash` is the Files app's Recently Deleted.
   static const _documentsSystem = {'Inbox', '.Trash'};
   static const _documentsMarker = '.moved-from-documents';
   static const _filesStaging = '.file-moving';
+  static const _providerFilesMarker = '.moved-files-to-provider';
+  static const _providerFilesRenames = '.moved-files-to-provider.map';
+  static const _providerFilesStaging = '.migrating-files';
+
+  /// Relative-path renames recorded when migrating iOS `Documents/` into
+  /// `File Provider Storage/files/` (e.g. `fonts/mono.ttf` -> `fonts/mono 2.ttf`),
+  /// used by `StoredPaths.repair` so colliding settings follow their moved file.
+  static Map<String, String> readIosFileProviderRenames([String? docDir]) {
+    final base = _stripTrailingSlash(docDir ?? doc);
+    final file = File(base.joinPath(_providerFilesRenames));
+    if (!file.existsSync()) return const {};
+    try {
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map) return const {};
+      return {
+        for (final entry in decoded.entries)
+          if (entry.key is String && entry.value is String)
+            entry.key as String: entry.value as String,
+      };
+    } catch (e, s) {
+      Logger.root.warning('Read migration rename map ${file.path}', e, s);
+      return const {};
+    }
+  }
+
+  static Future<void> _invalidateProviderFilesMarker(String docDir) async {
+    final marker = File(
+      _stripTrailingSlash(docDir).joinPath(_providerFilesMarker),
+    );
+    await _deleteAnyEntity(marker.path);
+  }
 
   /// Moves what a released build kept in iOS [documents] to [doc], then the
   /// user's files from `Documents/file` up into [documents]. Each entry is one
@@ -335,6 +427,521 @@ abstract final class Paths {
       Logger.root.warning('Move ${documents.joinPath('file')} -> $documents', e, s);
     }
   }
+
+  /// Moves existing user files from iOS [documents] into the App Group's
+  /// File Provider [files] directory (`File Provider Storage/files`).
+  ///
+  /// Preserves system-owned entries in [documents] (`Inbox`, `.Trash`).
+  /// Idempotent via a marker in [doc]: once every user entry has moved, later
+  /// launches return immediately. Never throws: any error is logged and leaves
+  /// the completion marker unwritten so the next launch retries.
+  ///
+  /// Prefers same-volume atomic rename and falls back to staging-copy + rename
+  /// + delete on cross-volume rename failures (`EXDEV`). Because
+  /// `UIFileSharingEnabled` is removed once unified under the File Provider,
+  /// colliding names are never left stranded in [documents]: directories merge
+  /// recursively, and colliding files (or type mismatches) are placed under a
+  /// free name in [files] without overwriting existing destination data.
+  ///
+  /// Returns `({bool movedAny, bool completed})` describing whether any entry
+  /// moved in this invocation and whether all pending entries are now done.
+  @visibleForTesting
+  static Future<({bool movedAny, bool completed})>
+  adoptIosDocumentsToFileProvider({
+    required String documents,
+    required String files,
+    required String doc,
+    Future<void> Function(FileSystemEntity source, String dest)? move,
+  }) async {
+    final normDocs = _stripTrailingSlash(documents);
+    final normFiles = _stripTrailingSlash(files);
+    final normDoc = _stripTrailingSlash(doc);
+
+    final marker = File(normDoc.joinPath(_providerFilesMarker));
+    try {
+      if (await marker.exists() && await marker.readAsString() == 'done') {
+        return (movedAny: false, completed: true);
+      }
+    } catch (e, s) {
+      Logger.root.warning('Read migration marker ${marker.path}', e, s);
+      return (movedAny: false, completed: false);
+    }
+
+    var movedAny = false;
+    try {
+      if (!await Directory(normDocs).exists()) {
+        await _writeDoneMarker(normDoc, marker);
+        return (movedAny: false, completed: true);
+      }
+
+      await Directory(normFiles).create(recursive: true);
+      if (await _isSameOrNestedPath(normDocs, normFiles)) {
+        Logger.root.warning(
+          'Skip File Provider migration: $normDocs and $normFiles overlap',
+        );
+        return (movedAny: false, completed: false);
+      }
+
+      // If `adoptIosDocuments` Phase 2 has not finished yet (marker exists but
+      // is not 'done'), defer `file` and `.file-moving` so legacy `Documents/file/`
+      // is not moved prematurely into `files/file/`.
+      var legacyFilePending = false;
+      final docsMarker = File(normDoc.joinPath(_documentsMarker));
+      if (await docsMarker.exists() &&
+          await docsMarker.readAsString() != 'done') {
+        legacyFilePending = true;
+      }
+
+      final stagingRoot = Directory(
+        Directory(normFiles).parent.path.joinPath(_providerFilesStaging),
+      );
+      await _deleteAnyEntity(stagingRoot.path);
+
+      final renamesFile = File(normDoc.joinPath(_providerFilesRenames));
+      final renames = Map<String, String>.of(readIosFileProviderRenames(normDoc));
+      Future<void> saveRename(String srcRel, String dstRel) async {
+        if (srcRel == dstRel || renames[srcRel] == dstRel) return;
+        renames[srcRel] = dstRel;
+        try {
+          await Directory(normDoc).create(recursive: true);
+          await renamesFile.writeAsString(jsonEncode(renames), flush: true);
+        } catch (e, s) {
+          Logger.root.warning('Write migration rename map ${renamesFile.path}', e, s);
+        }
+      }
+
+      String joinRel(String base, String name) =>
+          base.isEmpty ? name : '$base/$name';
+
+      var hadError = legacyFilePending;
+      var stagingSeq = 0;
+
+      late final Future<bool> Function(
+        FileSystemEntity entry,
+        String destDir,
+        String srcRelParent,
+        String dstRelParent,
+      )
+      moveEntryInto;
+
+      Future<bool> mergeDirectoryInto(
+        Directory srcDir,
+        String destDir,
+        String srcRel,
+        String dstRel,
+      ) async {
+        var childError = false;
+        var childMoved = false;
+        await for (final child in srcDir.list(followLinks: false)) {
+          try {
+            if (await moveEntryInto(child, destDir, srcRel, dstRel)) {
+              childMoved = true;
+            }
+          } catch (e, s) {
+            childError = true;
+            Logger.root.warning('Move ${child.path} -> $destDir', e, s);
+          }
+        }
+        if (childError) {
+          hadError = true;
+        } else if (await srcDir.list(followLinks: false).isEmpty) {
+          await srcDir.delete();
+        } else {
+          // Remaining entries (e.g. concurrent write) must not be abandoned.
+          hadError = true;
+        }
+        return childMoved;
+      }
+
+      moveEntryInto =
+          (
+            FileSystemEntity entry,
+            String destDir,
+            String srcRelParent,
+            String dstRelParent,
+          ) async {
+            final name = entry.path.getFileName();
+            if (name == null) return false;
+            final srcRel = joinRel(srcRelParent, name);
+            final defaultDstRel = joinRel(dstRelParent, name);
+
+            // Reuse any replacement directory chosen on an earlier interrupted
+            // attempt so retries keep merging into the same folder.
+            if (entry is Directory) {
+              final mappedRel = renames[srcRel];
+              if (mappedRel != null) {
+                final mappedPath = normFiles.joinPath(mappedRel);
+                final mappedType = await FileSystemEntity.type(
+                  mappedPath,
+                  followLinks: false,
+                );
+                if (mappedType == FileSystemEntityType.directory) {
+                  return mergeDirectoryInto(entry, mappedPath, srcRel, mappedRel);
+                }
+              }
+            }
+
+            final dest = destDir.joinPath(name);
+            final existing = await FileSystemEntity.type(
+              dest,
+              followLinks: false,
+            );
+
+            if (entry is Directory &&
+                existing == FileSystemEntityType.directory) {
+              await saveRename(srcRel, defaultDstRel);
+              return mergeDirectoryInto(entry, dest, srcRel, defaultDstRel);
+            }
+
+            final entryType = await FileSystemEntity.type(
+              entry.path,
+              followLinks: false,
+            );
+
+            // Links can be recreated atomically via `Link.create` (EEXIST on
+            // collision) without risking overwriting a concurrent file.
+            if (entryType == FileSystemEntityType.link) {
+              final linkTarget = await Link(entry.path).target();
+              if (move != null) {
+                // Honour custom test mover first; fall back to atomic symlink
+                // creation on EXDEV.
+                final target = existing == FileSystemEntityType.notFound
+                    ? dest
+                    : await _freeNameForEntry(
+                        destDir,
+                        name,
+                        preserveExtension: true,
+                      );
+                final targetName = target.getFileName() ?? name;
+                try {
+                  await move(entry, target);
+                  await saveRename(srcRel, joinRel(dstRelParent, targetName));
+                  return true;
+                } on FileSystemException catch (e) {
+                  if (!_shouldCopyFallback(e)) rethrow;
+                }
+              }
+              final created = await _createLinkExclusively(
+                destDir,
+                name,
+                linkTarget,
+              );
+              final createdName = created.getFileName() ?? name;
+              try {
+                await Link(entry.path).delete();
+              } catch (_) {
+                await _deleteAnyEntity(created);
+                rethrow;
+              }
+              await saveRename(srcRel, joinRel(dstRelParent, createdName));
+              return true;
+            }
+
+            if (entry is Directory) {
+              final target = existing == FileSystemEntityType.notFound
+                  ? dest
+                  : await _freeNameForEntry(
+                      destDir,
+                      name,
+                      preserveExtension: false,
+                    );
+              final targetName = target.getFileName() ?? name;
+              final targetRel = joinRel(dstRelParent, targetName);
+              try {
+                await (move ?? _renameEntity)(entry, target);
+                await saveRename(srcRel, targetRel);
+                return true;
+              } on FileSystemException catch (e) {
+                if (!_shouldCopyFallback(e)) rethrow;
+                Logger.root.info(
+                  'Rename ${entry.path} -> $target unavailable, copying: $e',
+                );
+              }
+              final createdDir = await _createDirectoryExclusively(
+                destDir,
+                name,
+              );
+              final createdName = createdDir.getFileName() ?? name;
+              final createdRel = joinRel(dstRelParent, createdName);
+              // Persist directory mapping before moving children so retries
+              // after a partial failure keep merging into the same directory.
+              await saveRename(srcRel, createdRel);
+              final subMoved = await mergeDirectoryInto(
+                entry,
+                createdDir,
+                srcRel,
+                createdRel,
+              );
+              return subMoved || !await entry.exists();
+            }
+
+            if (entryType != FileSystemEntityType.file) {
+              // Never call `File.copy` on a FIFO or Unix socket (blocks forever).
+              throw FileSystemException(
+                'Unsupported entry type for migration: $entryType',
+                entry.path,
+              );
+            }
+
+            // Claim a free destination path atomically (`O_CREAT | O_EXCL`)
+            // before publishing so a concurrent creation in the File Provider
+            // extension is never overwritten by `rename(2)`.
+            final claimed = await _claimFileExclusively(destDir, name);
+            final claimedName = claimed.getFileName() ?? name;
+            var movedByRename = false;
+            try {
+              await (move ?? _renameEntity)(entry, claimed);
+              movedByRename = true;
+            } on FileSystemException catch (e) {
+              await _deleteAnyEntity(claimed);
+              if (!_shouldCopyFallback(e)) rethrow;
+              Logger.root.info(
+                'Rename ${entry.path} -> $claimed unavailable, copying: $e',
+              );
+            } catch (_) {
+              await _deleteAnyEntity(claimed);
+              rethrow;
+            }
+            if (movedByRename) {
+              await saveRename(srcRel, joinRel(dstRelParent, claimedName));
+              return true;
+            }
+
+            await stagingRoot.create(recursive: true);
+            final staged = stagingRoot.path.joinPath('item_${stagingSeq++}');
+            String? publishedTarget;
+            try {
+              await File(entry.path).copy(staged);
+              final finalTarget = await _claimFileExclusively(destDir, name);
+              final finalName = finalTarget.getFileName() ?? name;
+              try {
+                await File(staged).rename(finalTarget);
+              } catch (_) {
+                await _deleteAnyEntity(finalTarget);
+                rethrow;
+              }
+              publishedTarget = finalTarget;
+              await File(entry.path).delete();
+              await saveRename(srcRel, joinRel(dstRelParent, finalName));
+              return true;
+            } catch (_) {
+              await _deleteAnyEntity(staged);
+              // If deleting the source failed after publishing, roll back the copy
+              // so retries do not create endless `name 2`, `name 3` duplicates.
+              if (publishedTarget != null) {
+                await _deleteAnyEntity(publishedTarget);
+              }
+              rethrow;
+            }
+          };
+
+      try {
+        await for (final entry in Directory(
+          normDocs,
+        ).list(followLinks: false)) {
+          final name = entry.path.getFileName();
+          if (name == null || _documentsSystem.contains(name)) continue;
+          if (name == _filesStaging || (legacyFilePending && name == 'file')) {
+            hadError = true;
+            continue;
+          }
+          try {
+            if (await moveEntryInto(entry, normFiles, '', '')) movedAny = true;
+          } catch (e, s) {
+            hadError = true;
+            Logger.root.warning('Move ${entry.path} -> $normFiles', e, s);
+          }
+        }
+      } finally {
+        await _deleteAnyEntity(stagingRoot.path);
+      }
+
+      if (!hadError) {
+        await _writeDoneMarker(normDoc, marker);
+        if (movedAny) {
+          Logger.root.info('Moved user files $normDocs -> $normFiles');
+        }
+        return (movedAny: movedAny, completed: true);
+      }
+      return (movedAny: movedAny, completed: false);
+    } catch (e, s) {
+      Logger.root.warning(
+        'Move user files $normDocs -> $normFiles',
+        e,
+        s,
+      );
+      return (movedAny: movedAny, completed: false);
+    }
+  }
+
+  /// Atomically claims a free file path in [dir] via `O_CREAT | O_EXCL` so a
+  /// concurrent writer in another process is never overwritten.
+  static Future<String> _claimFileExclusively(String dir, String name) async {
+    var candidate = await _freeNameForEntry(
+      dir,
+      name,
+      preserveExtension: true,
+    );
+    for (var attempt = 0; attempt < 1000; attempt++) {
+      try {
+        await File(candidate).create(exclusive: true);
+        return candidate;
+      } on PathExistsException {
+        candidate = await _freeNameForEntry(
+          dir,
+          name,
+          preserveExtension: true,
+        );
+      }
+    }
+    throw FileSystemException('Could not claim unique file name', candidate);
+  }
+
+  /// Atomically creates a free symlink in [dir] via `symlink(2)` (`EEXIST` on
+  /// collision), never replacing an existing entry.
+  static Future<String> _createLinkExclusively(
+    String dir,
+    String name,
+    String linkTarget,
+  ) async {
+    var candidate = await _freeNameForEntry(
+      dir,
+      name,
+      preserveExtension: true,
+    );
+    for (var attempt = 0; attempt < 1000; attempt++) {
+      try {
+        await Link(candidate).create(linkTarget);
+        return candidate;
+      } on FileSystemException catch (e) {
+        final code = e.osError?.errorCode;
+        if (e is PathExistsException || code == 17 || code == 183) {
+          candidate = await _freeNameForEntry(
+            dir,
+            name,
+            preserveExtension: true,
+          );
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw FileSystemException('Could not claim unique link name', candidate);
+  }
+
+  /// Creates a new directory at a free name in [dir] without replacing an
+  /// existing file or directory.
+  static Future<String> _createDirectoryExclusively(
+    String dir,
+    String name,
+  ) async {
+    for (var attempt = 0; attempt < 1000; attempt++) {
+      final candidate = await _freeNameForEntry(
+        dir,
+        name,
+        preserveExtension: false,
+      );
+      try {
+        await Directory(candidate).create();
+        return candidate;
+      } on FileSystemException catch (e) {
+        final code = e.osError?.errorCode;
+        if (e is PathExistsException || code == 17 || code == 183) continue;
+        rethrow;
+      }
+    }
+    throw FileSystemException('Could not create unique directory', dir);
+  }
+
+  static Future<void> _writeDoneMarker(String doc, File marker) async {
+    await Directory(doc).create(recursive: true);
+    await marker.writeAsString('done', flush: true);
+  }
+
+  static String _stripTrailingSlash(String path) {
+    var out = path;
+    while (out.length > 1 && (out.endsWith('/') || out.endsWith(r'\'))) {
+      out = out.substring(0, out.length - 1);
+    }
+    return out;
+  }
+
+  /// Whether [a] and [b] refer to the same directory (including symlink aliases
+  /// such as `/var` vs `/private/var` and case-insensitive APFS) or one sits
+  /// inside the other.
+  static Future<bool> _isSameOrNestedPath(String a, String b) async {
+    try {
+      if (await FileSystemEntity.identical(a, b)) return true;
+    } catch (_) {}
+    Future<String> resolve(String p) async {
+      try {
+        return _stripTrailingSlash(await Directory(p).resolveSymbolicLinks());
+      } catch (_) {
+        return _stripTrailingSlash(p);
+      }
+    }
+
+    final ra = await resolve(a);
+    final rb = await resolve(b);
+    if (ra == rb) return true;
+    final sep = Pfs.seperator;
+    return ra.startsWith('$rb$sep') || rb.startsWith('$ra$sep');
+  }
+
+  /// Only fall back to copy-and-delete when `rename` failed due to a
+  /// cross-device / unsupported-rename error (or a synthetic test exception
+  /// without an OS error code), never on permission errors like `EACCES`.
+  static bool _shouldCopyFallback(FileSystemException e) {
+    final code = e.osError?.errorCode;
+    if (code == null) return true;
+    // POSIX EXDEV (18 on Darwin/Linux), Windows ERROR_NOT_SAME_DEVICE (17),
+    // ENOTSUP (45 Darwin / 95 Linux).
+    return code == 18 || code == 17 || code == 45 || code == 95;
+  }
+
+  static Future<void> _deleteAnyEntity(String path) async {
+    try {
+      switch (await FileSystemEntity.type(path, followLinks: false)) {
+        case FileSystemEntityType.directory:
+          await Directory(path).delete(recursive: true);
+        case FileSystemEntityType.link:
+          await Link(path).delete();
+        case FileSystemEntityType.notFound:
+          break;
+        default:
+          await File(path).delete();
+      }
+    } catch (e, s) {
+      Logger.root.warning('Delete $path', e, s);
+    }
+  }
+
+  /// [name] in [dir], or `base 2.ext` / `name 2` when taken.
+  static Future<String> _freeNameForEntry(
+    String dir,
+    String name, {
+    required bool preserveExtension,
+  }) async {
+    var candidate = dir.joinPath(name);
+    if (await FileSystemEntity.type(candidate, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      return candidate;
+    }
+    final dot = preserveExtension ? name.lastIndexOf('.') : -1;
+    final hasExt = dot > 0 && dot < name.length - 1;
+    final base = hasExt ? name.substring(0, dot) : name;
+    final ext = hasExt ? name.substring(dot) : '';
+    for (var n = 2; ; n++) {
+      candidate = dir.joinPath('$base $n$ext');
+      if (await FileSystemEntity.type(candidate, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        return candidate;
+      }
+    }
+  }
+
+  static Future<void> _renameEntity(FileSystemEntity entity, String to) =>
+      entity.rename(to).then((_) {});
 
   /// [name] in [dir], or `name 2`, `name 3`… when that is taken.
   static Future<String> _freeName(String dir, String name) async {
