@@ -403,6 +403,12 @@ final class FileLogSync {
       final store = _storeOf(rs);
       if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
       final engine = await _open(store);
+      if (LocalVault.isLocked) {
+        throw const LocalVaultException(
+          LocalVaultErrorKind.vaultLocked,
+          'Local passphrase vault is locked',
+        );
+      }
       await syncCall(engine.compact);
       return;
     }
@@ -446,7 +452,7 @@ final class FileLogSync {
       } catch (e, s) {
         // Only this one: another may have taken its place meanwhile.
         if (identical(_opening, opening)) _opening = null;
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = e;
           if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
             Loggers.app.warning('File log sync: opening', e, s);
@@ -455,23 +461,23 @@ final class FileLogSync {
         if (rethrowError) rethrow;
         return;
       }
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent() || LocalVault.isLocked) return;
       running.value = true;
       try {
         await SyncKeyring.syncMismatch(() => action(engine, store));
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = null;
           lastSyncAt.value = DateTime.now();
         }
       } catch (e, s) {
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = e;
           if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
         }
         if (rethrowError) rethrow;
       } finally {
         if (isStillCurrent()) {
-          tooNew.value = engine.tooNew();
+          if (!LocalVault.isLocked) tooNew.value = engine.tooNew();
           running.value = false;
         }
       }

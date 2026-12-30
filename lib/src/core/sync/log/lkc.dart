@@ -313,14 +313,14 @@ final class LkcLogSync {
   /// any older unreadable log history is superseded immediately.
   /// Pass [force] when compacting during channel activation before [enabled]
   /// has flipped to true.
-  Future<void> syncAndCompact({bool force = false}) {
+  Future<void> syncAndCompact({bool force = false}) async {
     if (LocalVault.isLocked) {
       throw const LocalVaultException(
         LocalVaultErrorKind.vaultLocked,
         'Local passphrase vault is locked',
       );
     }
-    return _run((s) => s.compact(), force: force);
+    await _run((s) => s.compact(), force: force);
   }
 }
 

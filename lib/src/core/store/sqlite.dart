@@ -528,13 +528,13 @@ CREATE TABLE IF NOT EXISTS kv (
 
       final tables = oldDb
           .select(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+            r"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\';",
           )
           .map((r) => r['name'] as String)
           .toList();
       final destTables = stageDb
           .select(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+            r"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\';",
           )
           .map((r) => r['name'] as String)
           .toSet();
@@ -571,8 +571,25 @@ CREATE TABLE IF NOT EXISTS kv (
       try {
         stageDb.execute('BEGIN IMMEDIATE;');
         inTx = true;
+        // Temporarily drop destination triggers so bulk snapshot copy does not
+        // re-run side-effecting AFTER/BEFORE triggers; restore before COMMIT.
+        final dstTriggers = stageDb
+            .select(
+              "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL;",
+            )
+            .map((r) => (name: r['name'] as String, sql: r['sql'] as String))
+            .toList();
+        for (final trig in dstTriggers) {
+          if (trig.name.contains('\x00')) {
+            throw StateError('Invalid trigger identifier containing NUL byte');
+          }
+          final escapedTrig = '"${trig.name.replaceAll('"', '""')}"';
+          stageDb.execute('DROP TRIGGER IF EXISTS $escapedTrig;');
+        }
+        final copiedTables = <String>{};
         for (final table in tables) {
           if (!destTables.contains(table)) continue;
+          copiedTables.add(table);
           if (table.contains('\x00')) {
             throw StateError('Invalid table identifier containing NUL byte');
           }
@@ -635,21 +652,35 @@ CREATE TABLE IF NOT EXISTS kv (
             stmt.close();
           }
         }
-        if (hasSrcSeq && hasDstSeq) {
-          stageDb.execute('DELETE FROM sqlite_sequence;');
-          final seqRows = oldDb.select('SELECT name, seq FROM sqlite_sequence;');
-          if (seqRows.isNotEmpty) {
-            final stmt = stageDb.prepare(
-              'INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?);',
-            );
-            try {
-              for (final row in seqRows) {
-                stmt.execute(row.values);
-              }
-            } finally {
-              stmt.close();
+        if (hasDstSeq && copiedTables.isNotEmpty) {
+          // Only update sqlite_sequence rows for tables copied from source so
+          // destination-only AUTOINCREMENT tables keep their sequence history.
+          final srcSeqMap = <String, Object?>{};
+          if (hasSrcSeq) {
+            for (final row in oldDb.select('SELECT name, seq FROM sqlite_sequence;')) {
+              srcSeqMap[row['name'] as String] = row['seq'];
             }
           }
+          final delStmt = stageDb.prepare(
+            'DELETE FROM sqlite_sequence WHERE name = ?;',
+          );
+          final insStmt = stageDb.prepare(
+            'INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?);',
+          );
+          try {
+            for (final table in copiedTables) {
+              delStmt.execute([table]);
+              if (srcSeqMap.containsKey(table)) {
+                insStmt.execute([table, srcSeqMap[table]]);
+              }
+            }
+          } finally {
+            delStmt.close();
+            insStmt.close();
+          }
+        }
+        for (final trig in dstTriggers) {
+          stageDb.execute(trig.sql);
         }
         stageDb.execute('COMMIT;');
         inTx = false;

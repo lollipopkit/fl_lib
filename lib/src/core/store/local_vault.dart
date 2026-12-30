@@ -79,6 +79,7 @@ enum LocalVaultErrorKind {
   permissionFailed,
   corruptedVault,
   migrationFailed,
+  migrationConflict,
 }
 
 /// Typed failure raised by [LocalVault] operations.
@@ -229,6 +230,19 @@ abstract final class LocalVault {
   /// `lkcTeamTrust.*`). Preserved across `system <-> local` migrations and
   /// isolated from device-local `SecureStore.reset()`.
   static final Set<String> _syncedKeys = {};
+
+  /// Snapshot of synced key values at the time they were imported from the OS
+  /// synced keystore (e.g. iCloud Keychain). Used on `migrateToSystem()` to:
+  /// - avoid overwriting newer remote values when this device never edited a key,
+  /// - detect two-way conflicts when both this device and another device edited
+  ///   the same key, and
+  /// - propagate local deletions of imported synced keys (when remote is unchanged).
+  static final Map<String, String> _syncedBaseline = {};
+
+  /// Synced keys explicitly written or deleted locally since import from the
+  /// OS synced keystore. Ensures deleting and re-creating a key with the same
+  /// value is still treated as a local change during `migrateToSystem()`.
+  static final Set<String> _syncedDirty = {};
   static Future<void>? _serial;
   static Future<void>? _transition;
 
@@ -343,7 +357,12 @@ abstract final class LocalVault {
       }
       final decoded = encExists
           ? await _readEncFile(File(encPath), identity)
-          : const _VaultPayload(entries: {}, syncedKeys: {});
+          : const _VaultPayload(
+              entries: {},
+              syncedKeys: {},
+              syncedBaseline: {},
+              syncedDirty: {},
+            );
       _dir = canonicalDir;
       _entries
         ..clear()
@@ -351,6 +370,12 @@ abstract final class LocalVault {
       _syncedKeys
         ..clear()
         ..addAll(decoded.syncedKeys);
+      _syncedBaseline
+        ..clear()
+        ..addAll(decoded.syncedBaseline);
+      _syncedDirty
+        ..clear()
+        ..addAll(decoded.syncedDirty);
       _identity = identity;
       _recipient = recipient;
       _installLocalPlatform();
@@ -394,11 +419,18 @@ abstract final class LocalVault {
           );
           return LocalVaultProbe.useSystem;
         }
+        throw const LocalVaultException(
+          LocalVaultErrorKind.corruptedVault,
+          'vault.enc exists without vault.id.age or vault.key',
+        );
       }
-      throw const LocalVaultException(
-        LocalVaultErrorKind.corruptedVault,
-        'vault.enc exists without vault.id.age or vault.key',
-      );
+      // System keystore is unavailable or locked:
+      // - Without an existing store.db, the unreadable orphaned `vault.enc`
+      //   (e.g. crash before writing `vault.id.age` / `vault.key`) protects
+      //   nothing; delete it so a fresh session starts cleanly in ephemeral.
+      // - With an existing store.db, keep it untouched and fall through to
+      //   `existingDbKeystoreUnavailable` so the user can unlock the keystore.
+      if (!dbExists) _deleteStrictly(File(encPath));
     }
 
     if (keystoreProbe.state == SystemKeystoreState.available) {
@@ -493,7 +525,12 @@ abstract final class LocalVault {
 
         final decoded = encExists
             ? await _readEncFile(File(encPath), identity)
-            : const _VaultPayload(entries: {}, syncedKeys: {});
+            : const _VaultPayload(
+                entries: {},
+                syncedKeys: {},
+                syncedBaseline: {},
+                syncedDirty: {},
+              );
 
         // Clean up any leftover `vault.key` from an interrupted 1B -> 1A
         // upgrade once 1A decryption succeeds.
@@ -508,6 +545,12 @@ abstract final class LocalVault {
         _syncedKeys
           ..clear()
           ..addAll(decoded.syncedKeys);
+        _syncedBaseline
+          ..clear()
+          ..addAll(decoded.syncedBaseline);
+        _syncedDirty
+          ..clear()
+          ..addAll(decoded.syncedDirty);
         _identity = identity;
         _recipient = recipient;
         _installLocalPlatform();
@@ -619,6 +662,8 @@ abstract final class LocalVault {
           encPath,
           snapshot.entries,
           snapshot.syncedKeys,
+          snapshot.syncedBaseline,
+          snapshot.syncedDirty,
           identity,
           recipient,
         );
@@ -670,6 +715,12 @@ abstract final class LocalVault {
     _syncedKeys
       ..clear()
       ..addAll(snapshot.syncedKeys);
+    _syncedBaseline
+      ..clear()
+      ..addAll(snapshot.syncedBaseline);
+    _syncedDirty
+      ..clear()
+      ..addAll(snapshot.syncedDirty);
     _identity = identity;
     _recipient = recipient;
     _installLocalPlatform();
@@ -760,6 +811,8 @@ abstract final class LocalVault {
           encPath,
           snapshot.entries,
           snapshot.syncedKeys,
+          snapshot.syncedBaseline,
+          snapshot.syncedDirty,
           identity,
           recipient,
         );
@@ -803,6 +856,12 @@ abstract final class LocalVault {
     _syncedKeys
       ..clear()
       ..addAll(snapshot.syncedKeys);
+    _syncedBaseline
+      ..clear()
+      ..addAll(snapshot.syncedBaseline);
+    _syncedDirty
+      ..clear()
+      ..addAll(snapshot.syncedDirty);
     _identity = identity;
     _recipient = recipient;
     _installLocalPlatform();
@@ -919,10 +978,21 @@ abstract final class LocalVault {
   ///
   /// When leaving Mode 1A (`passphrase`), [currentPassphrase] is required and
   /// verified against `vault.id.age`. Every written entry is read back and
-  /// verified (restoring synced entries to their synced namespace on Apple
-  /// platforms) before local vault files are removed; on partial failure,
-  /// written keystore entries are rolled back.
-  static Future<void> migrateToSystem({String? currentPassphrase}) =>
+  /// verified before local vault files are removed; on partial failure,
+  /// written/deleted keystore entries are rolled back.
+  ///
+  /// On Apple platforms, synced keys (e.g. `bakPwd`, `syncIdentity.*`) are
+  /// reconciled against their imported baseline:
+  /// - locally unchanged keys preserve whatever value iCloud Keychain now holds,
+  /// - locally deleted keys delete the iCloud entry if it still holds the
+  ///   imported value, and
+  /// - two-way edits (different local and remote values) raise
+  ///   [LocalVaultErrorKind.migrationConflict] unless [overwriteSyncedConflicts]
+  ///   is `true`.
+  static Future<void> migrateToSystem({
+    String? currentPassphrase,
+    bool overwriteSyncedConflicts = false,
+  }) =>
       _runTransition(() => _runSerialized(() async {
         if (status.value.mode == LocalVaultMode.system) return;
         if (status.value.locked) {
@@ -956,7 +1026,15 @@ abstract final class LocalVault {
         final syncedOpts = _syncedOptions;
         final snapshot = Map<String, String>.from(_entries);
         final syncedSnapshot = Set<String>.from(_syncedKeys);
-        final written = <({String key, Map<String, String> opts, String? prev})>[];
+        final baselineSnapshot = Map<String, String>.from(_syncedBaseline);
+        final dirtySnapshot = Set<String>.from(_syncedDirty);
+        final written =
+            <({
+              String key,
+              Map<String, String> opts,
+              String? prev,
+              String? archiveOf,
+            })>[];
         final staleLocalToDrop = <String>[];
 
         Future<void> writeVerified(
@@ -965,8 +1043,43 @@ abstract final class LocalVault {
           Map<String, String> opts,
         ) async {
           final prev = await sys.read(key: key, options: opts);
+          // Never destroy an older `hivePwd` already sitting in the system
+          // keystore (e.g. for a database previously archived via
+          // `archiveAndReset`): archive it under a distinct verified key first.
+          if (key == SecureStoreProps.hivePwd.key &&
+              identical(opts, storageOpts) &&
+              prev != null &&
+              prev.isNotEmpty &&
+              prev != value) {
+            final stamp = DateTime.now()
+                .toUtc()
+                .toIso8601String()
+                .replaceAll(RegExp('[^0-9A-Za-z]'), '');
+            var archiveKey = '${key}_archived_$stamp';
+            var seq = 1;
+            while (await sys.read(key: archiveKey, options: opts) != null) {
+              archiveKey = '${key}_archived_${stamp}_${seq++}';
+            }
+            await sys.write(key: archiveKey, value: prev, options: opts);
+            written.add((
+              key: archiveKey,
+              opts: opts,
+              prev: null,
+              archiveOf: key,
+            ));
+            final archivedReadBack = await sys.read(
+              key: archiveKey,
+              options: opts,
+            );
+            if (archivedReadBack != prev) {
+              throw const LocalVaultException(
+                LocalVaultErrorKind.migrationFailed,
+                'Failed to verify archived previous hivePwd before overwriting',
+              );
+            }
+          }
           await sys.write(key: key, value: value, options: opts);
-          written.add((key: key, opts: opts, prev: prev));
+          written.add((key: key, opts: opts, prev: prev, archiveOf: null));
           final readBack = await sys.read(key: key, options: opts);
           // Some platform backends (e.g. libsecret) return `null` for `""`.
           final matches =
@@ -980,34 +1093,128 @@ abstract final class LocalVault {
         }
 
         try {
+          // 1) Restore device-local entries.
           for (final entry in snapshot.entries) {
-            final isSynced =
-                syncedOpts != null && syncedSnapshot.contains(entry.key);
-            if (isSynced) {
-              try {
-                await writeVerified(entry.key, entry.value, syncedOpts);
-                staleLocalToDrop.add(entry.key);
-                continue;
-              } catch (syncedErr) {
-                // Mirror `SecureProp.write` semantics: only fall back to
-                // device-local storage when the build lacks iCloud Keychain
-                // entitlement (-34018) OR a successful read confirms the synced
-                // store does not already hold an entry that would shadow the
-                // device-local fallback. Never treat a failed read as absent.
-                if (!_isMissingEntitlementError(syncedErr)) {
-                  final heldSynced = await sys.read(
-                    key: entry.key,
-                    options: syncedOpts,
-                  );
-                  if (heldSynced != null) rethrow;
-                }
-                Loggers.store.warning(
-                  'Migrating "${entry.key}" to device-local fallback (synced unavailable)',
-                  syncedErr,
-                );
-              }
+            if (syncedOpts != null && syncedSnapshot.contains(entry.key)) {
+              continue;
             }
             await writeVerified(entry.key, entry.value, storageOpts);
+          }
+
+          // 2) Reconcile Apple synced keys (including deletion tombstones).
+          if (syncedOpts != null) {
+            final allSyncedKeys = <String>{
+              ...syncedSnapshot,
+              ...baselineSnapshot.keys,
+            }.toList()
+              ..sort();
+
+            for (final key in allSyncedKeys) {
+              final hasBaseline = baselineSnapshot.containsKey(key);
+              final baseVal = baselineSnapshot[key];
+              final hasLocal =
+                  syncedSnapshot.contains(key) && snapshot.containsKey(key);
+              final localVal = hasLocal ? snapshot[key] : null;
+              final hasDeviceLocal = !hasLocal && snapshot.containsKey(key);
+
+              String? currentRemote;
+              var missingEntitlement = false;
+              try {
+                currentRemote = await sys.read(key: key, options: syncedOpts);
+              } catch (e) {
+                if (_isMissingEntitlementError(e)) {
+                  missingEntitlement = true;
+                } else {
+                  rethrow;
+                }
+              }
+
+              if (missingEntitlement) {
+                if (hasLocal) {
+                  await writeVerified(key, localVal!, storageOpts);
+                }
+                continue;
+              }
+
+              // Case A: Unchanged locally (never mutated since import) ->
+              // preserve current remote state without clobbering newer edits.
+              if (hasBaseline &&
+                  hasLocal &&
+                  !dirtySnapshot.contains(key) &&
+                  localVal == baseVal) {
+                if (currentRemote != null) staleLocalToDrop.add(key);
+                continue;
+              }
+
+              // Case B: Deleted locally -> delete remote only if it still
+              // matches the imported baseline (never clobber a newer remote edit).
+              // If the user explicitly wrote a device-local entry for the same
+              // key (step 1), never schedule it for device-local cleanup.
+              if (hasBaseline && !hasLocal) {
+                if (currentRemote == null) {
+                  if (!hasDeviceLocal) staleLocalToDrop.add(key);
+                } else if (currentRemote == baseVal ||
+                    overwriteSyncedConflicts) {
+                  await sys.delete(key: key, options: syncedOpts);
+                  written.add((
+                    key: key,
+                    opts: syncedOpts,
+                    prev: currentRemote,
+                    archiveOf: null,
+                  ));
+                  if (await sys.read(key: key, options: syncedOpts) != null) {
+                    throw LocalVaultException(
+                      LocalVaultErrorKind.migrationFailed,
+                      'Failed to verify deletion of synced key "$key"',
+                    );
+                  }
+                  if (!hasDeviceLocal) staleLocalToDrop.add(key);
+                } else {
+                  // Another device updated this key after import; keep it.
+                  if (!hasDeviceLocal) staleLocalToDrop.add(key);
+                }
+                continue;
+              }
+
+              // Case C & D: Modified, re-created, or newly created locally.
+              if (!hasLocal) continue;
+              final remoteDiverged = hasBaseline
+                  ? (currentRemote != null &&
+                      currentRemote != baseVal &&
+                      currentRemote != localVal)
+                  : (currentRemote != null && currentRemote != localVal);
+              if (remoteDiverged && !overwriteSyncedConflicts) {
+                throw LocalVaultException(
+                  LocalVaultErrorKind.migrationConflict,
+                  'Synced key "$key" changed in both local vault and system synced keystore',
+                );
+              }
+
+              try {
+                await writeVerified(key, localVal!, syncedOpts);
+                staleLocalToDrop.add(key);
+              } catch (syncedErr) {
+                // Verification failures from `writeVerified` must fail and roll
+                // back rather than silently downgrading to device-local.
+                if (syncedErr is LocalVaultException) rethrow;
+                // Mirror `SecureProp.write` semantics: only fall back to
+                // device-local storage when unentitled (-34018) OR a fresh
+                // post-failure read confirms the synced store still holds no
+                // value that would shadow the device-local fallback.
+                if (!_isMissingEntitlementError(syncedErr)) {
+                  final heldAfter = await sys.read(
+                    key: key,
+                    options: syncedOpts,
+                  );
+                  if (heldAfter != null) rethrow;
+                }
+                Loggers.store.warning(
+                  'Migrating "$key" to device-local fallback (synced unavailable)',
+                  syncedErr,
+                );
+                await writeVerified(key, localVal!, storageOpts);
+              }
+            }
           }
 
           // Delete local key files (`vault.id.age` / `vault.key`) inside the
@@ -1025,7 +1232,14 @@ abstract final class LocalVault {
             }
           }
         } catch (e) {
+          final failedRestores = <String>{};
           for (final rec in written.reversed) {
+            // If restoring the original `hivePwd` failed, keep its archived
+            // copy intact so the older database key is never lost.
+            if (rec.archiveOf case final orig?
+                when failedRestores.contains(orig)) {
+              continue;
+            }
             try {
               if (rec.prev == null) {
                 await sys.delete(key: rec.key, options: rec.opts);
@@ -1037,6 +1251,7 @@ abstract final class LocalVault {
                 );
               }
             } catch (re) {
+              failedRestores.add(rec.key);
               Loggers.store.warning('Rolling back keystore key "${rec.key}"', re);
             }
           }
@@ -1295,6 +1510,8 @@ abstract final class LocalVault {
   static void _clearMemory() {
     _entries.clear();
     _syncedKeys.clear();
+    _syncedBaseline.clear();
+    _syncedDirty.clear();
     _identity = null;
     _recipient = null;
   }
@@ -1615,12 +1832,13 @@ abstract final class LocalVault {
         }
         final deviceLocalKeys = List<String>.from(all.keys);
         final syncedKeys = <String>{};
+        final syncedBaseline = <String, String>{};
 
         // On Apple platforms, synced secrets (`bakPwd`, `syncIdentity.*`,
         // `lkcAccountKey.*`, `lkcTeamTrust.*`) live in `SecureStore.synced`
         // (iCloud Keychain) and take precedence over legacy device-local
-        // copies. Copy all synced entries best-effort without ever deleting
-        // them from iCloud Keychain (which belongs to other Apple devices too).
+        // copies. Copy all synced entries without deleting them from iCloud
+        // Keychain, recording their imported baseline for safe reconciliation.
         if (_syncedOptions case final syncedOpts?) {
           try {
             final syncedMap = Map<String, String>.from(
@@ -1630,6 +1848,7 @@ abstract final class LocalVault {
             for (final e in syncedMap.entries) {
               all[e.key] = e.value;
               syncedKeys.add(e.key);
+              syncedBaseline[e.key] = e.value;
             }
           } catch (e) {
             // On unsigned/unentitled Apple builds (-34018), iCloud Keychain is
@@ -1652,6 +1871,8 @@ abstract final class LocalVault {
         return _MigrationSnapshot(
           entries: all,
           syncedKeys: syncedKeys,
+          syncedBaseline: syncedBaseline,
+          syncedDirty: const {},
           deviceLocalKeysToDelete: deviceLocalKeys,
         );
       } catch (e) {
@@ -1666,6 +1887,8 @@ abstract final class LocalVault {
     return _MigrationSnapshot(
       entries: Map<String, String>.from(_entries),
       syncedKeys: Set<String>.from(_syncedKeys),
+      syncedBaseline: Map<String, String>.from(_syncedBaseline),
+      syncedDirty: Set<String>.from(_syncedDirty),
       deviceLocalKeysToDelete: const [],
     );
   }
@@ -1733,7 +1956,42 @@ abstract final class LocalVault {
           if (out.containsKey(item)) syncedKeys.add(item);
         }
       }
-      return _VaultPayload(entries: out, syncedKeys: syncedKeys);
+      final syncedBaseline = <String, String>{};
+      if (parsed['syncedBaseline'] case final rawBaseline?) {
+        if (rawBaseline is! Map) {
+          throw const FormatException(
+            'Vault "syncedBaseline" must be a JSON object',
+          );
+        }
+        for (final e in rawBaseline.entries) {
+          if (e.key is! String || e.value is! String) {
+            throw const FormatException(
+              'Vault "syncedBaseline" must map String to String',
+            );
+          }
+          syncedBaseline[e.key as String] = e.value as String;
+        }
+      }
+      final syncedDirty = <String>{};
+      if (parsed['syncedDirty'] case final rawDirty?) {
+        if (rawDirty is! List) {
+          throw const FormatException('Vault "syncedDirty" must be a JSON list');
+        }
+        for (final item in rawDirty) {
+          if (item is! String) {
+            throw const FormatException(
+              'Vault "syncedDirty" elements must be String',
+            );
+          }
+          syncedDirty.add(item);
+        }
+      }
+      return _VaultPayload(
+        entries: out,
+        syncedKeys: syncedKeys,
+        syncedBaseline: syncedBaseline,
+        syncedDirty: syncedDirty,
+      );
     } catch (e) {
       if (e is LocalVaultException) rethrow;
       throw LocalVaultException(
@@ -1749,15 +2007,24 @@ abstract final class LocalVault {
   static Map<String, Object> _encodeVaultPayload(
     Map<String, String> entries,
     Set<String> syncedKeys,
+    Map<String, String> syncedBaseline,
+    Set<String> syncedDirty,
   ) {
     final activeSynced = [
       for (final k in syncedKeys)
         if (entries.containsKey(k)) k,
     ]..sort();
+    final sortedBaseline = <String, String>{
+      for (final k in syncedBaseline.keys.toList()..sort())
+        k: syncedBaseline[k]!,
+    };
+    final sortedDirty = syncedDirty.toList()..sort();
     return {
       'v': _vaultSchemaVersion,
       'entries': entries,
       if (activeSynced.isNotEmpty) 'syncedKeys': activeSynced,
+      if (sortedBaseline.isNotEmpty) 'syncedBaseline': sortedBaseline,
+      if (sortedDirty.isNotEmpty) 'syncedDirty': sortedDirty,
     };
   }
 
@@ -1765,11 +2032,17 @@ abstract final class LocalVault {
     String encPath,
     Map<String, String> entries,
     Set<String> syncedKeys,
+    Map<String, String> syncedBaseline,
+    Set<String> syncedDirty,
     String identity,
     String recipient,
   ) async {
     final payload = Uint8List.fromList(
-      utf8.encode(jsonEncode(_encodeVaultPayload(entries, syncedKeys))),
+      utf8.encode(
+        jsonEncode(
+          _encodeVaultPayload(entries, syncedKeys, syncedBaseline, syncedDirty),
+        ),
+      ),
     );
     final Uint8List sealed;
     try {
@@ -1781,7 +2054,9 @@ abstract final class LocalVault {
     final readBack = await _readEncFile(File(encPath), identity);
     final expectedSynced = syncedKeys.where(entries.containsKey).toSet();
     if (!mapEquals(readBack.entries, entries) ||
-        !setEquals(readBack.syncedKeys, expectedSynced)) {
+        !setEquals(readBack.syncedKeys, expectedSynced) ||
+        !mapEquals(readBack.syncedBaseline, syncedBaseline) ||
+        !setEquals(readBack.syncedDirty, syncedDirty)) {
       throw const LocalVaultException(
         LocalVaultErrorKind.migrationFailed,
         'Failed to verify written vault.enc',
@@ -1792,6 +2067,8 @@ abstract final class LocalVault {
   static Future<void> _persistEncIfNeeded(
     Map<String, String> nextEntries,
     Set<String> nextSyncedKeys,
+    Map<String, String> nextSyncedBaseline,
+    Set<String> nextSyncedDirty,
   ) async {
     final m = status.value.mode;
     if (m != LocalVaultMode.passphrase && m != LocalVaultMode.keyfile) return;
@@ -1804,7 +2081,16 @@ abstract final class LocalVault {
       );
     }
     final payload = Uint8List.fromList(
-      utf8.encode(jsonEncode(_encodeVaultPayload(nextEntries, nextSyncedKeys))),
+      utf8.encode(
+        jsonEncode(
+          _encodeVaultPayload(
+            nextEntries,
+            nextSyncedKeys,
+            nextSyncedBaseline,
+            nextSyncedDirty,
+          ),
+        ),
+      ),
     );
     final Uint8List sealed;
     try {
@@ -2051,15 +2337,18 @@ abstract final class LocalVault {
     _ensureUnlocked();
     final next = Map<String, String>.from(_entries)..[key] = value;
     final nextSynced = Set<String>.from(_syncedKeys);
+    final nextDirty = Set<String>.from(_syncedDirty);
     if (_isSyncedOptions(options)) {
       nextSynced.add(key);
+      nextDirty.add(key);
     } else {
       nextSynced.remove(key);
     }
-    await _persistEncIfNeeded(next, nextSynced);
+    await _persistEncIfNeeded(next, nextSynced, _syncedBaseline, nextDirty);
     _entries[key] = value;
     if (_isSyncedOptions(options)) {
       _syncedKeys.add(key);
+      _syncedDirty.add(key);
     } else {
       _syncedKeys.remove(key);
     }
@@ -2095,9 +2384,16 @@ abstract final class LocalVault {
     }
     final next = Map<String, String>.from(_entries)..remove(key);
     final nextSynced = Set<String>.from(_syncedKeys)..remove(key);
-    await _persistEncIfNeeded(next, nextSynced);
+    final nextDirty = Set<String>.from(_syncedDirty);
+    if (_isSyncedOptions(options) || _syncedKeys.contains(key)) {
+      nextDirty.add(key);
+    }
+    await _persistEncIfNeeded(next, nextSynced, _syncedBaseline, nextDirty);
     _entries.remove(key);
     _syncedKeys.remove(key);
+    _syncedDirty
+      ..clear()
+      ..addAll(nextDirty);
   });
 
   static Future<Map<String, String>> _storageReadAll(
@@ -2120,9 +2416,11 @@ abstract final class LocalVault {
         final syncedScope = _isSyncedOptions(options);
         final next = Map<String, String>.from(_entries);
         final nextSynced = Set<String>.from(_syncedKeys);
+        final nextDirty = Set<String>.from(_syncedDirty);
         if (syncedScope) {
           for (final k in _syncedKeys) {
             next.remove(k);
+            nextDirty.add(k);
           }
           nextSynced.clear();
         } else {
@@ -2131,13 +2429,16 @@ abstract final class LocalVault {
           }
         }
         if (next.length == _entries.length) return;
-        await _persistEncIfNeeded(next, nextSynced);
+        await _persistEncIfNeeded(next, nextSynced, _syncedBaseline, nextDirty);
         _entries
           ..clear()
           ..addAll(next);
         _syncedKeys
           ..clear()
           ..addAll(nextSynced);
+        _syncedDirty
+          ..clear()
+          ..addAll(nextDirty);
       });
 
   static void _ensureUnlocked() {
@@ -2151,21 +2452,32 @@ abstract final class LocalVault {
 }
 
 final class _VaultPayload {
-  const _VaultPayload({required this.entries, required this.syncedKeys});
+  const _VaultPayload({
+    required this.entries,
+    required this.syncedKeys,
+    required this.syncedBaseline,
+    required this.syncedDirty,
+  });
 
   final Map<String, String> entries;
   final Set<String> syncedKeys;
+  final Map<String, String> syncedBaseline;
+  final Set<String> syncedDirty;
 }
 
 final class _MigrationSnapshot {
   const _MigrationSnapshot({
     required this.entries,
     required this.syncedKeys,
+    required this.syncedBaseline,
+    required this.syncedDirty,
     required this.deviceLocalKeysToDelete,
   });
 
   final Map<String, String> entries;
   final Set<String> syncedKeys;
+  final Map<String, String> syncedBaseline;
+  final Set<String> syncedDirty;
   final List<String> deviceLocalKeysToDelete;
 }
 

@@ -10,6 +10,7 @@ import 'package:webdav_client_plus/webdav_client_plus.dart' show WebdavException
 import 'package:fl_lib/src/core/lkc/client.dart';
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
+import 'package:fl_lib/src/core/store/local_vault.dart';
 import 'package:fl_lib/src/core/sync/base.dart';
 import 'package:fl_lib/src/core/sync/log/groups.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
@@ -87,14 +88,31 @@ Future<SyncReply> syncReply<T>(
   Uint8List? Function(T result)? bytes,
   Object? Function(T result)? json,
 }) async {
+  // Fence direct callers (e.g. SyncKeyring._file / _secrets) before running
+  // any remote/local side effect while Mode 1A is locked.
+  if (LocalVault.isLocked) {
+    return const SyncReply(
+      json: '',
+      error: 'Local passphrase vault is locked',
+      errorKind: 'refused',
+    );
+  }
   try {
     final result = await answer();
+    if (LocalVault.isLocked) {
+      return const SyncReply(
+        json: '',
+        error: 'Local passphrase vault is locked',
+        errorKind: 'refused',
+      );
+    }
     final value = json != null ? json(result) : (bytes != null ? null : result);
     return SyncReply(json: jsonEncode(value), bytes: bytes?.call(result));
   } catch (e, s) {
     final kind = switch (e) {
       SyncPasswordMissing() => 'passwordMissing',
       SyncRefused() || SyncLogFull() => 'refused',
+      LocalVaultException(kind: LocalVaultErrorKind.vaultLocked) => 'refused',
       LkcException(reason: 'signed_out') => 'signedOut',
       _ when isRemoteFailure(e) => 'remote',
       _ => 'host',
@@ -128,6 +146,17 @@ final class SyncHost {
   final void Function()? stamp;
 
   Future<SyncReply> call(String method, String args, Uint8List? bytes) {
+    // Fence any in-flight sync engine immediately once Mode 1A locks so it
+    // stops reading/applying records or pushing writes without blocking lock().
+    if (LocalVault.isLocked) {
+      return Future.value(
+        const SyncReply(
+          json: '',
+          error: 'Local passphrase vault is locked',
+          errorKind: 'refused',
+        ),
+      );
+    }
     final Object? a;
     try {
       a = args.isEmpty ? null : jsonDecode(args);

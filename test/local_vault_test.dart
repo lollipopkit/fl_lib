@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_lib/fl_lib.dart';
+import 'package:fl_lib/src/core/sync/log/host.dart' show syncReply;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform.dart';
@@ -922,5 +923,273 @@ void main() {
     expect(LocalVault.mode, LocalVaultMode.passphrase);
     expect(await SecureStore.storage.read(key: 'seed'), 'from-keystore');
     expect(await SecureStore.storage.read(key: 'in_flight'), 'kept');
+  });
+
+  test('orphaned vault.enc with unavailable/locked keystore recovers cleanly for both fresh and existing DB', () async {
+    // 1) Existing DB + orphaned vault.enc + locked keystore -> existingDbKeystoreUnavailable,
+    //    then unlocking keystore auto-recovers to useSystem and deletes orphan.
+    sysKeystore.available = true;
+    sysKeystore.locked = true;
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'A' * 43 + '=';
+    File('${dir.path}/${SqliteDb.fileName}').writeAsBytesSync([1, 2, 3, 4]);
+    final encFile = File('${dir.path}/${LocalVault.encFileName}')
+      ..writeAsStringSync('orphaned-enc');
+
+    expect(
+      await LocalVault.probe(dir.path),
+      LocalVaultProbe.existingDbKeystoreUnavailable,
+    );
+    expect(encFile.existsSync(), isTrue);
+
+    sysKeystore.locked = false;
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.useSystem);
+    expect(encFile.existsSync(), isFalse);
+
+    // 2) No DB + orphaned vault.enc + unavailable keystore -> cleans up orphan and enters ephemeral.
+    await LocalVault.resetForTest();
+    LocalVault.systemPlatformOverride = sysKeystore;
+    FlutterSecureStoragePlatform.instance = sysKeystore;
+    File('${dir.path}/${SqliteDb.fileName}').deleteSync();
+    encFile.writeAsStringSync('orphaned-fresh-enc');
+    sysKeystore.available = false;
+
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.freshNoKeystore);
+    expect(LocalVault.mode, LocalVaultMode.ephemeral);
+    expect(encFile.existsSync(), isFalse);
+  });
+
+  test('migrateToSystem archives previous system hivePwd before overwriting it (and rolls back archive on failure)', () async {
+    // Start with an archived DB whose old hivePwd still sits in system keystore.
+    sysKeystore.available = false;
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'old-archived-db-key';
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.freshNoKeystore);
+    await LocalVault.enableKeyfile();
+    await SecureStoreProps.hivePwd.write('new-active-db-key', limited: false);
+    await SecureStore.storage.write(key: 'fail_later', value: 'v');
+
+    sysKeystore.available = true;
+    sysKeystore.failWriteKey = 'fail_later';
+    await expectLater(
+      LocalVault.migrateToSystem(),
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.migrationFailed,
+        ),
+      ),
+    );
+    // Rollback restored old hivePwd and removed the archived copy.
+    expect(sysKeystore.data[SecureStoreProps.hivePwd.key], 'old-archived-db-key');
+    expect(
+      sysKeystore.data.keys.where((k) => k.startsWith('hivePwd_archived_')),
+      isEmpty,
+    );
+
+    sysKeystore.failWriteKey = null;
+    await LocalVault.migrateToSystem();
+    expect(LocalVault.mode, LocalVaultMode.system);
+    expect(sysKeystore.data[SecureStoreProps.hivePwd.key], 'new-active-db-key');
+    final archiveKeys = sysKeystore.data.keys
+        .where((k) => k.startsWith('hivePwd_archived_'))
+        .toList();
+    expect(archiveKeys, hasLength(1));
+    expect(sysKeystore.data[archiveKeys.first], 'old-archived-db-key');
+  });
+
+  test('Apple iCloud Keychain reconciliation preserves newer remote values, propagates local deletions, and detects two-way conflicts', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    sysKeystore.available = true;
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'A' * 43 + '=';
+    sysKeystore.syncedData[SecureStoreProps.bakPwd.key] = 'pwd-v1';
+    sysKeystore.syncedData['syncIdentity.keep'] = 'id-v1';
+    sysKeystore.syncedData['syncIdentity.del'] = 'del-v1';
+    sysKeystore.syncedData['syncIdentity.del_remote_edited'] = 'del2-v1';
+
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.useSystem);
+    await LocalVault.enablePassphrase('reconcile-pass-1');
+
+    // Simulate another Apple device updating `syncIdentity.keep` and
+    // `syncIdentity.del_remote_edited` in iCloud while this device uses 1A.
+    sysKeystore.syncedData['syncIdentity.keep'] = 'id-v2-from-other-device';
+    sysKeystore.syncedData['syncIdentity.del_remote_edited'] =
+        'del2-v2-from-other-device';
+
+    // Locally delete `syncIdentity.del` and `syncIdentity.del_remote_edited`,
+    // and edit `bakPwd` locally while another device ALSO edited `bakPwd`.
+    await SecureStore.synced.delete(key: 'syncIdentity.del');
+    await SecureStore.synced.delete(key: 'syncIdentity.del_remote_edited');
+    await SecureStoreProps.bakPwd.write('pwd-local-v2', limited: false);
+    sysKeystore.syncedData[SecureStoreProps.bakPwd.key] = 'pwd-remote-v2';
+
+    // Lock and unlock to ensure syncedBaseline & tombstones persist in vault.enc.
+    await LocalVault.lock();
+    await LocalVault.unlockWithPassphrase('reconcile-pass-1');
+
+    // Two-way edit on bakPwd must raise migrationConflict without clobbering iCloud.
+    await expectLater(
+      LocalVault.migrateToSystem(currentPassphrase: 'reconcile-pass-1'),
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.migrationConflict,
+        ),
+      ),
+    );
+    expect(LocalVault.mode, LocalVaultMode.passphrase);
+    expect(sysKeystore.syncedData[SecureStoreProps.bakPwd.key], 'pwd-remote-v2');
+    expect(sysKeystore.syncedData['syncIdentity.del'], 'del-v1');
+
+    // Resolve conflict by restoring remote bakPwd to baseline (or explicit overwrite).
+    sysKeystore.syncedData[SecureStoreProps.bakPwd.key] = 'pwd-v1';
+    await LocalVault.migrateToSystem(currentPassphrase: 'reconcile-pass-1');
+    expect(LocalVault.mode, LocalVaultMode.system);
+
+    // Locally edited bakPwd written back.
+    expect(sysKeystore.syncedData[SecureStoreProps.bakPwd.key], 'pwd-local-v2');
+    // Locally unchanged key preserved other device's newer value!
+    expect(
+      sysKeystore.syncedData['syncIdentity.keep'],
+      'id-v2-from-other-device',
+    );
+    // Locally deleted key whose remote still matched baseline was deleted!
+    expect(sysKeystore.syncedData.containsKey('syncIdentity.del'), isFalse);
+    // Locally deleted key updated by another device was NOT deleted!
+    expect(
+      sysKeystore.syncedData['syncIdentity.del_remote_edited'],
+      'del2-v2-from-other-device',
+    );
+  });
+
+  test('persistEphemeralToDisk copies sqliteCache tables, suppresses destination triggers during copy, and preserves destination-only sqlite_sequence', () async {
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.freshNoKeystore);
+    SqliteDb.openEphemeral();
+    await LocalVault.enableKeyfile(dir: dir.path);
+
+    final src = SqliteDb.instance;
+    src.execute('CREATE TABLE sqliteCache (k TEXT PRIMARY KEY, v TEXT);');
+    src.execute("INSERT INTO sqliteCache (k, v) VALUES ('a', '1');");
+    src.execute('CREATE TABLE totals (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);');
+    src.execute('CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);');
+    src.execute('INSERT INTO totals (id, n) VALUES (1, 1);');
+    src.execute("INSERT INTO items (name) VALUES ('first');");
+
+    await SqliteDb.persistEphemeralToDisk(
+      dir.path,
+      prepareSchema: (dst) async {
+        dst.execute('CREATE TABLE sqliteCache (k TEXT PRIMARY KEY, v TEXT);');
+        dst.execute('CREATE TABLE totals (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);');
+        dst.execute('CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);');
+        dst.execute(
+          'CREATE TRIGGER inc_total AFTER INSERT ON items BEGIN '
+          'UPDATE totals SET n = n + 1 WHERE id = 1; END;',
+        );
+        // Destination-only AUTOINCREMENT table with existing sequence history.
+        dst.execute('CREATE TABLE dest_only (id INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT);');
+        dst.execute("INSERT INTO dest_only (x) VALUES ('seed');");
+        dst.execute('DELETE FROM dest_only;');
+      },
+    );
+
+    final dst = SqliteDb.instance;
+    // 1) `sqliteCache` was NOT skipped by unescaped `LIKE 'sqlite_%'`.
+    expect(
+      dst.select("SELECT v FROM sqliteCache WHERE k = 'a';").first['v'],
+      '1',
+    );
+    // 2) Destination trigger did NOT double-increment totals during copy,
+    //    AND was restored so subsequent inserts trigger normally.
+    expect(dst.select('SELECT n FROM totals WHERE id = 1;').first['n'], 1);
+    dst.execute("INSERT INTO items (name) VALUES ('second');");
+    expect(dst.select('SELECT n FROM totals WHERE id = 1;').first['n'], 2);
+    // 3) Destination-only AUTOINCREMENT table kept its sequence (= 1 -> next ID 2).
+    dst.execute("INSERT INTO dest_only (x) VALUES ('after');");
+    expect(
+      dst.select("SELECT id FROM dest_only WHERE x = 'after';").first['id'],
+      2,
+    );
+  });
+
+  test('SyncHost fences calls immediately when LocalVault locks and LkcLogSync.syncAndCompact rejects asynchronously', () async {
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.freshNoKeystore);
+    await LocalVault.enablePassphrase('sync-fence-pass-1');
+    await LocalVault.lock();
+
+    final host = SyncHost();
+    final reply = await host.call('all', '', null);
+    expect(reply.errorKind, 'refused');
+    expect(reply.error, contains('locked'));
+
+    final sync = LkcLogSync(
+      client: LkcClient(
+        oidc: LkcOidc(clientId: 'test', redirectUrl: 'test://cb'),
+        baseUrl: Uri.parse('https://example.invalid'),
+      ),
+      app: 'testapp',
+      enabled: ValueNotifier(false),
+    );
+    // Calling syncAndCompact() while locked must NOT throw synchronously;
+    // it must return a Future that rejects with LocalVaultException.
+    final future = sync.syncAndCompact(force: true);
+    await expectLater(
+      future,
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.vaultLocked,
+        ),
+      ),
+    );
+
+    // Direct syncReply callers (e.g. SyncKeyring._file/_secrets) must be
+    // fenced BEFORE executing `answer()` when locked.
+    var sideEffectRan = false;
+    final directReply = await syncReply(() {
+      sideEffectRan = true;
+      return 'ok';
+    });
+    expect(sideEffectRan, isFalse);
+    expect(directReply.errorKind, 'refused');
+  });
+
+  test('synced key deleted then re-created with same value counts as dirty; device-local write of synced baseline key is not dropped', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    sysKeystore.available = true;
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'A' * 43 + '=';
+    sysKeystore.syncedData['syncIdentity.recreate'] = 'same-val';
+    sysKeystore.syncedData['syncIdentity.moved_local'] = 'old-synced';
+
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.useSystem);
+    await LocalVault.enablePassphrase('dirty-recreate-pass');
+
+    // Delete & re-create with identical value while remote deleted it.
+    await SecureStore.synced.delete(key: 'syncIdentity.recreate');
+    await SecureStore.synced.write(
+      key: 'syncIdentity.recreate',
+      value: 'same-val',
+    );
+    sysKeystore.syncedData.remove('syncIdentity.recreate');
+
+    // Overwrite another baseline synced key with device-local options.
+    await SecureStore.storage.write(
+      key: 'syncIdentity.moved_local',
+      value: 'local-override',
+    );
+
+    // Persist across lock/unlock cycle.
+    await LocalVault.lock();
+    await LocalVault.unlockWithPassphrase('dirty-recreate-pass');
+
+    await LocalVault.migrateToSystem(currentPassphrase: 'dirty-recreate-pass');
+    expect(LocalVault.mode, LocalVaultMode.system);
+    // Re-created synced key was written back instead of skipped as unchanged!
+    expect(sysKeystore.syncedData['syncIdentity.recreate'], 'same-val');
+    // Device-local override survived without being dropped by staleLocalToDrop!
+    expect(sysKeystore.data['syncIdentity.moved_local'], 'local-override');
+    expect(sysKeystore.syncedData.containsKey('syncIdentity.moved_local'), isFalse);
   });
 }
