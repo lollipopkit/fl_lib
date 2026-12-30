@@ -106,26 +106,47 @@ abstract final class AppUpdate {
     required String url,
     required int build,
     String? storeUrl,
+    @visibleForTesting Pfs? platform,
+    @visibleForTesting DateTime? now,
   }) async {
     // Both requests go out at once: the store lookup only says anything on
     // iOS, and must not add a round trip to the check on every other platform.
     // Bound the releases fetch with a timeout + CancelToken because [myDio]
     // configures no default timeout, so a stalled socket cannot wedge
     // `AppUpdateIface.checking`.
-    final cancel = CancelToken();
+    final releasesCancel = CancelToken();
+    final storeCancel = CancelToken();
     final releasesReq = myDio
         .get(
           url,
           options: Options(responseType: ResponseType.plain),
-          cancelToken: cancel,
+          cancelToken: releasesCancel,
         )
         .timeout(const Duration(seconds: 15));
-    final storeReq = _fetchAppStoreBuild(storeUrl);
+    final storeReq = _fetchAppStoreBuild(
+      storeUrl,
+      platform: platform,
+      now: now,
+      cancelToken: storeCancel,
+    );
     final Response<dynamic> resp;
     try {
       resp = await releasesReq;
+      final status = resp.statusCode;
+      if (status == null || status < 200 || status >= 300) {
+        throw DioException.badResponse(
+          statusCode: status ?? 0,
+          requestOptions: resp.requestOptions,
+          response: resp,
+        );
+      }
     } catch (_) {
-      cancel.cancel('GitHub releases fetch abandoned');
+      if (!releasesCancel.isCancelled) {
+        releasesCancel.cancel('GitHub releases fetch abandoned');
+      }
+      if (!storeCancel.isCancelled) {
+        storeCancel.cancel('App Store lookup abandoned');
+      }
       rethrow;
     }
     fromGitHubReleasesStr(
@@ -133,16 +154,54 @@ abstract final class AppUpdate {
       build: build,
       storeUrl: storeUrl,
       storeBuild: await storeReq,
+      platform: platform,
     );
   }
 
+  static final _appStoreIdSegmentReg = RegExp(r'^id(\d+)$');
+  static final _digitsReg = RegExp(r'^\d+$');
+  static const _appStoreSchemes = {'https', 'http', 'itms-apps', 'itms-appss'};
+
   /// The iTunes lookup URL for an App Store page [storeUrl], or null when it
-  /// carries no app id.
-  static String? appStoreLookupUrl(String? storeUrl) {
+  /// is not an Apple Store URL carrying a numeric app id.
+  ///
+  /// Appends a millisecond timestamp (`t`) so edge caches do not serve a
+  /// response cached before a new release — the lookup endpoint ignores
+  /// `Cache-Control: no-cache`. Pass [now] for deterministic output.
+  static String? appStoreLookupUrl(String? storeUrl, {DateTime? now}) {
     if (storeUrl == null) return null;
-    final id = RegExp(r'/id(\d+)').firstMatch(storeUrl)?.group(1);
+    final uri = Uri.tryParse(storeUrl.trim());
+    if (uri == null || !_appStoreSchemes.contains(uri.scheme.toLowerCase())) {
+      return null;
+    }
+    final host = uri.host.toLowerCase();
+    final isAppleStoreHost = host == 'apps.apple.com' ||
+        host.endsWith('.apps.apple.com') ||
+        host == 'itunes.apple.com' ||
+        host.endsWith('.itunes.apple.com');
+    if (!isAppleStoreHost) return null;
+
+    String? id;
+    try {
+      for (final seg in uri.pathSegments.reversed) {
+        final match = _appStoreIdSegmentReg.firstMatch(seg);
+        if (match != null) {
+          id = match.group(1);
+          break;
+        }
+      }
+      if (id == null) {
+        final queryId = uri.queryParameters['id'];
+        if (queryId != null && _digitsReg.hasMatch(queryId)) {
+          id = queryId;
+        }
+      }
+    } on FormatException {
+      return null;
+    }
     if (id == null) return null;
-    return 'https://itunes.apple.com/lookup?id=$id';
+    final ts = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    return 'https://itunes.apple.com/lookup?id=$id&t=$ts';
   }
 
   /// The build number in an iTunes lookup response, or null when the response
@@ -168,15 +227,20 @@ abstract final class AppUpdate {
   /// Only asked on iOS: everywhere else the release assets say what is
   /// installable, and macOS only reaches the store URL when a release carries
   /// no dmg at all.
-  static Future<int?> _fetchAppStoreBuild(String? storeUrl) async {
-    if (Pfs.type != Pfs.ios) return null;
-    final url = appStoreLookupUrl(storeUrl);
+  static Future<int?> _fetchAppStoreBuild(
+    String? storeUrl, {
+    Pfs? platform,
+    DateTime? now,
+    CancelToken? cancelToken,
+  }) async {
+    if ((platform ?? Pfs.type) != Pfs.ios) return null;
+    final url = appStoreLookupUrl(storeUrl, now: now);
     if (url == null) return null;
     // [myDio] sets no timeout and treats every status as success, so this has
     // to bound itself: a store that does not answer must delay the update
     // check by seconds, not hold it open. Timing out reads as "unknown",
-    // which trusts the tag.
-    final cancel = CancelToken();
+    // which silences iOS reporting rather than trusting an unreviewed tag.
+    final cancel = cancelToken ?? CancelToken();
     try {
       final resp = await myDio
           .get(
@@ -185,12 +249,19 @@ abstract final class AppUpdate {
             cancelToken: cancel,
           )
           .timeout(const Duration(seconds: 5));
+      final status = resp.statusCode;
+      if (status == null || status < 200 || status >= 300) {
+        _logger.warning('App Store lookup returned HTTP $status');
+        return null;
+      }
       return parseAppStoreBuild(resp.data.toString());
     } catch (e) {
       // [Future.timeout] only stops the waiting. Without this the request
       // itself stays open, holding a socket for a result nobody reads.
-      cancel.cancel('App Store lookup abandoned');
-      _logger.warning('App Store lookup failed', e);
+      if (!cancel.isCancelled) {
+        cancel.cancel('App Store lookup abandoned');
+        _logger.warning('App Store lookup failed', e);
+      }
       return null;
     }
   }
