@@ -1040,9 +1040,11 @@ abstract final class LocalVault {
         Future<void> writeVerified(
           String key,
           String value,
-          Map<String, String> opts,
-        ) async {
+          Map<String, String> opts, {
+          void Function(String? prev)? validatePrev,
+        }) async {
           final prev = await sys.read(key: key, options: opts);
+          validatePrev?.call(prev);
           // Never destroy an older `hivePwd` already sitting in the system
           // keystore (e.g. for a database previously archived via
           // `archiveAndReset`): archive it under a distinct verified key first.
@@ -1178,12 +1180,11 @@ abstract final class LocalVault {
 
               // Case C & D: Modified, re-created, or newly created locally.
               if (!hasLocal) continue;
-              final remoteDiverged = hasBaseline
-                  ? (currentRemote != null &&
-                      currentRemote != baseVal &&
-                      currentRemote != localVal)
-                  : (currentRemote != null && currentRemote != localVal);
-              if (remoteDiverged && !overwriteSyncedConflicts) {
+              bool isRemoteDiverged(String? remote) => hasBaseline
+                  ? (remote != null && remote != baseVal && remote != localVal)
+                  : (remote != null && remote != localVal);
+              if (isRemoteDiverged(currentRemote) &&
+                  !overwriteSyncedConflicts) {
                 throw LocalVaultException(
                   LocalVaultErrorKind.migrationConflict,
                   'Synced key "$key" changed in both local vault and system synced keystore',
@@ -1191,7 +1192,25 @@ abstract final class LocalVault {
               }
 
               try {
-                await writeVerified(key, localVal!, syncedOpts);
+                // Keystore APIs lack atomic compare-and-swap; re-verify `prev`
+                // inside `writeVerified` immediately before `sys.write` so any
+                // remote update arriving after the initial read raises
+                // `migrationConflict` instead of being silently overwritten.
+                await writeVerified(
+                  key,
+                  localVal!,
+                  syncedOpts,
+                  validatePrev: overwriteSyncedConflicts
+                      ? null
+                      : (prev) {
+                          if (isRemoteDiverged(prev)) {
+                            throw LocalVaultException(
+                              LocalVaultErrorKind.migrationConflict,
+                              'Synced key "$key" changed in system synced keystore during migration',
+                            );
+                          }
+                        },
+                );
                 staleLocalToDrop.add(key);
               } catch (syncedErr) {
                 // Verification failures from `writeVerified` must fail and roll

@@ -21,6 +21,7 @@ class _ConfigurableKeystorePlatform extends TestFlutterSecureStoragePlatform {
   Object? syncedReadError;
   Object? syncedWriteError;
   Completer<void>? readAllGate;
+  void Function(String key)? onSyncedRead;
 
   /// Separate synced namespace (simulating Apple iCloud Keychain) keyed by
   /// `options['synchronizable'] == 'true'`.
@@ -56,7 +57,9 @@ class _ConfigurableKeystorePlatform extends TestFlutterSecureStoragePlatform {
     _check();
     if (_isSynced(options)) {
       if (syncedReadError case final err?) throw err;
-      return syncedData[key];
+      final v = syncedData[key];
+      onSyncedRead?.call(key);
+      return v;
     }
     final v = await super.read(key: key, options: options);
     if (emptyStringReadsAsNull && v == '') return null;
@@ -1191,5 +1194,43 @@ void main() {
     // Device-local override survived without being dropped by staleLocalToDrop!
     expect(sysKeystore.data['syncIdentity.moved_local'], 'local-override');
     expect(sysKeystore.syncedData.containsKey('syncIdentity.moved_local'), isFalse);
+  });
+
+  test('migrateToSystem detects remote synced update arriving between initial read and writeVerified', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    sysKeystore.available = true;
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'A' * 43 + '=';
+    sysKeystore.syncedData[SecureStoreProps.bakPwd.key] = 'base-v1';
+
+    expect(await LocalVault.probe(dir.path), LocalVaultProbe.useSystem);
+    await LocalVault.enablePassphrase('toctou-pass-1');
+    await SecureStoreProps.bakPwd.write('local-v2', limited: false);
+
+    // After the initial conflict-check read returns 'base-v1', simulate
+    // another Apple device updating iCloud Keychain to 'remote-v2' before
+    // `writeVerified` performs its pre-write `prev` read.
+    var bakReads = 0;
+    sysKeystore.onSyncedRead = (k) {
+      if (k == SecureStoreProps.bakPwd.key) {
+        bakReads++;
+        if (bakReads == 1) {
+          sysKeystore.syncedData[SecureStoreProps.bakPwd.key] = 'remote-v2';
+        }
+      }
+    };
+
+    await expectLater(
+      LocalVault.migrateToSystem(currentPassphrase: 'toctou-pass-1'),
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.migrationConflict,
+        ),
+      ),
+    );
+    expect(LocalVault.mode, LocalVaultMode.passphrase);
+    expect(sysKeystore.syncedData[SecureStoreProps.bakPwd.key], 'remote-v2');
   });
 }

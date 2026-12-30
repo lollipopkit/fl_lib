@@ -68,6 +68,98 @@ final class LkcLogSync {
   bool get _wanted => client.signedIn && client.user.value != null && enabled.value;
 
   final _host = SyncHost();
+  final _pendingForgets = <String>{};
+  var _pendingGroupReset = false;
+  Future<void>? _groupResetInFlight;
+
+  Future<void> _forgetAccount(String id) async {
+    if (LocalVault.isLocked) {
+      _pendingForgets.add(id);
+      return;
+    }
+    try {
+      await SyncKeyring.forget(id);
+      _pendingForgets.remove(id);
+    } catch (e, s) {
+      if (LocalVault.isLocked) {
+        _pendingForgets.add(id);
+      } else {
+        Loggers.app.warning('LK Cloud log sync: forget account "$id"', e, s);
+      }
+    }
+  }
+
+  Future<void> _flushPendingForgets({String? activeUserId}) async {
+    if (LocalVault.isLocked || _pendingForgets.isEmpty) return;
+    for (final id in _pendingForgets.toList()) {
+      if (id == activeUserId) {
+        _pendingForgets.remove(id);
+        continue;
+      }
+      await _forgetAccount(id);
+    }
+  }
+
+  Future<void> _applyGroupReset({bool resync = true}) async {
+    if (_resetting || !SqliteDb.isOpen) return;
+    if (LocalVault.isLocked) {
+      _pendingGroupReset = true;
+      return;
+    }
+    if (_groupResetInFlight case final active?) {
+      await active;
+      if (!_pendingGroupReset) return;
+    }
+    final done = Completer<void>();
+    _groupResetInFlight = done.future;
+    var shouldResync = false;
+    try {
+      final opening = _opening;
+      if (opening == null) {
+        try {
+          await SyncLogEngine.forget(host: _host.call);
+          _pendingGroupReset = false;
+          shouldResync = resync && _wanted;
+        } catch (e, s) {
+          if (LocalVault.isLocked) {
+            _pendingGroupReset = true;
+          } else {
+            Loggers.app.warning('LK Cloud log sync: group reset', e, s);
+          }
+        }
+        return;
+      }
+      try {
+        final s = await opening;
+        await s.reset();
+        _pendingGroupReset = false;
+        shouldResync = resync;
+      } catch (_) {
+        if (LocalVault.isLocked) {
+          _pendingGroupReset = true;
+          return;
+        }
+        try {
+          await SyncLogEngine.forget(host: _host.call);
+          _opening = null;
+          _pendingGroupReset = false;
+          shouldResync = resync && _wanted;
+        } catch (e2, s2) {
+          if (LocalVault.isLocked) {
+            _pendingGroupReset = true;
+          } else {
+            Loggers.app.warning('LK Cloud log sync: group reset fallback', e2, s2);
+          }
+        }
+      }
+    } finally {
+      if (identical(_groupResetInFlight, done.future)) {
+        _groupResetInFlight = null;
+      }
+      done.complete();
+    }
+    if (shouldResync && !LocalVault.isLocked) await sync();
+  }
 
   void init() {
     SyncRecorder.onLocal.add(() {
@@ -77,15 +169,7 @@ final class LkcLogSync {
     });
     // A category carried or not: the log is read again from its start, and
     // everything here sent, so neither side misses what was left out.
-    SyncGroups.changes.addListener(() {
-      if (_resetting || !SqliteDb.isOpen) return;
-      final opening = _opening;
-      if (opening == null) {
-        unawaited(SyncLogEngine.forget(host: _host.call));
-        return;
-      }
-      unawaited(opening.then((s) => s.reset()).then((_) => sync(), onError: (Object _) => SyncLogEngine.forget(host: _host.call)));
-    });
+    SyncGroups.changes.addListener(() => unawaited(_applyGroupReset()));
     // Signed out, or in as someone else: the next run opens anew, and what
     // this device knew of the account before goes.
     // Read again (a refresh) as the same account: nothing changed.
@@ -95,10 +179,21 @@ final class LkcLogSync {
       if (now == user) return;
       final prevUser = user;
       user = now;
+      if (now != null) _pendingForgets.remove(now);
       final was = _account ?? prevUser;
-      if (was != null && was != now) unawaited(SyncKeyring.forget(was));
+      if (was != null && was != now) unawaited(_forgetAccount(was));
       reset();
       unawaited(sync());
+    });
+    // Replay deferred account cleanups and group resets once Mode 1A unlocks.
+    LocalVault.status.addListener(() {
+      if (_resetting || LocalVault.isLocked) return;
+      if (_pendingForgets.isNotEmpty) {
+        unawaited(_flushPendingForgets(activeUserId: client.user.value?.id));
+      }
+      if (_pendingGroupReset) {
+        unawaited(_applyGroupReset());
+      }
     });
     // Not only on the event stream connecting: a device whose network keeps
     // it from listening still sends what was edited while sync was off.
@@ -152,6 +247,13 @@ final class LkcLogSync {
     if (!isStillOwned() || LocalVault.isLocked) return;
     bool isStillCurrent() => isStillOwned() && !LocalVault.isLocked;
     final future = () async {
+      await _flushPendingForgets(activeUserId: client.user.value?.id);
+      if (_groupResetInFlight case final active?) await active;
+      if (_pendingGroupReset) {
+        await _applyGroupReset(resync: false);
+        if (_pendingGroupReset) return;
+      }
+      if (!isStillCurrent()) return;
       final SyncLogEngine engine;
       final opening = _opening ??= _open();
       try {
@@ -265,6 +367,7 @@ final class LkcLogSync {
       if (id != null) SyncKeyring.release(id);
       if (SqliteDb.isOpen) {
         await syncCall(() => SyncLogEngine.forget(host: _host.call));
+        _pendingGroupReset = false;
       }
     } finally {
       _resetting = false;
@@ -303,6 +406,7 @@ final class LkcLogSync {
       await SyncKeyring.wipe(user.id);
       if (SqliteDb.isOpen) {
         await syncCall(() => SyncLogEngine.forget(host: _host.call));
+        _pendingGroupReset = false;
       }
     } finally {
       _resetting = false;
