@@ -79,6 +79,7 @@ export 'src/core/utils/window_state.dart';
 // --- Storage ---
 // Data persistence with secure storage, preferences, and database interfaces
 export 'src/core/store/iface.dart';
+export 'src/core/store/linux_vault.dart';
 export 'src/core/store/secure.dart';
 
 // --- Synchronization ---
