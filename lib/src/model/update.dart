@@ -138,11 +138,16 @@ abstract final class AppUpdate {
 
   /// The iTunes lookup URL for an App Store page [storeUrl], or null when it
   /// carries no app id.
+  ///
+  /// The timestamp keeps an edge node from serving a response cached before
+  /// the release being looked for. Only the query reaches past it:
+  /// `Cache-Control: no-cache` is ignored by the lookup API.
   static String? appStoreLookupUrl(String? storeUrl) {
     if (storeUrl == null) return null;
     final id = RegExp(r'/id(\d+)').firstMatch(storeUrl)?.group(1);
     if (id == null) return null;
-    return 'https://itunes.apple.com/lookup?id=$id';
+    return 'https://itunes.apple.com/lookup?id=$id'
+        '&t=${DateTime.now().millisecondsSinceEpoch}';
   }
 
   /// The build number in an iTunes lookup response, or null when the response

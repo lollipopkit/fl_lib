@@ -869,15 +869,18 @@ void main() {
 
   group('app store lookup', () {
     test('lookup url is derived from the store page url', () {
+      final lookup = RegExp(
+        r'^https://itunes\.apple\.com/lookup\?id=1586449703&t=\d+$',
+      );
       expect(
         AppUpdate.appStoreLookupUrl('https://apps.apple.com/app/id1586449703'),
-        'https://itunes.apple.com/lookup?id=1586449703',
+        matches(lookup),
       );
       expect(
         AppUpdate.appStoreLookupUrl(
           'https://apps.apple.com/us/app/serverbox/id1586449703?mt=8',
         ),
-        'https://itunes.apple.com/lookup?id=1586449703',
+        matches(lookup),
       );
       expect(AppUpdate.appStoreLookupUrl(null), isNull);
       expect(AppUpdate.appStoreLookupUrl('https://example.com/app'), isNull);
