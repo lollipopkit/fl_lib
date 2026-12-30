@@ -214,6 +214,7 @@ abstract final class SqliteDb {
 
   static Database? _db;
   static Future<Database>? _opening;
+  static bool _ephemeral = false;
 
   /// The open database.
   ///
@@ -228,6 +229,13 @@ abstract final class SqliteDb {
 
   static bool get isOpen => _db != null;
 
+  /// Whether an [open] or [persistEphemeralToDisk] call is currently in flight.
+  static bool get isOpening => _opening != null;
+
+  /// Whether the open database is an in-memory ephemeral session (e.g., a
+  /// fresh launch without an available OS keystore).
+  static bool get isEphemeral => _db != null && _ephemeral;
+
   /// Full path of the file, or `null` before it is opened.
   static String? get path => _path;
   static String? _path;
@@ -238,6 +246,13 @@ abstract final class SqliteDb {
   /// once through `Future.wait`, and two of them racing to key the same file
   /// would make it a coin flip which connection the app ends up holding.
   static Future<Database> open(String dir) {
+    if (_ephemeral || LocalVault.isEphemeral) {
+      return Future.error(
+        StateError(
+          'Cannot open a persistent database while ephemeral mode is active; call openEphemeral, persistEphemeralToDisk, or close first',
+        ),
+      );
+    }
     final db = _db;
     if (db != null) return Future.value(db);
     return _opening ??= _open(dir).whenComplete(() => _opening = null);
@@ -278,23 +293,28 @@ abstract final class SqliteDb {
     // Never a reason to set it aside.
     var delay = const Duration(milliseconds: 50);
     late Database db;
-    for (var attempt = 1; ; attempt++) {
-      try {
-        db = _openKeyed(path, key);
-        break;
-      } on SqliteException catch (e) {
-        final transient =
-            e.resultCode == SqlError.SQLITE_IOERR ||
-            e.resultCode == SqlError.SQLITE_BUSY;
-        if (!transient || attempt >= _openAttempts) rethrow;
-        Loggers.store.warning('Opening the database, attempt $attempt', e);
-        await Future<void>.delayed(delay);
-        delay *= 2;
+    try {
+      for (var attempt = 1; ; attempt++) {
+        try {
+          db = _openKeyed(path, key);
+          break;
+        } on SqliteException catch (e) {
+          final transient =
+              e.resultCode == SqlError.SQLITE_IOERR ||
+              e.resultCode == SqlError.SQLITE_BUSY;
+          if (!transient || attempt >= _openAttempts) rethrow;
+          Loggers.store.warning('Opening the database, attempt $attempt', e);
+          await Future<void>.delayed(delay);
+          delay *= 2;
+        }
       }
+    } finally {
+      key.fillRange(0, key.length, 0);
     }
 
     _db = db;
     _path = path;
+    _ephemeral = false;
     await _StoreSecret.removeLegacy();
     return db;
   }
@@ -372,7 +392,7 @@ CREATE TABLE IF NOT EXISTS kv (
     // be read into the empty database the next `open` creates.
     final moved = <String>[];
     try {
-      for (final suffix in const ['', '-wal', '-shm']) {
+      for (final suffix in const ['', '-wal', '-shm', '-journal']) {
         final file = File('$path$suffix');
         if (!file.existsSync()) continue;
         file.renameSync('$aside$suffix');
@@ -385,6 +405,359 @@ CREATE TABLE IF NOT EXISTS kv (
       rethrow;
     }
     return aside;
+  }
+
+  /// Opens an in-memory database for a fresh launch when the system keystore
+  /// is unavailable, before the user picks a persistent vault backend.
+  ///
+  /// Enables `PRAGMA foreign_keys = ON` so table invariants match the on-disk
+  /// database until [persistEphemeralToDisk] promotes it.
+  static Database openEphemeral() {
+    if (_db != null || _opening != null) {
+      throw StateError('SqliteDb is already open or opening');
+    }
+    final db = sqlite3.openInMemory();
+    db.execute('PRAGMA foreign_keys = ON;');
+    db.execute('''
+CREATE TABLE IF NOT EXISTS kv (
+  store      TEXT    NOT NULL,
+  key        TEXT    NOT NULL,
+  value      TEXT    NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (store, key)
+) WITHOUT ROWID;
+''');
+    _db = db;
+    _path = null;
+    _ephemeral = true;
+    return db;
+  }
+
+  /// Promotes an open ephemeral in-memory database into an encrypted on-disk
+  /// `store.db` in [dir] without restarting the app.
+  ///
+  /// Call only after a persistent [SecureStore] backend (1A passphrase, 1B
+  /// keyfile, or system keyring) is active and unlocked. [prepareSchema]
+  /// creates app-specific tables (e.g., Drift DDL) on the staged encrypted
+  /// database before rows are copied across inside a single transaction; the
+  /// staged file is checkpointed and atomically renamed to `store.db` before
+  /// the final connection is opened and swapped in.
+  static Future<Database> persistEphemeralToDisk(
+    String dir, {
+    Future<void> Function(Database db)? prepareSchema,
+  }) {
+    if (LocalVault.isEphemeral || LocalVault.isLocked) {
+      return Future.error(
+        StateError(
+          'Cannot persist ephemeral database while vault is ephemeral or locked',
+        ),
+      );
+    }
+    if (_db == null || !_ephemeral) {
+      return Future.error(StateError('SqliteDb is not in an ephemeral session'));
+    }
+    if (_opening != null) {
+      return Future.error(
+        StateError('SqliteDb is currently opening or promoting'),
+      );
+    }
+    final future = _persistEphemeralToDisk(dir, prepareSchema: prepareSchema);
+    _opening = future.whenComplete(() => _opening = null);
+    return _opening!;
+  }
+
+  static Future<Database> _persistEphemeralToDisk(
+    String dir, {
+    Future<void> Function(Database db)? prepareSchema,
+  }) async {
+    final oldDb = _db;
+    if (oldDb == null || !_ephemeral) {
+      throw StateError('SqliteDb is not in an ephemeral session');
+    }
+
+    Directory(dir).createSync(recursive: true);
+    final path = dir.joinPath(fileName);
+    final targetType = FileSystemEntity.typeSync(path, followLinks: false);
+    if (targetType == FileSystemEntityType.link ||
+        (targetType != FileSystemEntityType.notFound &&
+            targetType != FileSystemEntityType.file)) {
+      throw StateError('Refusing non-regular database target at $path ($targetType)');
+    }
+    if (targetType == FileSystemEntityType.file && File(path).lengthSync() > 0) {
+      throw StateError('Refusing to overwrite existing database at $path');
+    }
+
+    final key = await _StoreSecret.read(generate: true);
+    if (key == null) {
+      throw StateError('Failed to obtain store encryption key');
+    }
+
+    final nonce = Random.secure().nextInt(1 << 30);
+    final stagePath =
+        '$path.promoting-${DateTime.now().millisecondsSinceEpoch}-$nonce';
+    Database? stageDb;
+    Database? newDb;
+    var renamedTarget = false;
+
+    void deleteWithSidecars(String base) {
+      for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+        final f = File('$base$suffix');
+        if (FileSystemEntity.typeSync(f.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+    }
+
+    try {
+      stageDb = _openKeyed(stagePath, key);
+      if (prepareSchema != null) {
+        await prepareSchema(stageDb);
+      }
+
+      // Copy user_version if set on the in-memory database.
+      final verRows = oldDb.select('PRAGMA user_version;');
+      if (verRows.isNotEmpty) {
+        final uv = verRows.first.values.first;
+        if (uv is int && uv > 0) {
+          stageDb.execute('PRAGMA user_version = $uv;');
+        }
+      }
+
+      final tables = oldDb
+          .select(
+            r"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\';",
+          )
+          .map((r) => r['name'] as String)
+          .toList();
+      final destTables = stageDb
+          .select(
+            r"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\';",
+          )
+          .map((r) => r['name'] as String)
+          .toSet();
+
+      // Reject if any populated source table is missing from target schema.
+      for (final table in tables) {
+        if (destTables.contains(table)) continue;
+        if (table.contains('\x00')) {
+          throw StateError('Invalid table identifier containing NUL byte');
+        }
+        final escaped = '"${table.replaceAll('"', '""')}"';
+        final count =
+            oldDb.select('SELECT count(*) AS c FROM $escaped;').first['c'] as int;
+        if (count > 0) {
+          throw StateError(
+            'Populated table "$table" ($count rows) is missing from destination schema',
+          );
+        }
+      }
+
+      final hasSrcSeq = oldDb
+          .select(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence';",
+          )
+          .isNotEmpty;
+      final hasDstSeq = stageDb
+          .select(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence';",
+          )
+          .isNotEmpty;
+
+      stageDb.execute('PRAGMA foreign_keys = OFF;');
+      var inTx = false;
+      try {
+        stageDb.execute('BEGIN IMMEDIATE;');
+        inTx = true;
+        // Temporarily drop destination triggers so bulk snapshot copy does not
+        // re-run side-effecting AFTER/BEFORE triggers; restore before COMMIT.
+        final dstTriggers = stageDb
+            .select(
+              "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL;",
+            )
+            .map((r) => (name: r['name'] as String, sql: r['sql'] as String))
+            .toList();
+        for (final trig in dstTriggers) {
+          if (trig.name.contains('\x00')) {
+            throw StateError('Invalid trigger identifier containing NUL byte');
+          }
+          final escapedTrig = '"${trig.name.replaceAll('"', '""')}"';
+          stageDb.execute('DROP TRIGGER IF EXISTS $escapedTrig;');
+        }
+        final copiedTables = <String>{};
+        for (final table in tables) {
+          if (!destTables.contains(table)) continue;
+          copiedTables.add(table);
+          if (table.contains('\x00')) {
+            throw StateError('Invalid table identifier containing NUL byte');
+          }
+          final escaped = '"${table.replaceAll('"', '""')}"';
+          // Clear before skipping empty tables so seeded defaults are not
+          // resurrected if the user emptied the table during the session.
+          stageDb.execute('DELETE FROM $escaped;');
+          // Discover regular writable columns (`hidden = 0`) on both source
+          // and destination: reject if destination would silently discard any
+          // ordinary source column, and copy only the intersection so
+          // generated columns are excluded and destination-only columns keep
+          // their schema DEFAULT values.
+          final srcCols = oldDb
+              .select(
+                'SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0 ORDER BY cid;',
+                [table],
+              )
+              .map((r) => r['name'] as String)
+              .toList();
+          final dstCols = stageDb
+              .select(
+                'SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0 ORDER BY cid;',
+                [table],
+              )
+              .map((r) => r['name'] as String)
+              .toList();
+          final dstColSet = dstCols.toSet();
+          for (final c in srcCols) {
+            if (!dstColSet.contains(c)) {
+              throw StateError(
+                'Source column "$c" of table "$table" is missing from destination schema',
+              );
+            }
+          }
+          final srcColSet = srcCols.toSet();
+          final copyCols = [
+            for (final c in dstCols)
+              if (srcColSet.contains(c)) c,
+          ];
+          if (copyCols.isEmpty) continue;
+          for (final c in copyCols) {
+            if (c.contains('\x00')) {
+              throw StateError('Invalid column identifier containing NUL byte');
+            }
+          }
+          final colList = copyCols
+              .map((c) => '"${c.replaceAll('"', '""')}"')
+              .join(', ');
+          final rows = oldDb.select('SELECT $colList FROM $escaped;');
+          if (rows.isEmpty) continue;
+          final placeholders = List.filled(copyCols.length, '?').join(', ');
+          final stmt = stageDb.prepare(
+            'INSERT INTO $escaped ($colList) VALUES ($placeholders);',
+          );
+          try {
+            for (final row in rows) {
+              stmt.execute(row.values);
+            }
+          } finally {
+            stmt.close();
+          }
+        }
+        if (hasDstSeq && copiedTables.isNotEmpty) {
+          // Only update sqlite_sequence rows for tables copied from source so
+          // destination-only AUTOINCREMENT tables keep their sequence history.
+          final srcSeqMap = <String, Object?>{};
+          if (hasSrcSeq) {
+            for (final row in oldDb.select('SELECT name, seq FROM sqlite_sequence;')) {
+              srcSeqMap[row['name'] as String] = row['seq'];
+            }
+          }
+          final delStmt = stageDb.prepare(
+            'DELETE FROM sqlite_sequence WHERE name = ?;',
+          );
+          final insStmt = stageDb.prepare(
+            'INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?);',
+          );
+          try {
+            for (final table in copiedTables) {
+              delStmt.execute([table]);
+              if (srcSeqMap.containsKey(table)) {
+                insStmt.execute([table, srcSeqMap[table]]);
+              }
+            }
+          } finally {
+            delStmt.close();
+            insStmt.close();
+          }
+        }
+        for (final trig in dstTriggers) {
+          stageDb.execute(trig.sql);
+        }
+        stageDb.execute('COMMIT;');
+        inTx = false;
+      } catch (_) {
+        if (inTx) {
+          try {
+            stageDb.execute('ROLLBACK;');
+          } catch (_) {}
+        }
+        rethrow;
+      } finally {
+        stageDb.execute('PRAGMA foreign_keys = ON;');
+      }
+
+      final fkViolations = stageDb.select('PRAGMA foreign_key_check;');
+      if (fkViolations.isNotEmpty) {
+        throw StateError(
+          'Foreign key violations after persisting ephemeral database: $fkViolations',
+        );
+      }
+
+      // Fold WAL into the main staged file so atomic rename delivers one
+      // self-contained encrypted database file.
+      stageDb.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+      stageDb.close();
+      stageDb = null;
+      for (final suffix in const ['-wal', '-shm', '-journal']) {
+        final f = File('$stagePath$suffix');
+        if (FileSystemEntity.typeSync(f.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+
+      // Re-verify target before atomic swap and clean any stale sidecars next
+      // to a 0-byte placeholder.
+      final recheckType = FileSystemEntity.typeSync(path, followLinks: false);
+      if (recheckType == FileSystemEntityType.link ||
+          (recheckType == FileSystemEntityType.file &&
+              File(path).lengthSync() > 0)) {
+        throw StateError('Target database appeared concurrently at $path');
+      }
+      for (final suffix in const ['-wal', '-shm', '-journal']) {
+        final f = File('$path$suffix');
+        if (FileSystemEntity.typeSync(f.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+
+      File(stagePath).renameSync(path);
+      renamedTarget = true;
+
+      // Re-open the committed file with the persisted key to prove readability.
+      newDb = _openKeyed(path, key);
+    } catch (_) {
+      stageDb?.close();
+      newDb?.close();
+      deleteWithSidecars(stagePath);
+      if (renamedTarget) deleteWithSidecars(path);
+      rethrow;
+    } finally {
+      key.fillRange(0, key.length, 0);
+    }
+
+    SqliteStore._disposeStatements(oldDb);
+    SqliteStore.invalidateAllCaches();
+    _db = newDb;
+    _path = path;
+    _ephemeral = false;
+    oldDb.close();
+    await _StoreSecret.removeLegacy();
+    return newDb;
   }
 
   /// Opens an unencrypted in-memory database, for tests.
@@ -408,12 +781,17 @@ CREATE TABLE IF NOT EXISTS kv (
 ''');
     _db = db;
     _path = null;
+    _ephemeral = false;
     return db;
   }
 
   static Future<void> close() async {
     final opening = _opening;
-    if (opening != null) await opening;
+    if (opening != null) {
+      try {
+        await opening;
+      } catch (_) {}
+    }
     final db = _db;
     if (db != null) {
       SqliteStore._disposeStatements(db);
@@ -421,6 +799,7 @@ CREATE TABLE IF NOT EXISTS kv (
     }
     _db = null;
     _path = null;
+    _ephemeral = false;
   }
 
   /// Rewrites the file without its free pages.

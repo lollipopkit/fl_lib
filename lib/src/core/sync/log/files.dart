@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
+import 'package:fl_lib/src/core/store/local_vault.dart';
 import 'package:fl_lib/src/core/sync/base.dart';
 import 'package:fl_lib/src/core/sync/log/groups.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
@@ -326,6 +327,70 @@ final class FileLogSync {
     return _keyOfStore(store);
   }
 
+  var _pendingGroupReset = false;
+  Future<void>? _groupResetInFlight;
+
+  Future<void> _applyGroupReset({bool resync = true}) async {
+    if (_resetting || !SqliteDb.isOpen) return;
+    if (LocalVault.isLocked) {
+      _pendingGroupReset = true;
+      return;
+    }
+    if (_groupResetInFlight case final active?) {
+      await active;
+      if (!_pendingGroupReset) return;
+    }
+    final done = Completer<void>();
+    _groupResetInFlight = done.future;
+    var shouldResync = false;
+    try {
+      final opening = _opening;
+      if (opening == null) {
+        try {
+          await SyncSegmentEngine.forget(host: SyncHost().call);
+          _pendingGroupReset = false;
+          shouldResync = resync && on();
+        } catch (e, s) {
+          if (LocalVault.isLocked) {
+            _pendingGroupReset = true;
+          } else {
+            Loggers.app.warning('File log sync: group reset', e, s);
+          }
+        }
+        return;
+      }
+      try {
+        final s = await opening;
+        await s.reset();
+        _pendingGroupReset = false;
+        shouldResync = resync;
+      } catch (_) {
+        if (LocalVault.isLocked) {
+          _pendingGroupReset = true;
+          return;
+        }
+        try {
+          await SyncSegmentEngine.forget(host: SyncHost().call);
+          _opening = null;
+          _pendingGroupReset = false;
+          shouldResync = resync && on();
+        } catch (e2, s2) {
+          if (LocalVault.isLocked) {
+            _pendingGroupReset = true;
+          } else {
+            Loggers.app.warning('File log sync: group reset fallback', e2, s2);
+          }
+        }
+      }
+    } finally {
+      if (identical(_groupResetInFlight, done.future)) {
+        _groupResetInFlight = null;
+      }
+      done.complete();
+    }
+    if (shouldResync && !LocalVault.isLocked) await sync();
+  }
+
   void init() {
     SyncRecorder.onLocal.add(() {
       if (_resetting || !on()) return;
@@ -334,14 +399,11 @@ final class FileLogSync {
     });
     // A category carried or not: every device is read again from its start,
     // and everything here sent, so neither side misses what was left out.
-    SyncGroups.changes.addListener(() {
-      if (_resetting || !SqliteDb.isOpen) return;
-      final opening = _opening;
-      if (opening == null) {
-        unawaited(SyncSegmentEngine.forget(host: SyncHost().call));
-        return;
-      }
-      unawaited(opening.then((s) => s.reset()).then((_) => sync(), onError: (Object _) => SyncSegmentEngine.forget(host: SyncHost().call)));
+    SyncGroups.changes.addListener(() => unawaited(_applyGroupReset()));
+    // Replay any deferred group reset once Mode 1A unlocks.
+    LocalVault.status.addListener(() {
+      if (_resetting || LocalVault.isLocked || !_pendingGroupReset) return;
+      unawaited(_applyGroupReset());
     });
     for (final c in changes) {
       c.addListener(() {
@@ -391,11 +453,33 @@ final class FileLogSync {
   /// When [rs] is provided during activation (before [on] flips true), compacts
   /// against [rs] directly without disturbing another active store.
   Future<void> syncAndCompact({RemoteStorage<Object?>? rs}) async {
+    if (LocalVault.isLocked) {
+      throw const LocalVaultException(
+        LocalVaultErrorKind.vaultLocked,
+        'Local passphrase vault is locked',
+      );
+    }
     if (_resetting || !SqliteDb.isOpen) return;
     if (rs != null && (!on() || _storeOf(remote(), requireActive: true)?.id != _storeOf(rs)?.id)) {
+      if (_groupResetInFlight case final active?) await active;
+      if (_pendingGroupReset) {
+        await _applyGroupReset(resync: false);
+        if (_pendingGroupReset) {
+          throw const LocalVaultException(
+            LocalVaultErrorKind.vaultLocked,
+            'Local passphrase vault is locked',
+          );
+        }
+      }
       final store = _storeOf(rs);
       if (store == null) throw StateError('Not a store of segments: ${rs.runtimeType}');
       final engine = await _open(store);
+      if (LocalVault.isLocked) {
+        throw const LocalVaultException(
+          LocalVaultErrorKind.vaultLocked,
+          'Local passphrase vault is locked',
+        );
+      }
       await syncCall(engine.compact);
       return;
     }
@@ -406,7 +490,7 @@ final class FileLogSync {
     Future<void> Function(SyncSegmentEngine, ({String id, SyncFiles files})) action, {
     bool rethrowError = false,
   }) async {
-    if (_resetting || !SqliteDb.isOpen) return;
+    if (_resetting || !SqliteDb.isOpen || LocalVault.isLocked) return;
     var gen = _generation;
     final rs = on() ? remote() : null;
     final store = _storeOf(rs, requireActive: true);
@@ -430,6 +514,13 @@ final class FileLogSync {
     bool isStillCurrent() =>
         !_resetting && _generation == gen && on() && _storeOf(remote(), requireActive: true)?.id == store.id;
     final future = () async {
+      if (_groupResetInFlight case final active?) await active;
+      if (_pendingGroupReset) {
+        await _applyGroupReset(resync: false);
+        if (_pendingGroupReset || !isStillCurrent() || LocalVault.isLocked) {
+          return;
+        }
+      }
       final SyncSegmentEngine engine;
       final opening = _opening ??= _open(store);
       try {
@@ -439,7 +530,7 @@ final class FileLogSync {
       } catch (e, s) {
         // Only this one: another may have taken its place meanwhile.
         if (identical(_opening, opening)) _opening = null;
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = e;
           if (e is! SyncPasswordMismatch && e is! SyncPasswordMissing) {
             Loggers.app.warning('File log sync: opening', e, s);
@@ -448,23 +539,23 @@ final class FileLogSync {
         if (rethrowError) rethrow;
         return;
       }
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent() || LocalVault.isLocked) return;
       running.value = true;
       try {
         await SyncKeyring.syncMismatch(() => action(engine, store));
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = null;
           lastSyncAt.value = DateTime.now();
         }
       } catch (e, s) {
-        if (isStillCurrent()) {
+        if (isStillCurrent() && !LocalVault.isLocked) {
           lastFailure.value = e;
           if (!(e is SyncError && e.kind == SyncEngineErrorKind.remote)) Loggers.app.warning('File log sync', e, s);
         }
         if (rethrowError) rethrow;
       } finally {
         if (isStillCurrent()) {
-          tooNew.value = engine.tooNew();
+          if (!LocalVault.isLocked) tooNew.value = engine.tooNew();
           running.value = false;
         }
       }
@@ -524,6 +615,7 @@ final class FileLogSync {
       if (id != null) SyncKeyring.release(id);
       if (SqliteDb.isOpen) {
         await syncCall(() => SyncSegmentEngine.forget(host: SyncHost().call));
+        _pendingGroupReset = false;
       }
     } finally {
       _resetting = false;
