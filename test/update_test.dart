@@ -1,9 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
+import 'package:fl_lib/src/core/dio.dart';
 import 'package:fl_lib/src/core/utils/platform/arch.dart';
 import 'package:fl_lib/src/core/utils/platform/base.dart';
 import 'package:fl_lib/src/model/update.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:logging/logging.dart';
 
 void main() {
   setUp(() {
@@ -868,22 +873,59 @@ void main() {
   });
 
   group('app store lookup', () {
-    test('lookup url is derived from the store page url', () {
-      final lookup = RegExp(
-        r'^https://itunes\.apple\.com/lookup\?id=1586449703&t=\d+$',
+    test('lookup url is derived from the store page url with cache bust', () {
+      final fixedNow = DateTime.fromMillisecondsSinceEpoch(1700000000123);
+      const expectedFixed =
+          'https://itunes.apple.com/lookup?id=1586449703&t=1700000000123';
+
+      for (final validUrl in [
+        'https://apps.apple.com/app/id1586449703',
+        'https://apps.apple.com/us/app/serverbox/id1586449703?mt=8',
+        'https://apps.apple.com/cn/app/%E6%9C%8D%E5%8A%A1%E5%99%A8/id1586449703/',
+        'https://apps.apple.com/app/id1586449703#details',
+        'https://apps.apple.com/us/app/id123/id1586449703',
+        'https://itunes.apple.com/app/id1586449703',
+        'itms-apps://apps.apple.com/app/id1586449703',
+        'itms-apps://itunes.apple.com/WebObjects/MZStore.woa/wa/viewSoftware?id=1586449703',
+        '  https://apps.apple.com/app/id1586449703  ',
+      ]) {
+        expect(
+          AppUpdate.appStoreLookupUrl(validUrl, now: fixedNow),
+          expectedFixed,
+          reason: validUrl,
+        );
+      }
+
+      final before = DateTime.now().millisecondsSinceEpoch;
+      final liveUrl = AppUpdate.appStoreLookupUrl(
+        'https://apps.apple.com/app/id1586449703',
       );
-      expect(
-        AppUpdate.appStoreLookupUrl('https://apps.apple.com/app/id1586449703'),
-        matches(lookup),
-      );
-      expect(
-        AppUpdate.appStoreLookupUrl(
-          'https://apps.apple.com/us/app/serverbox/id1586449703?mt=8',
-        ),
-        matches(lookup),
-      );
-      expect(AppUpdate.appStoreLookupUrl(null), isNull);
-      expect(AppUpdate.appStoreLookupUrl('https://example.com/app'), isNull);
+      final after = DateTime.now().millisecondsSinceEpoch;
+      final match = RegExp(
+        r'^https://itunes\.apple\.com/lookup\?id=1586449703&t=(\d+)$',
+      ).firstMatch(liveUrl ?? '');
+      expect(match, isNotNull);
+      final ts = int.parse(match!.group(1)!);
+      expect(ts, inInclusiveRange(before, after));
+
+      for (final invalidUrl in [
+        null,
+        'https://example.com/app',
+        'https://example.com/user/id1586449703',
+        'https://apps.apple.com/app/id1586449703x',
+        'https://apps.apple.com/app/foo?redirect=/id999',
+        'https://apps.apple.com/app/foo#/id999',
+        'https://apps.apple.com/app/foo?id=123x',
+        'https://apps.apple.com/%FF/id1586449703',
+        'https://itunes.apple.com/WebObjects/MZStore.woa/wa/viewSoftware?foo=%FF&id=1586449703',
+        'javascript://apps.apple.com/app/id1586449703',
+      ]) {
+        expect(
+          AppUpdate.appStoreLookupUrl(invalidUrl, now: fixedNow),
+          isNull,
+          reason: '$invalidUrl',
+        );
+      }
     });
 
     test('build is read from the version string', () {
@@ -902,6 +944,236 @@ void main() {
       expect(AppUpdate.parseAppStoreBuild('{"results":[{}]}'), isNull);
       expect(AppUpdate.parseAppStoreBuild('not json'), isNull);
       expect(AppUpdate.parseAppStoreBuild('[]'), isNull);
+    });
+
+    test('fromGitHubReleasesUrl fetches cache-busted lookup on iOS only', () async {
+      final original = myDio.httpClientAdapter;
+      final requests = <Uri>[];
+      final fixedNow = DateTime.fromMillisecondsSinceEpoch(1700000000456);
+      myDio.httpClientAdapter = _RoutingAdapter((options, _) async {
+        requests.add(options.uri);
+        if (options.uri.host == 'itunes.apple.com') {
+          return ResponseBody.fromString(
+            '{"resultCount":1,"results":[{"version":"1.0.2304"}]}',
+            200,
+          );
+        }
+        return ResponseBody.fromString(
+          _githubRaw([
+            _release(
+              tag: 'v1.0.2304',
+              assets: [_asset('ServerBox-1.0.2304.dmg')],
+            ),
+          ]),
+          200,
+        );
+      });
+      addTearDown(() => myDio.httpClientAdapter = original);
+
+      await AppUpdate.fromGitHubReleasesUrl(
+        url: 'https://api.example.invalid/releases',
+        build: 2205,
+        storeUrl: 'https://apps.apple.com/app/id1586449703',
+        platform: Pfs.ios,
+        now: fixedNow,
+      );
+
+      expect(
+        requests,
+        contains(
+          Uri.parse(
+            'https://itunes.apple.com/lookup?id=1586449703&t=1700000000456',
+          ),
+        ),
+      );
+      expect(AppUpdate.version, (2304, AppUpdateLevel.normal));
+      expect(AppUpdate.url, 'https://apps.apple.com/app/id1586449703');
+
+      // Non-iOS platforms skip the App Store lookup altogether.
+      requests.clear();
+      await AppUpdate.fromGitHubReleasesUrl(
+        url: 'https://api.example.invalid/releases',
+        build: 2205,
+        storeUrl: 'https://apps.apple.com/app/id1586449703',
+        platform: Pfs.macos,
+        now: fixedNow,
+      );
+      expect(
+        requests.where((u) => u.host == 'itunes.apple.com'),
+        isEmpty,
+      );
+    });
+
+    test('fromGitHubReleasesUrl ignores non-2xx App Store responses', () async {
+      final original = myDio.httpClientAdapter;
+      final logs = <LogRecord>[];
+      final sub = Logger('AppUpdate').onRecord.listen(logs.add);
+      myDio.httpClientAdapter = _RoutingAdapter((options, _) async {
+        if (options.uri.host == 'itunes.apple.com') {
+          return ResponseBody.fromString(
+            '{"resultCount":1,"results":[{"version":"1.0.2304"}]}',
+            503,
+          );
+        }
+        return ResponseBody.fromString(
+          _githubRaw([_release(tag: 'v1.0.2304')]),
+          200,
+        );
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        myDio.httpClientAdapter = original;
+      });
+
+      await AppUpdate.fromGitHubReleasesUrl(
+        url: 'https://api.example.invalid/releases',
+        build: 2205,
+        storeUrl: 'https://apps.apple.com/app/id1586449703',
+        platform: Pfs.ios,
+      );
+
+      expect(AppUpdate.version, isNull);
+      expect(
+        logs.any((r) => r.message == 'App Store lookup returned HTTP 503'),
+        isTrue,
+      );
+    });
+
+    test('fromGitHubReleasesUrl degrades when App Store lookup errors', () async {
+      final original = myDio.httpClientAdapter;
+      final logs = <LogRecord>[];
+      final sub = Logger('AppUpdate').onRecord.listen(logs.add);
+      myDio.httpClientAdapter = _RoutingAdapter((options, _) async {
+        if (options.uri.host == 'itunes.apple.com') {
+          throw DioException(requestOptions: options, message: 'lookup down');
+        }
+        return ResponseBody.fromString(
+          _githubRaw([_release(tag: 'v1.0.2304')]),
+          200,
+        );
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        myDio.httpClientAdapter = original;
+      });
+
+      await AppUpdate.fromGitHubReleasesUrl(
+        url: 'https://api.example.invalid/releases',
+        build: 2205,
+        storeUrl: 'https://apps.apple.com/app/id1586449703',
+        platform: Pfs.ios,
+      );
+
+      expect(AppUpdate.version, isNull);
+      expect(
+        logs.any((r) => r.message == 'App Store lookup failed'),
+        isTrue,
+      );
+    });
+
+    test('fromGitHubReleasesUrl cancels in-flight App Store lookup when releases fetch fails', () async {
+      final original = myDio.httpClientAdapter;
+      final logs = <LogRecord>[];
+      final sub = Logger('AppUpdate').onRecord.listen(logs.add);
+      final storeStarted = Completer<void>();
+      final storeCancelled = Completer<void>();
+      final storeGate = Completer<ResponseBody>();
+      myDio.httpClientAdapter = _RoutingAdapter((options, cancelFuture) async {
+        if (options.uri.host == 'itunes.apple.com') {
+          if (!storeStarted.isCompleted) storeStarted.complete();
+          cancelFuture?.whenComplete(() {
+            if (!storeCancelled.isCompleted) storeCancelled.complete();
+            if (!storeGate.isCompleted) {
+              storeGate.completeError(
+                DioException.requestCancelled(
+                  requestOptions: options,
+                  reason: 'cancelled',
+                ),
+              );
+            }
+          });
+          return storeGate.future;
+        }
+        await storeStarted.future;
+        throw DioException(
+          requestOptions: options,
+          message: 'offline',
+        );
+      });
+      addTearDown(() async {
+        if (!storeGate.isCompleted) {
+          storeGate.complete(ResponseBody.fromString('', 200));
+        }
+        await sub.cancel();
+        myDio.httpClientAdapter = original;
+      });
+
+      await expectLater(
+        AppUpdate.fromGitHubReleasesUrl(
+          url: 'https://api.example.invalid/releases',
+          build: 2205,
+          storeUrl: 'https://apps.apple.com/app/id1586449703',
+          platform: Pfs.ios,
+        ),
+        throwsA(isA<DioException>()),
+      );
+
+      await storeCancelled.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        logs.any((r) => r.message == 'App Store lookup failed'),
+        isFalse,
+      );
+    });
+
+    test('fromGitHubReleasesUrl rejects non-2xx releases response and cancels lookup', () async {
+      final original = myDio.httpClientAdapter;
+      final storeStarted = Completer<void>();
+      final storeCancelled = Completer<void>();
+      final storeGate = Completer<ResponseBody>();
+      myDio.httpClientAdapter = _RoutingAdapter((options, cancelFuture) async {
+        if (options.uri.host == 'itunes.apple.com') {
+          if (!storeStarted.isCompleted) storeStarted.complete();
+          cancelFuture?.whenComplete(() {
+            if (!storeCancelled.isCompleted) storeCancelled.complete();
+            if (!storeGate.isCompleted) {
+              storeGate.completeError(
+                DioException.requestCancelled(
+                  requestOptions: options,
+                  reason: 'cancelled',
+                ),
+              );
+            }
+          });
+          return storeGate.future;
+        }
+        await storeStarted.future;
+        return ResponseBody.fromString('[]', 503);
+      });
+      addTearDown(() {
+        if (!storeGate.isCompleted) {
+          storeGate.complete(ResponseBody.fromString('', 200));
+        }
+        myDio.httpClientAdapter = original;
+      });
+
+      await expectLater(
+        AppUpdate.fromGitHubReleasesUrl(
+          url: 'https://api.example.invalid/releases',
+          build: 2205,
+          storeUrl: 'https://apps.apple.com/app/id1586449703',
+          platform: Pfs.ios,
+        ),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.response?.statusCode,
+            'statusCode',
+            503,
+          ),
+        ),
+      );
+
+      await storeCancelled.future.timeout(const Duration(seconds: 2));
     });
   });
 
@@ -1016,4 +1288,23 @@ Map<String, dynamic> _asset(String name) {
     'name': name,
     'browser_download_url': 'https://download/$name',
   };
+}
+
+final class _RoutingAdapter implements HttpClientAdapter {
+  _RoutingAdapter(this._handler);
+
+  final Future<ResponseBody> Function(
+    RequestOptions options,
+    Future<void>? cancelFuture,
+  ) _handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) => _handler(options, cancelFuture);
+
+  @override
+  void close({bool force = false}) {}
 }
