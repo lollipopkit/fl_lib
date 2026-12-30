@@ -223,6 +223,31 @@ abstract final class SecureStore {
   /// error until the process ends.
   static Future<void> reset() => _resetting.deleteAll();
 
+  /// Platform options matching [storage] for direct [FlutterSecureStoragePlatform]
+  /// operations (probing and lossless vault migrations).
+  static Map<String, String> get platformStorageOptions {
+    if (kIsWeb) return WebOptions.defaultOptions.params;
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.android => storage.aOptions.params,
+      TargetPlatform.iOS => storage.iOptions.params,
+      TargetPlatform.macOS => storage.mOptions.params,
+      TargetPlatform.linux => storage.lOptions.params,
+      TargetPlatform.windows => storage.wOptions.params,
+      _ => const <String, String>{},
+    };
+  }
+
+  /// Platform options matching [synced] (iCloud Keychain on iOS/macOS), or
+  /// `null` on platforms where [synced] is identical to [storage].
+  static Map<String, String>? get platformSyncedOptions {
+    if (kIsWeb) return null;
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.iOS => synced.iOptions.params,
+      TargetPlatform.macOS => synced.mOptions.params,
+      _ => null,
+    };
+  }
+
   static Future<T?> readJson<T>(String key, JsonFromJson<T> fromJson) {
     return storage.readJson<T>(key, fromJson);
   }
@@ -314,7 +339,9 @@ final class SecureProp {
   static bool? legacyApart;
 
   FlutterSecureStorage? get _legacy =>
-      (legacyApart ?? (isIOS || isMacOS)) ? legacy : null;
+      (!LocalVault.isActive && (legacyApart ?? (isIOS || isMacOS)))
+          ? legacy
+          : null;
 
   /// Forgets the reads and writes counted against the rate limits, so each
   /// test starts with the whole allowance.
@@ -334,6 +361,7 @@ final class SecureProp {
         remaining: _RateLimiter.readRemaining(),
       );
     }
+    await LocalVault.waitForTransition();
     final legacy = _legacy;
     if (legacy == null) return storage.read(key: key);
     try {
@@ -350,6 +378,7 @@ final class SecureProp {
   /// iOS and macOS, in iCloud Keychain, where removing it removes it from
   /// every device. False with no value, or one kept on this device only.
   Future<bool> inSyncedStore() async {
+    await LocalVault.waitForTransition();
     if (_legacy == null) return false;
     try {
       return await storage.read(key: key) != null;
@@ -361,6 +390,7 @@ final class SecureProp {
   /// Whether the value is only in [legacy], a store apart: set by an older
   /// build, or refused by [storage]. [write] moves it.
   Future<bool> inLegacyOnly() async {
+    await LocalVault.waitForTransition();
     final legacy = _legacy;
     if (legacy == null) return false;
     try {
@@ -383,6 +413,7 @@ final class SecureProp {
         remaining: _RateLimiter.writeRemaining(),
       );
     }
+    await LocalVault.waitForTransition();
     final legacy = _legacy;
     if (legacy == null) return storage.write(key: key, value: value);
     try {
@@ -402,8 +433,12 @@ final class SecureProp {
       return;
     }
     // Or [read] would bring it back once this is cleared. Stored either way.
+    // Re-check `_legacy` after `storage.write` in case a backend transition
+    // activated `LocalVault` concurrently.
+    final activeLegacy = _legacy;
+    if (activeLegacy == null) return;
     try {
-      await legacy.delete(key: key);
+      await activeLegacy.delete(key: key);
     } catch (e) {
       dprint('SecureProp $key: device-only copy not removed: $e');
     }

@@ -233,7 +233,7 @@ abstract final class SqliteDb {
   static bool get isOpening => _opening != null;
 
   /// Whether the open database is an in-memory ephemeral session (e.g., a
-  /// fresh Linux launch without `org.freedesktop.secrets`).
+  /// fresh launch without an available OS keystore).
   static bool get isEphemeral => _db != null && _ephemeral;
 
   /// Full path of the file, or `null` before it is opened.
@@ -246,7 +246,7 @@ abstract final class SqliteDb {
   /// once through `Future.wait`, and two of them racing to key the same file
   /// would make it a coin flip which connection the app ends up holding.
   static Future<Database> open(String dir) {
-    if (_ephemeral || LinuxVault.isEphemeral) {
+    if (_ephemeral || LocalVault.isEphemeral) {
       return Future.error(
         StateError(
           'Cannot open a persistent database while ephemeral mode is active; call openEphemeral, persistEphemeralToDisk, or close first',
@@ -407,8 +407,8 @@ CREATE TABLE IF NOT EXISTS kv (
     return aside;
   }
 
-  /// Opens an in-memory database for a fresh Linux launch without a system
-  /// keyring, before the user picks a persistent vault backend.
+  /// Opens an in-memory database for a fresh launch when the system keystore
+  /// is unavailable, before the user picks a persistent vault backend.
   ///
   /// Enables `PRAGMA foreign_keys = ON` so table invariants match the on-disk
   /// database until [persistEphemeralToDisk] promotes it.
@@ -446,7 +446,7 @@ CREATE TABLE IF NOT EXISTS kv (
     String dir, {
     Future<void> Function(Database db)? prepareSchema,
   }) {
-    if (LinuxVault.isEphemeral || LinuxVault.isLocked) {
+    if (LocalVault.isEphemeral || LocalVault.isLocked) {
       return Future.error(
         StateError(
           'Cannot persist ephemeral database while vault is ephemeral or locked',

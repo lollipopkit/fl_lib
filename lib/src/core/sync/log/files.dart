@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
+import 'package:fl_lib/src/core/store/local_vault.dart';
 import 'package:fl_lib/src/core/sync/base.dart';
 import 'package:fl_lib/src/core/sync/log/groups.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
@@ -391,6 +392,12 @@ final class FileLogSync {
   /// When [rs] is provided during activation (before [on] flips true), compacts
   /// against [rs] directly without disturbing another active store.
   Future<void> syncAndCompact({RemoteStorage<Object?>? rs}) async {
+    if (LocalVault.isLocked) {
+      throw const LocalVaultException(
+        LocalVaultErrorKind.vaultLocked,
+        'Local passphrase vault is locked',
+      );
+    }
     if (_resetting || !SqliteDb.isOpen) return;
     if (rs != null && (!on() || _storeOf(remote(), requireActive: true)?.id != _storeOf(rs)?.id)) {
       final store = _storeOf(rs);
@@ -406,7 +413,7 @@ final class FileLogSync {
     Future<void> Function(SyncSegmentEngine, ({String id, SyncFiles files})) action, {
     bool rethrowError = false,
   }) async {
-    if (_resetting || !SqliteDb.isOpen) return;
+    if (_resetting || !SqliteDb.isOpen || LocalVault.isLocked) return;
     var gen = _generation;
     final rs = on() ? remote() : null;
     final store = _storeOf(rs, requireActive: true);

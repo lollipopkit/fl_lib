@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:fl_lib/src/core/lkc/client.dart';
 import 'package:fl_lib/src/core/logger.dart';
 import 'package:fl_lib/src/core/store/iface.dart';
+import 'package:fl_lib/src/core/store/local_vault.dart';
 import 'package:fl_lib/src/core/sync/log/groups.dart';
 import 'package:fl_lib/src/core/sync/log/errors.dart';
 import 'package:fl_lib/src/core/sync/log/host.dart';
@@ -122,17 +123,17 @@ final class LkcLogSync {
   /// any cached mismatch so a newly resealed file recovers immediately.
   /// Returns true when the key opened and sync ran.
   Future<bool> keyChanged() async {
-    if (_resetting || !_wanted) return false;
+    if (_resetting || !_wanted || LocalVault.isLocked) return false;
     try {
       await SyncKeyring.recheck();
-      if (_resetting || !_wanted) return false;
+      if (_resetting || !_wanted || LocalVault.isLocked) return false;
       final k = await key();
       await SyncKeyring.syncMismatch(() => k.check(force: true));
     } catch (e, s) {
       if (e is! SyncPasswordMismatch) Loggers.app.warning('LK Cloud sync key', e, s);
       return false;
     }
-    if (_resetting || !_wanted) return false;
+    if (_resetting || !_wanted || LocalVault.isLocked) return false;
     if (lastFailure.value is SyncPasswordMismatch) lastFailure.value = null;
     await sync();
     return true;
@@ -143,10 +144,13 @@ final class LkcLogSync {
     bool force = false,
     bool rethrowError = false,
   }) async {
-    bool allowed() => !_resetting && (force ? (client.signedIn && client.user.value != null) : _wanted);
-    if (!allowed()) return;
     final gen = _generation;
-    bool isStillCurrent() => _generation == gen && allowed();
+    bool isStillOwned() =>
+        !_resetting &&
+        _generation == gen &&
+        (force ? (client.signedIn && client.user.value != null) : _wanted);
+    if (!isStillOwned() || LocalVault.isLocked) return;
+    bool isStillCurrent() => isStillOwned() && !LocalVault.isLocked;
     final future = () async {
       final SyncLogEngine engine;
       final opening = _opening ??= _open();
@@ -184,8 +188,8 @@ final class LkcLogSync {
         }
         if (rethrowError) rethrow;
       } finally {
-        if (isStillCurrent()) {
-          tooNew.value = engine.tooNew();
+        if (isStillOwned()) {
+          if (isStillCurrent()) tooNew.value = engine.tooNew();
           running.value = false;
         }
       }
@@ -309,7 +313,15 @@ final class LkcLogSync {
   /// any older unreadable log history is superseded immediately.
   /// Pass [force] when compacting during channel activation before [enabled]
   /// has flipped to true.
-  Future<void> syncAndCompact({bool force = false}) => _run((s) => s.compact(), force: force);
+  Future<void> syncAndCompact({bool force = false}) {
+    if (LocalVault.isLocked) {
+      throw const LocalVaultException(
+        LocalVaultErrorKind.vaultLocked,
+        'Local passphrase vault is locked',
+      );
+    }
+    return _run((s) => s.compact(), force: force);
+  }
 }
 
 /// While LK Cloud is the sync destination and the app is in the foreground
