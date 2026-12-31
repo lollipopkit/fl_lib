@@ -460,8 +460,18 @@ void main() {
       addTearDown(() => srv.close(force: true));
       srv.listen((request) async {
         await request.drain<void>();
-        request.response.statusCode = status;
-        await request.response.close();
+        final res = request.response;
+        // On a real Nutstore endpoint whose prefix folder does not exist yet,
+        // the WebDAV root `/dav/` still responds 207 while missing subpaths
+        // return 409 AncestorsNotFound.
+        if (status == HttpStatus.conflict && request.method == 'PROPFIND' && request.uri.path == '/dav/') {
+          res.statusCode = 207;
+          res.headers.contentType = ContentType('application', 'xml');
+          res.write(_rootProp);
+        } else {
+          res.statusCode = status;
+        }
+        await res.close();
       });
 
       final webdav = Webdav(
@@ -486,6 +496,169 @@ void main() {
         await expectLater(syncFiles.list(''), throwsA(isA<WebdavException<Object?>>()));
         await expectLater(syncFiles.delete('identity.age'), throwsA(isA<WebdavException<Object?>>()));
       }
+    });
+
+    test('WebdavSyncFiles.delete and isAbsentDeleteErrorFor handle 409 fail-closed edge cases', () async {
+      var targetPropStatus = 207;
+      var targetPropBody = '''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/lpkt-apps/srvbox_sync/seg-1.age</D:href>
+    <D:propstat><D:prop><D:resourcetype/><D:getcontentlength>4</D:getcontentlength></D:prop>
+    <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>''';
+      var parentPropStatus = 207;
+      var rootPropStatus = 207;
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      srv.listen((request) async {
+        await request.drain<void>();
+        final res = request.response;
+        if (request.method == 'DELETE') {
+          res.statusCode = HttpStatus.conflict;
+        } else if (request.method == 'PROPFIND' && request.uri.path.endsWith('seg-1.age')) {
+          res.statusCode = targetPropStatus;
+          if (targetPropStatus == 207) {
+            res.headers.contentType = ContentType('application', 'xml');
+            res.write(targetPropBody);
+          }
+        } else if (request.method == 'PROPFIND' && request.uri.path.endsWith('/srvbox_sync/')) {
+          res.statusCode = parentPropStatus;
+          if (parentPropStatus == 207) {
+            res.headers.contentType = ContentType('application', 'xml');
+            res.write('''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/lpkt-apps/srvbox_sync/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+    <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+</D:multistatus>''');
+          }
+        } else if (request.method == 'PROPFIND' && request.uri.path == '/dav/') {
+          res.statusCode = rootPropStatus;
+          if (rootPropStatus == 207) {
+            res.headers.contentType = ContentType('application', 'xml');
+            res.write(_rootProp);
+          }
+        } else {
+          res.statusCode = HttpStatus.notFound;
+        }
+        await res.close();
+      });
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      final syncFiles = WebdavSyncFiles(() => webdav, 'srvbox_sync');
+
+      // Existing file cannot be deleted -> 409 must propagate.
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // 207 with empty multistatus (readProps returns null) fails closed -> 409 must propagate.
+      targetPropBody = '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>';
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // 207 with malformed XML fails closed -> 409 must propagate.
+      targetPropBody = 'not-xml';
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // Target PROPFIND returns 500 -> must propagate original 409.
+      targetPropStatus = HttpStatus.internalServerError;
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // Target PROPFIND returns 409 while parent dir still exists (207) -> must propagate.
+      targetPropStatus = HttpStatus.conflict;
+      parentPropStatus = 207;
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // Target PROPFIND returns 409 while parent dir probe errors (500) -> must propagate.
+      parentPropStatus = HttpStatus.internalServerError;
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // Global server/WAF 409 outage (target, parent, and root all return 409) -> must propagate.
+      parentPropStatus = HttpStatus.conflict;
+      rootPropStatus = HttpStatus.conflict;
+      await expectLater(
+        syncFiles.delete('seg-1.age'),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+
+      // Target directly under WebDAV root (prefix == '') has no intermediate ancestor -> fail closed.
+      final rootWebdav = Webdav(
+        prefix: '',
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      rootPropStatus = 207;
+      expect(
+        await rootWebdav.isAbsentDeleteErrorFor(
+          WebdavException(message: 'Conflict', statusCode: HttpStatus.conflict),
+          'seg-1.age',
+        ),
+        isFalse,
+      );
+
+      // Target PROPFIND returns 404 (already deleted concurrently) -> safely suppressed.
+      targetPropStatus = HttpStatus.notFound;
+      await syncFiles.delete('seg-1.age');
+
+      // Target 409 + parent 404 (Nutstore when prefix exists, subfolder missing) -> safely suppressed.
+      targetPropStatus = HttpStatus.conflict;
+      parentPropStatus = HttpStatus.notFound;
+      await syncFiles.delete('seg-1.age');
+
+      // Target 409 + parent 409 + root 207 (Nutstore when prefix missing, root healthy) -> safely suppressed.
+      parentPropStatus = HttpStatus.conflict;
+      rootPropStatus = 207;
+      await syncFiles.delete('seg-1.age');
+
+      // Target 409 + parent 409 + root 404 (base collection deleted) -> safely suppressed.
+      rootPropStatus = HttpStatus.notFound;
+      await syncFiles.delete('seg-1.age');
+
+      // Unconfigured client still recognizes 404/410 and fails closed on 409.
+      final unconfigured = Webdav();
+      expect(
+        await unconfigured.isAbsentDeleteErrorFor(
+          WebdavException(message: 'Not Found', statusCode: HttpStatus.notFound),
+          'seg-1.age',
+        ),
+        isTrue,
+      );
+      expect(
+        await unconfigured.isAbsentDeleteErrorFor(
+          WebdavException(message: 'Conflict', statusCode: HttpStatus.conflict),
+          'seg-1.age',
+        ),
+        isFalse,
+      );
     });
 
     test('WebdavSyncFiles.write recreates folder and retries once when PUT returns 409', () async {

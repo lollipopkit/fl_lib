@@ -55,13 +55,98 @@ final class Webdav implements RemoteStorage<String> {
     return '$status · $detail';
   }
 
+  /// Extracts the HTTP status code from a WebDAV or Dio error, if present.
+  static int? statusCodeOf(Object e) => switch (e) {
+    WebdavException(:final statusCode) => statusCode,
+    DioException(:final response) => response?.statusCode,
+    _ => null,
+  };
+
   /// Whether HTTP [status] indicates a missing resource or missing ancestor
-  /// collection (some servers such as Nutstore answer `409 Conflict` when a
-  /// parent folder has not been created yet, or `410 Gone`).
+  /// collection on read-only queries (some servers such as Nutstore answer
+  /// `409 Conflict` when a parent folder has not been created yet, or
+  /// `410 Gone`).
   static bool isMissingStatus(int? status) =>
       status == HttpStatus.notFound ||
       status == HttpStatus.conflict ||
       status == HttpStatus.gone;
+
+  static String _parentDirOf(String path) {
+    final normalized = path.replaceAll(RegExp(r'^/+|/+$'), '');
+    final slash = normalized.lastIndexOf('/');
+    return slash < 0 ? '' : '${normalized.substring(0, slash)}/';
+  }
+
+  /// Whether a failed `DELETE` [error] indicates that [targetPath] (or one of
+  /// its ancestor collections) is already absent rather than a live resource
+  /// whose deletion failed.
+  ///
+  /// `404` and `410` return `true` immediately. `409 Conflict` is verified via
+  /// `PROPFIND` so a failed delete of an existing resource or a server-wide
+  /// `409` outage is never silently ignored:
+  /// - `PROPFIND targetPath` returning 404/410 -> `true`.
+  /// - `PROPFIND targetPath` returning 2xx (including empty/mismatched
+  ///   multistatus) or any non-409 error -> `false`.
+  /// - `PROPFIND targetPath` returning 409 -> probes the parent collection
+  ///   (fails closed when [targetPath] is directly under the root with no
+  ///   intermediate collection): parent 404/410 -> `true`; parent 2xx or
+  ///   non-409 error -> `false`; parent 409 (e.g. Nutstore `AncestorsNotFound`
+  ///   for a missing grandparent) -> probes `/` to distinguish a healthy
+  ///   endpoint (2xx) or deleted base collection (404/410) from a global 409
+  ///   outage (409/error -> `false`).
+  static Future<bool> isAbsentDeleteError(
+    WebdavClient client,
+    Object error, {
+    required String targetPath,
+  }) async {
+    final status = statusCodeOf(error);
+    if (status == HttpStatus.notFound || status == HttpStatus.gone) {
+      return true;
+    }
+    if (status != HttpStatus.conflict) return false;
+    try {
+      await client.readProps(targetPath);
+      return false;
+    } catch (e) {
+      final probe = statusCodeOf(e);
+      if (probe == HttpStatus.notFound || probe == HttpStatus.gone) {
+        return true;
+      }
+      if (probe != HttpStatus.conflict) return false;
+    }
+    final parentDir = _parentDirOf(targetPath);
+    if (parentDir.isEmpty) return false;
+    try {
+      await client.readProps(parentDir);
+      return false;
+    } catch (e) {
+      final probe = statusCodeOf(e);
+      if (probe == HttpStatus.notFound || probe == HttpStatus.gone) {
+        return true;
+      }
+      if (probe != HttpStatus.conflict) return false;
+    }
+    try {
+      await client.readProps('/');
+      return true;
+    } catch (e) {
+      final root = statusCodeOf(e);
+      return root == HttpStatus.notFound || root == HttpStatus.gone;
+    }
+  }
+
+  /// Instance helper for [isAbsentDeleteError] scoped to this [Webdav]'s
+  /// [client] and [prefix].
+  Future<bool> isAbsentDeleteErrorFor(Object error, String relativePath) async {
+    final status = statusCodeOf(error);
+    if (status == HttpStatus.notFound || status == HttpStatus.gone) {
+      return true;
+    }
+    final c = client;
+    if (c == null) return false;
+    final safe = _requireSafeRelativePath(relativePath);
+    return isAbsentDeleteError(c, error, targetPath: prefix + safe);
+  }
 
   /// Verifies that [url] speaks WebDAV under [prefix] with [user]/[pwd].
   ///
