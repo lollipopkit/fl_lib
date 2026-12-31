@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpStatus;
+import 'dart:io' show Directory, HttpStatus, Platform;
 
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
@@ -37,6 +37,8 @@ abstract class SyncIface<T extends Mergeable, I> {
   bool _syncDirty = false;
   int _pauseDepth = 0;
   bool get _paused => _pauseDepth > 0;
+
+  static final _conflictResolverZoneKey = Object();
 
   /// Init
   FutureOr<void> init() {}
@@ -192,6 +194,17 @@ abstract class SyncIface<T extends Mergeable, I> {
     }
 
     await saveToFile();
+    final scoped = Zone.current[_conflictResolverZoneKey];
+    if (scoped case (final RemoteStorage<I> target, final Future<bool> Function() onLocalWritten)
+        when identical(target, rs)) {
+      if (rs case final ICloud ic) {
+        await ic.upload(
+          relativePath: Paths.bakName,
+          onLocalWritten: onLocalWritten,
+        );
+        return;
+      }
+    }
     await rs.upload(relativePath: Paths.bakName);
   }
 
@@ -326,6 +339,14 @@ abstract class SyncIface<T extends Mergeable, I> {
       } on RemoteChangedException {
         if (attempt == _attempts) rethrow;
         Loggers.app.info('Sync: the remote changed meanwhile, merging again');
+      } on _ConflictRacedException {
+        if (attempt == _attempts) {
+          Loggers.app.warning(
+            'Sync: iCloud conflict changed during merge, deferring resolution',
+          );
+          return;
+        }
+        Loggers.app.info('Sync: new iCloud conflict arrived during merge, retrying');
       }
     }
   }
@@ -340,6 +361,8 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// Download, merge, upload, record. [beforeRemote] is the remote's tag as
   /// read before, null when not read.
   Future<void> _cycle(RemoteStorage<I> rs, String? beforeRemote) async {
+    var hadConflicts = false;
+    var mergedConflictIds = const <String>{};
     final localBefore = await localVersionTag;
     final uploaded = await _uploaded(rs, localBefore);
     final bool remoteExists;
@@ -364,6 +387,42 @@ abstract class SyncIface<T extends Mergeable, I> {
 
       final T dlBak;
       try {
+        if (rs case final ICloud ic) {
+          final conflicts = await ic.conflictVersions(Paths.bakName);
+          if (conflicts.isNotEmpty) {
+            hadConflicts = true;
+            // Merge losing versions oldest-first before the live file so
+            // subclass hooks that inspect the last-read remote (e.g. carried
+            // categories) still end up reflecting the live file.
+            final sorted = [...conflicts]
+              ..sort((a, b) {
+                final ad = a.modificationDate;
+                final bd = b.modificationDate;
+                if (ad == null && bd == null) return 0;
+                if (ad == null) return -1;
+                if (bd == null) return 1;
+                return ad.compareTo(bd);
+              });
+            mergedConflictIds = {for (final c in sorted) c.identifier};
+            final tmpDir = await Directory.systemTemp.createTemp('fl-icloud-conflict-');
+            try {
+              for (var i = 0; i < sorted.length; i++) {
+                final conflictPath = '${tmpDir.path}${Platform.pathSeparator}conflict-$i';
+                await ic.copyConflictVersion(
+                  relativePath: Paths.bakName,
+                  versionIdentifier: sorted[i].identifier,
+                  destinationPath: conflictPath,
+                );
+                final conflictBak = await fromFile(conflictPath);
+                await conflictBak.merge();
+              }
+            } finally {
+              try {
+                await tmpDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          }
+        }
         dlBak = await fromFile(Paths.bak);
         await dlBak.merge();
       } catch (e, s) {
@@ -379,7 +438,7 @@ abstract class SyncIface<T extends Mergeable, I> {
         Loggers.app.warning('Compare with the remote backup', e, s);
         short = true;
       }
-      if (uploaded && !short) {
+      if (!hadConflicts && uploaded && !short) {
         // Both tags as read before: if the remote moved since, the next sync
         // finds it moved and merges again; if this device was edited during
         // the merge, the next one finds that and uploads it. Read after, the
@@ -397,10 +456,50 @@ abstract class SyncIface<T extends Mergeable, I> {
       }
     }
 
-    // Upload merged or new backup
+    // Upload merged or new backup. When resolving iCloud conflicts, run
+    // `markConflictResolved` right after the merged file is written into the
+    // container and BEFORE awaiting Apple's `bird` upload progress (since
+    // `bird` stalls upstream upload while unresolved conflicts remain).
     await Future.delayed(const Duration(milliseconds: 77));
     final writtenBefore = _writtenTag(rs);
-    await backup(rs);
+    var conflictsResolved = false;
+    var conflictRaced = false;
+    if (hadConflicts) {
+      if (rs case final ICloud ic) {
+        var resolvedOnce = false;
+        Future<bool> resolveOnLocalWritten() async {
+          if (resolvedOnce) return true;
+          resolvedOnce = true;
+          final current = await ic.conflictVersions(Paths.bakName);
+          if (current.any((v) => !mergedConflictIds.contains(v.identifier))) {
+            conflictRaced = true;
+            return false;
+          }
+          try {
+            await ic.markConflictResolved(
+              Paths.bakName,
+              removeOtherVersions: true,
+            );
+            conflictsResolved = true;
+          } catch (e, s) {
+            Loggers.app.warning('Resolve iCloud backup conflict', e, s);
+            return false;
+          }
+          return true;
+        }
+
+        await runZoned(
+          () => backup(rs),
+          zoneValues: {_conflictResolverZoneKey: (rs, resolveOnLocalWritten)},
+        );
+      } else {
+        await backup(rs);
+      }
+    } else {
+      await backup(rs);
+    }
+    if (conflictRaced) throw const _ConflictRacedException();
+    if (hadConflicts && !conflictsResolved) return;
 
     // Only here, and only on the path that got this far. Every early return
     // above leaves the checkpoint alone, so a failed download or an unreadable
@@ -455,4 +554,8 @@ abstract class SyncIface<T extends Mergeable, I> {
       DateTime.now().millisecondsSinceEpoch,
     );
   }
+}
+
+final class _ConflictRacedException implements Exception {
+  const _ConflictRacedException();
 }
