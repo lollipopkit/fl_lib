@@ -151,12 +151,7 @@ final class WebdavSyncFiles implements SyncFiles {
     try {
       await client.remove(path);
     } catch (e) {
-      if (await Webdav.isAbsentDeleteError(
-        client,
-        e,
-        targetPath: path,
-        parentDir: dir,
-      )) {
+      if (await Webdav.isAbsentDeleteError(client, e, targetPath: path)) {
         return;
       }
       rethrow;
