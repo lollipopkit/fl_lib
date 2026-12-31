@@ -75,11 +75,11 @@ abstract final class SyncRecords {
 
   /// What [read] answers for a record it could not read now, as against null
   /// for one that is not here.
-  static const unread = Object();
+  static const Object unread = _SyncReadSentinel('unread');
 
   /// What [read] answers for a record with nothing to say now: not sent, and
   /// nothing after it held back. It is stamped again once there is.
-  static const silent = Object();
+  static const Object silent = _SyncReadSentinel('silent');
 
   /// [read] for many records.
   static FutureOr<Object?> Function(String c, String id) reader() {
@@ -189,4 +189,16 @@ abstract final class SyncRecords {
   /// [value] as plain JSON (maps, lists, primitives), as another device
   /// decodes it.
   static Object? plain(Object? value) => json.decode(json.encode(value));
+}
+
+/// Distinct compile-time sentinels for [SyncRecords.unread] and
+/// [SyncRecords.silent]; two plain `const Object()` values would canonicalize
+/// to the same instance.
+final class _SyncReadSentinel {
+  const _SyncReadSentinel(this.name);
+
+  final String name;
+
+  @override
+  String toString() => 'SyncRecords.$name';
 }

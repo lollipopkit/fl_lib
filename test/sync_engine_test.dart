@@ -242,6 +242,117 @@ void main() {
     expect(await SyncKeyring.openAny(sealed), [1, 2, 3]);
   });
 
+  group('SyncRecords sentinels', () {
+    tearDown(() => SyncRecords.kinds.clear());
+
+    test('unread and silent are distinct objects and encode distinctly in SyncHost', () async {
+      await _freshDevice();
+      expect(identical(SyncRecords.unread, SyncRecords.silent), isFalse);
+      expect(SyncRecords.unread, isNot(SyncRecords.silent));
+
+      SyncRecords.kinds['kind'] = SyncKind(
+        read: (id) => switch (id) {
+          'u' => SyncRecords.unread,
+          's' => SyncRecords.silent,
+          'g' => null,
+          _ => {'id': id},
+        },
+        install: (_) {},
+      );
+
+      final reply = await SyncHost().call(
+        'read',
+        jsonEncode([
+          ['kind', 'u'],
+          ['kind', 's'],
+          ['kind', 'g'],
+          ['kind', 'v'],
+        ]),
+        null,
+      );
+      expect(reply.error, isNull);
+      expect(jsonDecode(reply.json), [
+        {'unread': true},
+        {'silent': true},
+        {'gone': true},
+        {
+          'v': {'id': 'v'},
+        },
+      ]);
+    });
+
+    test('silent record does not block log or segment key rotation, while unread names only the collection in error', () async {
+      final log = _Log();
+      final keyFile = _LogKeyFile();
+      final store = await _freshDevice();
+      var unread = false;
+      SyncRecords.kinds['theme'] = SyncKind(
+        read: (id) => unread ? SyncRecords.unread : SyncRecords.silent,
+        install: (_) {},
+      );
+      SyncRecorder.record('theme', 'removed');
+      store.set('k', 'ok');
+
+      final key = await SyncKeyring.ofFiles(keyFile);
+      final host = SyncHost(log: log);
+      await syncCall(() => SyncLogEngine.bind(account: 'account', host: host.call));
+      final engine = SyncLogEngine.onDart(key: key, host: host.call);
+
+      // Silent record must not hold back subsequent records or prevent snapshot/rotate.
+      await syncCall(() => engine.rotate(key: key));
+      expect(log.snap, isNotNull);
+
+      // Verify a genuinely unread record fails rotation naming the collection without leaking record id.
+      unread = true;
+      await expectLater(
+        syncCall(() => engine.rotate(key: key)),
+        throwsA(
+          isA<SyncError>()
+              .having((e) => e.kind, 'kind', SyncEngineErrorKind.host)
+              .having((e) => e.detail, 'detail', contains('theme record could not be read'))
+              .having((e) => e.detail, 'detail', isNot(contains('removed'))),
+        ),
+      );
+
+      // Verify a second device syncing from the rotated log snapshot receives 'k'.
+      unread = false;
+      final peerStore = await _freshDevice();
+      final peerKey = await SyncKeyring.ofFiles(keyFile);
+      final peerHost = SyncHost(log: log);
+      await syncCall(() => SyncLogEngine.bind(account: 'account', host: peerHost.call));
+      await syncCall(SyncLogEngine.onDart(key: peerKey, host: peerHost.call).run);
+      expect(peerStore.get<String>('k'), 'ok');
+
+      // Same for SegmentSync.
+      final folder = _Folder();
+      final segStore = await _freshDevice();
+      SyncRecorder.record('theme', 'removed');
+      segStore.set('k', 'ok');
+      final segKey = await SyncKeyring.ofFiles(FilesKeyFile(folder, 'folder'));
+      final segHost = SyncHost(files: folder);
+      await syncCall(() => SyncSegmentEngine.bind(store: 'folder', host: segHost.call));
+      final segEngine = SyncSegmentEngine(key: segKey, host: segHost.call);
+      await syncCall(() => segEngine.rotate(key: segKey));
+      expect(folder.files.keys.where((n) => n.startsWith('snap-')), isNotEmpty);
+
+      unread = true;
+      await expectLater(
+        syncCall(() => segEngine.rotate(key: segKey)),
+        throwsA(
+          isA<SyncError>()
+              .having((e) => e.kind, 'kind', SyncEngineErrorKind.host)
+              .having((e) => e.detail, 'detail', contains('theme record could not be read'))
+              .having((e) => e.detail, 'detail', isNot(contains('removed'))),
+        ),
+      );
+
+      unread = false;
+      final segPeerStore = await _freshDevice();
+      await syncCall((await _engine(folder)).run);
+      expect(segPeerStore.get<String>('k'), 'ok');
+    });
+  });
+
   group('FileLogSync WebDAV binding', () {
     late HttpServer server;
     final requests = <({String method, String path, String? auth})>[];

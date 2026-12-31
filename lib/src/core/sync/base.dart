@@ -35,7 +35,8 @@ abstract class SyncIface<T extends Mergeable, I> {
   Future<void>? _syncInFlight;
   RemoteStorage<I>? _pendingStorage;
   bool _syncDirty = false;
-  bool _paused = false;
+  int _pauseDepth = 0;
+  bool get _paused => _pauseDepth > 0;
 
   /// Init
   FutureOr<void> init() {}
@@ -197,25 +198,25 @@ abstract class SyncIface<T extends Mergeable, I> {
   /// Cancels any scheduled sync, waits for any in-flight sync to settle, and
   /// suppresses new [sync] calls while [action] runs (e.g. during a reset).
   Future<R> runPaused<R>(Future<R> Function() action) async {
-    _paused = true;
-    _syncTimer?.cancel();
-    _syncTimer = null;
-    _scheduledStorage = null;
-    final scheduled = _scheduledSync;
-    _scheduledSync = null;
-    if (scheduled != null && !scheduled.isCompleted) scheduled.complete();
-    _syncDirty = false;
-    _pendingStorage = null;
-    final inFlight = _syncInFlight;
-    if (inFlight != null) {
-      try {
-        await inFlight;
-      } catch (_) {}
-    }
+    _pauseDepth++;
     try {
+      _syncTimer?.cancel();
+      _syncTimer = null;
+      _scheduledStorage = null;
+      final scheduled = _scheduledSync;
+      _scheduledSync = null;
+      if (scheduled != null && !scheduled.isCompleted) scheduled.complete();
+      _syncDirty = false;
+      _pendingStorage = null;
+      final inFlight = _syncInFlight;
+      if (inFlight != null) {
+        try {
+          await inFlight;
+        } catch (_) {}
+      }
       return await action();
     } finally {
-      _paused = false;
+      _pauseDepth--;
     }
   }
 
