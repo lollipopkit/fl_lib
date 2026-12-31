@@ -97,12 +97,6 @@ final class WebdavSyncFiles implements SyncFiles {
     return made;
   }
 
-  static int? _status(Object e) => switch (e) {
-    WebdavException(:final statusCode) => statusCode,
-    DioException(:final response) => response?.statusCode,
-    _ => null,
-  };
-
   @override
   Future<void> write(String name, Uint8List body) async {
     final safe = _requireSafeSyncFileName(name);
@@ -111,7 +105,7 @@ final class WebdavSyncFiles implements SyncFiles {
     try {
       await client.write('$dir$safe', body);
     } catch (e) {
-      if (_status(e) != HttpStatus.conflict) rethrow;
+      if (Webdav.statusCodeOf(e) != HttpStatus.conflict) rethrow;
       // Parent collection may have been deleted remotely since `_made` ran.
       _made = null;
       await _mkdir();
@@ -127,7 +121,7 @@ final class WebdavSyncFiles implements SyncFiles {
       final (client, dir) = _resolve();
       return await client.read('$dir$safe');
     } catch (e) {
-      if (Webdav.isMissingStatus(_status(e))) return null;
+      if (Webdav.isMissingStatus(Webdav.statusCodeOf(e))) return null;
       rethrow;
     }
   }
@@ -139,7 +133,7 @@ final class WebdavSyncFiles implements SyncFiles {
       final (client, dir) = _resolve();
       files = await client.readDir(dir);
     } catch (e) {
-      if (Webdav.isMissingStatus(_status(e))) return const [];
+      if (Webdav.isMissingStatus(Webdav.statusCodeOf(e))) return const [];
       rethrow;
     }
     return [
@@ -152,11 +146,20 @@ final class WebdavSyncFiles implements SyncFiles {
   @override
   Future<void> delete(String name) async {
     final safe = _requireSafeSyncFileName(name);
+    final (client, dir) = _resolve();
+    final path = '$dir$safe';
     try {
-      final (client, dir) = _resolve();
-      await client.remove('$dir$safe');
+      await client.remove(path);
     } catch (e) {
-      if (!Webdav.isMissingStatus(_status(e))) rethrow;
+      if (await Webdav.isAbsentDeleteError(
+        client,
+        e,
+        targetPath: path,
+        parentDir: dir,
+      )) {
+        return;
+      }
+      rethrow;
     }
   }
 }

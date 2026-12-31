@@ -55,13 +55,61 @@ final class Webdav implements RemoteStorage<String> {
     return '$status · $detail';
   }
 
+  /// Extracts the HTTP status code from a WebDAV or Dio error, if present.
+  static int? statusCodeOf(Object e) => switch (e) {
+    WebdavException(:final statusCode) => statusCode,
+    DioException(:final response) => response?.statusCode,
+    _ => null,
+  };
+
   /// Whether HTTP [status] indicates a missing resource or missing ancestor
-  /// collection (some servers such as Nutstore answer `409 Conflict` when a
-  /// parent folder has not been created yet, or `410 Gone`).
+  /// collection on read-only queries (some servers such as Nutstore answer
+  /// `409 Conflict` when a parent folder has not been created yet, or
+  /// `410 Gone`).
   static bool isMissingStatus(int? status) =>
       status == HttpStatus.notFound ||
       status == HttpStatus.conflict ||
       status == HttpStatus.gone;
+
+  /// Whether a failed `DELETE` [error] indicates that [targetPath] (or its
+  /// ancestor [parentDir]) is already absent rather than a live resource whose
+  /// deletion failed.
+  ///
+  /// `404` and `410` return `true` immediately. `409 Conflict` is verified via
+  /// `PROPFIND` so a failed delete of an existing resource is never silently
+  /// ignored: it returns `true` only when `PROPFIND` confirms the target is
+  /// gone (404/410) or both the target and [parentDir] are missing (e.g.
+  /// Nutstore `409 AncestorsNotFound`). Any 2xx probe (even with empty or
+  /// mismatched multistatus XML), ambiguity, or probe error returns `false` so
+  /// the caller propagates the original error.
+  static Future<bool> isAbsentDeleteError(
+    WebdavClient client,
+    Object error, {
+    required String targetPath,
+    required String parentDir,
+  }) async {
+    final status = statusCodeOf(error);
+    if (status == HttpStatus.notFound || status == HttpStatus.gone) {
+      return true;
+    }
+    if (status != HttpStatus.conflict) return false;
+    try {
+      await client.readProps(targetPath);
+      return false;
+    } catch (e) {
+      final probe = statusCodeOf(e);
+      if (probe == HttpStatus.notFound || probe == HttpStatus.gone) {
+        return true;
+      }
+      if (probe != HttpStatus.conflict) return false;
+    }
+    try {
+      await client.readProps(parentDir);
+      return false;
+    } catch (e) {
+      return isMissingStatus(statusCodeOf(e));
+    }
+  }
 
   /// Verifies that [url] speaks WebDAV under [prefix] with [user]/[pwd].
   ///

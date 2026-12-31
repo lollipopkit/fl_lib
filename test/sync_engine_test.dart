@@ -554,6 +554,71 @@ void main() {
       expect(deleted, isNot(contains('unrelated.txt')));
       expect(deleted.last, 'identity.age');
     });
+
+    test('resetRemote on WebDAV aborts without deleting identity.age when segment DELETE returns 409 on existing file', () async {
+      final deleted = <String>[];
+      final davServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => davServer.close(force: true));
+      davServer.listen((request) async {
+        await request.drain<void>();
+        final res = request.response;
+        if (request.method == 'PROPFIND' && request.uri.path.endsWith('/srvbox_sync/')) {
+          res.statusCode = HttpStatus.multiStatus;
+          res.headers.contentType = ContentType('application', 'xml', charset: 'utf-8');
+          res.write('''<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/identity.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/seg-0123456789abcdef-1.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>''');
+        } else if (request.method == 'PROPFIND' && request.uri.path.endsWith('seg-0123456789abcdef-1.age')) {
+          res.statusCode = HttpStatus.multiStatus;
+          res.headers.contentType = ContentType('application', 'xml', charset: 'utf-8');
+          res.write('''<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/seg-0123456789abcdef-1.age</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>10</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>''');
+        } else if (request.method == 'DELETE') {
+          final name = Uri.decodeFull(request.uri.path).split('/').last;
+          if (name == 'seg-0123456789abcdef-1.age') {
+            res.statusCode = HttpStatus.conflict;
+          } else {
+            deleted.add(name);
+            res.statusCode = HttpStatus.noContent;
+          }
+        } else {
+          res.statusCode = HttpStatus.ok;
+        }
+        await res.close();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await PrefStore.shared.init();
+      FlutterSecureStorage.setMockInitialValues({SecureStoreProps.bakPwd.key: 'pwd'});
+      SecureProp.resetRateLimits();
+      SyncKeyring.resetForTest();
+      SyncKeyring.init(label: 'test sync key');
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${davServer.port}/dav/',
+          user: 'alice',
+          pwd: 'p1',
+        ),
+      );
+      final sync = FileLogSync(
+        remote: () => webdav,
+        folder: 'srvbox_sync',
+        on: () => true,
+        webdavAccount: () => 'alice',
+      );
+
+      await expectLater(
+        sync.resetRemote(webdav),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+      expect(deleted, isNot(contains('identity.age')));
+    });
   });
 
   test('FileLogSync.resetRemote on iCloud lets keyOf recreate key immediately despite stale gather', () async {
