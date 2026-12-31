@@ -55,12 +55,20 @@ final class Webdav implements RemoteStorage<String> {
     return '$status · $detail';
   }
 
+  /// Whether HTTP [status] indicates a missing resource or missing ancestor
+  /// collection (some servers such as Nutstore answer `409 Conflict` when a
+  /// parent folder has not been created yet, or `410 Gone`).
+  static bool isMissingStatus(int? status) =>
+      status == HttpStatus.notFound ||
+      status == HttpStatus.conflict ||
+      status == HttpStatus.gone;
+
   /// Verifies that [url] speaks WebDAV under [prefix] with [user]/[pwd].
   ///
   /// Uses `PROPFIND` rather than `OPTIONS` (`ping`), because plain HTTP roots
   /// commonly answer `OPTIONS` with 200 while rejecting WebDAV methods with
-  /// 405. When [prefix] does not exist yet (404), probes the base collection
-  /// instead.
+  /// 405. When [prefix] does not exist yet (404/409/410), probes the base
+  /// collection instead.
   static Future<void> test(
     String url,
     String user,
@@ -90,7 +98,7 @@ final class Webdav implements RemoteStorage<String> {
     try {
       probed = await client.readProps(prefix, cancelToken: cancelToken);
     } on WebdavException catch (e) {
-      if (e.statusCode != 404) rethrow;
+      if (!isMissingStatus(e.statusCode)) rethrow;
     }
     probed ??= await client.readProps('/', cancelToken: cancelToken);
     if (probed == null || !probed.isDir) {
@@ -177,7 +185,7 @@ final class Webdav implements RemoteStorage<String> {
       return await client!.exists(prefix + safe);
     } on WebdavException catch (e) {
       // How some servers say that the folder it would be in is not there.
-      if (e.statusCode case HttpStatus.conflict || HttpStatus.gone) {
+      if (isMissingStatus(e.statusCode)) {
         return false;
       }
       rethrow;
@@ -213,7 +221,13 @@ final class Webdav implements RemoteStorage<String> {
   /// {@macro webdav_client}
   @override
   Future<List<String>> list() async {
-    final list = await client!.readDir(prefix);
+    final List<WebdavFile> list;
+    try {
+      list = await client!.readDir(prefix);
+    } on WebdavException catch (e) {
+      if (isMissingStatus(e.statusCode)) return const [];
+      rethrow;
+    }
     final names = <String>[];
     for (final item in list) {
       final name = item.name;
