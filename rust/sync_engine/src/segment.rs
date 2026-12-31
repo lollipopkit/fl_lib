@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::engine::{self, Core, Naming, Run};
+use crate::engine::{self, Core, Naming, Run, SnapshotOps};
 use crate::{BlobStore, Error, Host, Listed, Result, Seal, now_ms};
 
 /// A folder only this app writes to, on WebDAV or iCloud. Its [put_blob]
@@ -76,6 +76,12 @@ enum SnapshotRead {
     Applied,
     Pending,
     Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapWritten {
+    Written,
+    Skipped(String),
 }
 
 /// A folder's files, by kind.
@@ -165,7 +171,9 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let read = self.core.reading(&run, read).await;
         self.push(&run, &listed).await?;
         read?;
-        self.write_snapshot(&run).await?;
+        if let SnapWritten::Skipped(reason) = self.write_snapshot(&run).await? {
+            return Err(Error::Host(format!("no snapshot written: {reason}")));
+        }
         Ok(())
     }
 
@@ -196,8 +204,8 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         }
         let fresh = Listing::of(self.files.blobs(String::new()).await?);
         self.push(&run, &fresh).await?;
-        if !self.write_snapshot(&run).await? {
-            return Err(Error::Host("no snapshot written".into()));
+        if let SnapWritten::Skipped(reason) = self.write_snapshot(&run).await? {
+            return Err(Error::Host(format!("no snapshot written: {reason}")));
         }
         Ok(())
     }
@@ -430,7 +438,8 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         let sent = core.get_hlc(SENT).await?;
         let all = if joining { core.host.all().await? } else { core.host.pending(sent).await? };
         let carried: Vec<_> = all.iter().filter(|r| run.carries(&r.c)).cloned().collect();
-        let (ops, complete) = core.ops_of(&carried).await?;
+        let (ops, unread) = core.ops_of(&carried).await?;
+        let complete = unread.is_none();
         // A record that could not be read stops the send just before it.
         let stopped = ops.last().map(|op| op.h);
         let stamped: Vec<_> = if complete { all } else { all.into_iter().filter(|r| stopped.is_some_and(|h| r.h <= h)).collect() };
@@ -464,12 +473,16 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
     }
 
     /// Writes this device's snapshot: what it holds, and how far it read.
-    /// Returns `false` if skipped because a local record could not be read.
-    async fn write_snapshot(&self, run: &Run<'_>) -> Result<bool> {
+    async fn write_snapshot(&self, run: &Run<'_>) -> Result<SnapWritten> {
         let core = &self.core;
-        let Some(ops) = core.snapshot_ops(run).await? else {
-            core.host.warn("Sync snapshot left: a record could not be read".into());
-            return Ok(false);
+        let ops = match core.snapshot_ops(run).await? {
+            SnapshotOps::Ready(ops) => ops,
+            SnapshotOps::Unread { c, id } => {
+                core.host.warn(format!("Sync snapshot left: {c}/{id} could not be read"));
+                // Keep raw record ids out of returned errors so telemetry/UI only
+                // sees the collection name.
+                return Ok(SnapWritten::Skipped(format!("{c} record could not be read")));
+            }
         };
         let mine = self.mine().await?;
         let mut covers = Map::new();
@@ -494,7 +507,7 @@ impl<H: Host, F: Files, S: Seal> SegmentSync<H, F, S> {
         // Keep older blobs for the segment retention window so older segments
         // written before a key rotation stay readable.
         core.sweep_blobs(named, SEGMENT_MAX_MS).await;
-        Ok(true)
+        Ok(SnapWritten::Written)
     }
 
     /// Removes this device's segments the snapshots cover, all but the last

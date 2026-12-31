@@ -57,6 +57,12 @@ pub(crate) struct Run<'a> {
     pub not_carried: HashSet<String>,
 }
 
+/// The result of reading all local records for a snapshot.
+pub(crate) enum SnapshotOps {
+    Ready(Vec<Op>),
+    Unread { c: String, id: String },
+}
+
 impl Run<'_> {
     pub fn carries(&self, c: &str) -> bool {
         !self.not_carried.contains(c)
@@ -134,9 +140,9 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
 
     // Records as ops.
 
-    /// [records] (the oldest first) as ops; `complete` false when one could
-    /// not be read now: the ops are those before it.
-    pub async fn ops_of(&self, records: &[Stamped]) -> Result<(Vec<Op>, bool)> {
+    /// [records] (the oldest first) as ops; the first unread `(collection, id)`
+    /// when one could not be read now (ops holds those before it).
+    pub async fn ops_of(&self, records: &[Stamped]) -> Result<(Vec<Op>, Option<(String, String)>)> {
         let mut sender = Sender::default();
         let mut ops = Vec::new();
         for chunk in records.chunks(READ_CHUNK) {
@@ -146,7 +152,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
             }
             for (r, d) in chunk.iter().zip(read) {
                 let d = match d {
-                    Read::Unread => return Ok((ops, false)),
+                    Read::Unread => return Ok((ops, Some((r.c.clone(), r.id.clone())))),
                     Read::Silent => continue,
                     Read::Gone => None,
                     Read::Value(v) => Some(v),
@@ -154,7 +160,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 ops.push(sender.send(self, Op { c: r.c.clone(), id: r.id.clone(), h: r.h, d }).await?);
             }
         }
-        Ok((ops, true))
+        Ok((ops, None))
     }
 
     /// The blob of the op stamped [h].
@@ -258,14 +264,14 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
     }
 
     /// What this device holds as a snapshot holds it: its records it syncs,
-    /// and what it keeps for the others ([Host::pass]); `None` when a record
-    /// could not be read.
-    pub async fn snapshot_ops(&self, run: &Run<'_>) -> Result<Option<Vec<Op>>> {
+    /// and what it keeps for the others ([Host::pass]); [SnapshotOps::Unread]
+    /// naming the record that could not be read.
+    pub async fn snapshot_ops(&self, run: &Run<'_>) -> Result<SnapshotOps> {
         self.host.stamp().await?;
         let all: Vec<Stamped> = self.host.all().await?.into_iter().filter(|r| run.carries(&r.c)).collect();
-        let (mut ops, complete) = self.ops_of(&all).await?;
-        if !complete {
-            return Ok(None);
+        let (mut ops, unread) = self.ops_of(&all).await?;
+        if let Some((c, id)) = unread {
+            return Ok(SnapshotOps::Unread { c, id });
         }
         // Kept for the others: what this device does not sync, and what it
         // does not keep (a newer build's collections).
@@ -276,7 +282,7 @@ impl<H: Host, B: BlobStore, S: Seal> Core<H, B, S> {
                 ops.push(sender.send(self, op).await?);
             }
         }
-        Ok(Some(ops))
+        Ok(SnapshotOps::Ready(ops))
     }
 
     /// The ops that win over what is here written, then [state] set. Without

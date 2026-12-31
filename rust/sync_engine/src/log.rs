@@ -10,7 +10,7 @@ use fl_sync::Hlc;
 use serde_json::Map;
 use tokio::sync::watch;
 
-use crate::engine::{self, Core, Naming, Run};
+use crate::engine::{self, Core, Naming, Run, SnapshotOps};
 use crate::{BlobStore, Error, Host, Result, Seal, now_ms};
 
 /// Where the log is kept (LK Cloud's `/v2/sync/{app}/log`).
@@ -68,14 +68,14 @@ const PARTIAL: &str = "partial";
 /// blob it names may have been swept meanwhile.
 const UNANSWERED_MAX_MS: i64 = 12 * 3600 * 1000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SnapWritten {
     /// This device's snapshot was accepted by the server.
     Written,
     /// Another snapshot at or past `cursor` was already there (`sync_snapshot_stale`).
     AlreadyCovered,
     /// No snapshot could be written (`cursor == 0` or an unread local record).
-    Skipped,
+    Skipped(String),
 }
 
 #[derive(Clone)]
@@ -193,7 +193,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             match self.write_snapshot(run).await? {
                 SnapWritten::Written => return Ok(()),
                 SnapWritten::AlreadyCovered => continue,
-                SnapWritten::Skipped => return Err(Error::Host("no snapshot written".into())),
+                SnapWritten::Skipped(reason) => return Err(Error::Host(format!("no snapshot written: {reason}"))),
             }
         }
         Err(Error::Host("snapshot stayed stale after retries".into()))
@@ -264,7 +264,8 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let sent = core.get_hlc(SENT).await?;
         let all = if joining { core.host.all().await? } else { core.host.pending(sent).await? };
         let carried: Vec<_> = all.iter().filter(|r| run.carries(&r.c)).cloned().collect();
-        let (ops, complete) = core.ops_of(&carried).await?;
+        let (ops, unread) = core.ops_of(&carried).await?;
+        let complete = unread.is_none();
         // A record that could not be read stops the send just before it, so it
         // and what follows are read again next time.
         let stopped = ops.last().map(|op| op.h);
@@ -290,7 +291,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let mut snapped = false;
         if compact {
             self.pull_in(run).await?;
-            snapped = self.write_snapshot(run).await? == SnapWritten::Written;
+            snapped = matches!(self.write_snapshot(run).await?, SnapWritten::Written);
         }
         Ok(snapped)
     }
@@ -312,7 +313,7 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
             let appended = match self.transport.append(batch.key.clone(), batch.body.clone()).await {
                 Err(Error::LogFull) if !compacted => {
                     self.pull_in(run).await?;
-                    if self.write_snapshot(run).await? == SnapWritten::Skipped {
+                    if matches!(self.write_snapshot(run).await?, SnapWritten::Skipped(_)) {
                         return Err(Error::LogFull);
                     }
                     compacted = true;
@@ -342,11 +343,16 @@ impl<H: Host, T: LogTransport, S: Seal> LogSync<H, T, S> {
         let core = &self.core;
         let cursor = core.get_int(CURSOR).await?;
         if cursor == 0 {
-            return Ok(SnapWritten::Skipped);
+            return Ok(SnapWritten::Skipped("cursor is 0".into()));
         }
-        let Some(ops) = core.snapshot_ops(run).await? else {
-            core.host.warn("Sync snapshot left: a record could not be read".into());
-            return Ok(SnapWritten::Skipped);
+        let ops = match core.snapshot_ops(run).await? {
+            SnapshotOps::Ready(ops) => ops,
+            SnapshotOps::Unread { c, id } => {
+                core.host.warn(format!("Sync snapshot left: {c}/{id} could not be read"));
+                // Keep raw record ids out of returned errors so telemetry/UI only
+                // sees the collection name.
+                return Ok(SnapWritten::Skipped(format!("{c} record could not be read")));
+            }
         };
         let body = core.seal.seal(&engine::encode(&ops, Map::new())?)?;
         if !self.transport.put_snapshot(cursor, body).await? {

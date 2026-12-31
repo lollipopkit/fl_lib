@@ -23,6 +23,7 @@ struct HostState {
     passed: BTreeMap<(String, String, String), Op>,
     not_carried: HashSet<String>,
     unread: HashSet<(String, String)>,
+    silent: HashSet<(String, String)>,
     /// Collections this build does not keep (a newer one's).
     unkept: HashSet<String>,
     warnings: Vec<String>,
@@ -85,6 +86,9 @@ impl Host for MemHost {
             .map(|k| {
                 if s.unread.contains(&k) {
                     return Read::Unread;
+                }
+                if s.silent.contains(&k) {
+                    return Read::Silent;
                 }
                 match s.records.get(&k) {
                     Some((_, Some(v))) => Read::Value(v.clone()),
@@ -1698,4 +1702,114 @@ fn a_dart_batch_reads() {
     assert_eq!(ops[0].d, Some(json!("dark")));
     assert_eq!(ops[1].d, None);
     assert_eq!(ops[1].h.device, 42);
+}
+
+#[tokio::test]
+async fn silent_record_does_not_block_push_snapshot_or_rotate() {
+    // LogSync: a silent record neither holds back later records nor blocks snapshot/rotate.
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    let ka = a.key(&file).await.unwrap();
+    let la = a.log(&log, &file).await;
+    a.host.edit("theme", "removed", Some(json!({"name": "old"})));
+    a.host.lock().silent.insert(("theme".into(), "removed".into()));
+    a.host.edit("k", "after", Some(json!(2)));
+    la.sync().await.unwrap();
+    la.rotate(async { ka.rotate().await }).await.unwrap();
+    assert!(log.lock().snapshot.is_some());
+    assert!(a.host.lock().warnings.is_empty());
+
+    log.drop_covered();
+    b.log(&log, &file).await.sync().await.unwrap();
+    assert_eq!(b.host.value("k", "after"), Some(json!(2)));
+    assert_eq!(b.host.value("theme", "removed"), None);
+
+    // SegmentSync: same guarantee for folder-backed sync.
+    let (files, seg_file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let (c, d) = (Device::new("pw"), Device::new("pw"));
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*c.host, "dav").await.unwrap();
+    let kc = c.key(&seg_file).await.unwrap();
+    let sc = c.segments(&files, &seg_file).await;
+    c.host.edit("theme", "removed", Some(json!({"name": "old"})));
+    c.host.lock().silent.insert(("theme".into(), "removed".into()));
+    c.host.edit("k", "after", Some(json!(3)));
+    sc.sync().await.unwrap();
+    sc.rotate(async { kc.rotate().await }).await.unwrap();
+    assert!(c.host.lock().warnings.is_empty());
+
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*d.host, "dav").await.unwrap();
+    d.segments(&files, &seg_file).await.sync().await.unwrap();
+    assert_eq!(d.host.value("k", "after"), Some(json!(3)));
+    assert_eq!(d.host.value("theme", "removed"), None);
+}
+
+#[tokio::test]
+async fn unread_record_names_collection_in_error_and_id_in_local_warning() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let a = Device::new("pw");
+    let ka = a.key(&file).await.unwrap();
+    let la = a.log(&log, &file).await;
+    a.host.edit("theme", "broken", Some(json!({"name": "x"})));
+    a.host.lock().unread.insert(("theme".into(), "broken".into()));
+    let err = la.rotate(async { ka.rotate().await }).await.unwrap_err();
+    assert_eq!(err, Error::Host("no snapshot written: theme record could not be read".into()));
+    assert!(a.host.lock().warnings.iter().any(|w| w == "Sync snapshot left: theme/broken could not be read"));
+
+    let (files, seg_file) = (Arc::new(MemFiles::default()), Arc::new(MemKeyFile::default()));
+    let b = Device::new("pw");
+    SegmentSync::<MemHost, MemFiles, SyncKey>::bind(&*b.host, "dav").await.unwrap();
+    let kb = b.key(&seg_file).await.unwrap();
+    let sb = b.segments(&files, &seg_file).await;
+    b.host.edit("skill", "locked", Some(json!({"name": "y"})));
+    b.host.lock().unread.insert(("skill".into(), "locked".into()));
+    let err = sb.rotate(async { kb.rotate().await }).await.unwrap_err();
+    assert_eq!(err, Error::Host("no snapshot written: skill record could not be read".into()));
+    assert!(b.host.lock().warnings.iter().any(|w| w == "Sync snapshot left: skill/locked could not be read"));
+
+    // SegmentSync::compact also reports the skipped snapshot instead of succeeding silently.
+    let err = sb.compact().await.unwrap_err();
+    assert_eq!(err, Error::Host("no snapshot written: skill record could not be read".into()));
+}
+
+#[tokio::test]
+async fn mixed_silent_value_and_unread_stops_push_at_unread_only() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    let (a, b) = (Device::new("pw"), Device::new("pw"));
+    let la = a.log(&log, &file).await;
+    a.host.edit("theme", "gone", Some(json!(0)));
+    a.host.lock().silent.insert(("theme".into(), "gone".into()));
+    a.host.edit("k", "before", Some(json!(1)));
+    a.host.edit("skill", "blocked", Some(json!(2)));
+    a.host.lock().unread.insert(("skill".into(), "blocked".into()));
+    a.host.edit("k", "after", Some(json!(3)));
+
+    la.sync().await.unwrap();
+    let lb = b.log(&log, &file).await;
+    lb.sync().await.unwrap();
+    assert_eq!(b.host.value("k", "before"), Some(json!(1)));
+    assert_eq!(b.host.value("skill", "blocked"), None);
+    assert_eq!(b.host.value("k", "after"), None);
+
+    // Once the unread record clears, both it and the record after it are sent.
+    a.host.lock().unread.clear();
+    la.sync().await.unwrap();
+    lb.sync().await.unwrap();
+    assert_eq!(b.host.value("skill", "blocked"), Some(json!(2)));
+    assert_eq!(b.host.value("k", "after"), Some(json!(3)));
+}
+
+#[tokio::test]
+async fn log_full_compaction_with_unread_returns_log_full_and_logs_record() {
+    let (log, file) = (MemLog::new(), Arc::new(MemKeyFile::default()));
+    log.lock().full_after = Some(1);
+    let a = Device::new("pw");
+    let la = a.log(&log, &file).await;
+    a.host.edit("theme", "secret-id", Some(json!(1)));
+    la.sync().await.unwrap();
+
+    a.host.lock().unread.insert(("theme".into(), "secret-id".into()));
+    a.host.edit("k", "next", Some(json!(2)));
+    let err = la.sync().await.unwrap_err();
+    assert_eq!(err, Error::LogFull);
+    assert!(a.host.lock().warnings.iter().any(|w| w == "Sync snapshot left: theme/secret-id could not be read"));
 }

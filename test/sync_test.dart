@@ -167,6 +167,29 @@ void main() {
       );
     });
   }
+
+  test('overlapping runPaused keeps sync paused until every paused call completes', () async {
+    final remote = _TestRemoteStorage();
+    final sync = _TestSync(remote);
+    final firstGate = Completer<void>();
+    final secondGate = Completer<void>();
+
+    final first = sync.runPaused(() => firstGate.future);
+    final second = sync.runPaused(() => secondGate.future);
+    secondGate.complete();
+    await second;
+
+    // First runPaused is still active: sync must still be suppressed.
+    await sync.sync(throttleMilli: 0);
+    expect(remote.uploadCount, 0);
+
+    firstGate.complete();
+    await first;
+
+    // Once all paused calls exit, sync runs normally again.
+    await sync.sync(throttleMilli: 0);
+    expect(remote.uploadCount, 1);
+  });
 }
 
 final class _TestSync extends SyncIface<_TestMergeable, String> {
