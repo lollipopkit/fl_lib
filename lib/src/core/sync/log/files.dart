@@ -33,12 +33,27 @@ String _requireSafeSyncFileName(String name) {
   return name;
 }
 
+/// Segment and snapshot files recognized by `SegmentSync::Listing::of`.
+/// Shared by [FilesKeyFile.canCreate] so stray/conflict copies never
+/// permanently block key creation after a reset.
+final _syncDataPattern = RegExp(
+  r'^(seg-[0-9a-f]{16}-[0-9]+|snap-[0-9a-f]{16})\.age$',
+);
+
 final _syncArtifactPattern = RegExp(
   r'^(seg-[0-9a-f]{16}-[0-9]+|snap-[0-9a-f]{16}|op-[0-9a-f]+(?:-[0-9a-f]+)*)\.age$',
 );
 
+/// Cloud-drive conflict duplicate of a sync artifact (e.g. `snap-<hex> 2.age`,
+/// `snap-<hex> 2 2.age`, `identity 2.age`), cleaned up during remote reset.
+final _syncConflictCopyPattern = RegExp(
+  r'^(identity|seg-[0-9a-f]{16}-[0-9]+|snap-[0-9a-f]{16}|op-[0-9a-f]+(?:-[0-9a-f]+)*)(?: [0-9]+)+\.age$',
+);
+
 bool _isSyncArtifactName(String name) =>
-    name == FilesKeyFile._name || _syncArtifactPattern.hasMatch(name);
+    name == FilesKeyFile._name ||
+    _syncArtifactPattern.hasMatch(name) ||
+    _syncConflictCopyPattern.hasMatch(name);
 
 /// [run] with a path inside a dedicated temp directory, removed after.
 Future<T> _withTempFile<T>(String name, Future<T> Function(String path) run) async {
@@ -139,9 +154,20 @@ final class WebdavSyncFiles implements SyncFiles {
 
 /// The segment sync's folder in the app's iCloud container: `<folder>/`.
 final class ICloudSyncFiles implements SyncFiles {
-  ICloudSyncFiles(this._icloud, String folder) : _dir = '$folder/';
+  ICloudSyncFiles(this._icloud, String folder)
+    : _folder = _stripTrailingSlashes(folder),
+      _dir = '${_stripTrailingSlashes(folder)}/';
+
+  static String _stripTrailingSlashes(String path) {
+    var s = path;
+    while (s.endsWith('/')) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
 
   final ICloud _icloud;
+  final String _folder;
   final String _dir;
 
   /// A download iCloud says nothing of for this long fails, and is tried
@@ -166,7 +192,8 @@ final class ICloudSyncFiles implements SyncFiles {
         await _icloud.download(relativePath: '$_dir$safe', localPath: path, idle: _downloadIdle);
       } on TimeoutException {
         rethrow;
-      } catch (_) {
+      } catch (e) {
+        if (ICloud.isNotFound(e)) return null;
         if (!await _icloud.exists('$_dir$safe')) return null;
         rethrow;
       }
@@ -175,17 +202,63 @@ final class ICloudSyncFiles implements SyncFiles {
   }
 
   @override
-  Future<List<({String name, DateTime? at})>> list(String prefix) async => [
-    for (final f in await _icloud.list())
-      if (!f.isDirectory && f.relativePath.startsWith('$_dir$prefix'))
-        if (_isSafeSyncFileName(f.relativePath.substring(_dir.length)))
-          (name: f.relativePath.substring(_dir.length), at: f.contentChangeDate),
-  ];
+  Future<List<({String name, DateTime? at})>> list(String prefix) async {
+    final byName = <String, DateTime?>{};
+    // Spotlight query (filtered for recent local deletes) for timestamps and
+    // remote document promises not yet placeholder'd locally.
+    for (final f in await _icloud.list()) {
+      if (!f.isDirectory && f.relativePath.startsWith('$_dir$prefix')) {
+        final name = f.relativePath.substring(_dir.length);
+        if (_isSafeSyncFileName(name)) {
+          final existing = byName[name];
+          final incoming = f.contentChangeDate;
+          if (!byName.containsKey(name) ||
+              (incoming != null && (existing == null || incoming.isAfter(existing)))) {
+            byName[name] = incoming;
+          }
+        }
+      }
+    }
+    // Direct filesystem listing for immediate consistency after local writes
+    // and `.name.icloud` placeholders.
+    for (final item in await _icloud.listContents(relativePath: _folder)) {
+      if (!item.isDirectory && item.relativePath.startsWith('$_dir$prefix')) {
+        final name = item.relativePath.substring(_dir.length);
+        if (_isSafeSyncFileName(name)) {
+          byName.putIfAbsent(name, () => null);
+        }
+      }
+    }
+    return [for (final e in byName.entries) (name: e.key, at: e.value)];
+  }
 
   @override
   Future<void> delete(String name) async {
     final safe = _requireSafeSyncFileName(name);
-    await _icloud.delete('$_dir$safe');
+    try {
+      await _icloud.delete('$_dir$safe');
+    } catch (e) {
+      if (!ICloud.isNotFound(e)) rethrow;
+    }
+  }
+
+  /// Removes all sync artifacts in `<folder>/` (deleting non-key files first
+  /// and `identity.age` last so a failed reset leaves the key intact beside
+  /// any remaining data), then removes the folder itself to clear empty/stray
+  /// state and suppress stale Spotlight entries.
+  Future<void> clearFolder() async {
+    final files = [
+      for (final f in await list(''))
+        if (_isSafeSyncFileName(f.name) && _isSyncArtifactName(f.name)) f,
+    ];
+    for (final f in files) {
+      if (f.name == FilesKeyFile._name) continue;
+      await delete(f.name);
+    }
+    if (files.any((f) => f.name == FilesKeyFile._name)) {
+      await delete(FilesKeyFile._name);
+    }
+    await _icloud.deleteDirectory(_folder);
   }
 }
 
@@ -217,7 +290,7 @@ final class FilesKeyFile implements SyncKeyFile {
   /// its key may not have arrived yet.
   @override
   Future<bool> canCreate() async =>
-      !(await _files.list('')).any((f) => f.name.startsWith('seg-') || f.name.startsWith('snap-'));
+      !(await _files.list('')).any((f) => _syncDataPattern.hasMatch(f.name));
 
   @override
   Future<String?> write(Uint8List body, {required String? ifVersion}) async {
@@ -638,18 +711,22 @@ final class FileLogSync {
         running.value = false;
         await _drainActiveRuns();
       }
-      final files = [
-        for (final f in await store.files.list(''))
-          if (_isSafeSyncFileName(f.name) && _isSyncArtifactName(f.name)) f,
-      ];
-      // Delete non-key files first and identity.age last so a mid-reset network
-      // failure leaves identity.age intact and preserves local cursor state.
-      for (final f in files) {
-        if (f.name == FilesKeyFile._name) continue;
-        await store.files.delete(f.name);
-      }
-      if (files.any((f) => f.name == FilesKeyFile._name)) {
-        await store.files.delete(FilesKeyFile._name);
+      if (store.files case final ICloudSyncFiles icFiles) {
+        await icFiles.clearFolder();
+      } else {
+        final files = [
+          for (final f in await store.files.list(''))
+            if (_isSafeSyncFileName(f.name) && _isSyncArtifactName(f.name)) f,
+        ];
+        // Delete non-key files first and identity.age last so a mid-reset network
+        // failure leaves identity.age intact and preserves local cursor state.
+        for (final f in files) {
+          if (f.name == FilesKeyFile._name) continue;
+          await store.files.delete(f.name);
+        }
+        if (files.any((f) => f.name == FilesKeyFile._name)) {
+          await store.files.delete(FilesKeyFile._name);
+        }
       }
       await SyncKeyring.wipe(store.id);
       if (affectsActive) {

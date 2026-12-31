@@ -5,9 +5,12 @@ import 'dart:typed_data';
 import 'package:fl_lib/fl_lib.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:icloud_storage_plus/icloud_storage.dart';
+import 'package:icloud_storage_plus/icloud_storage_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webdav_client_plus/webdav_client_plus.dart';
 
+import 'fake_icloud_platform.dart';
 import 'rust_lib.dart';
 
 /// A folder in memory, as WebDAV keeps one.
@@ -484,5 +487,150 @@ void main() {
         isTrue,
       );
     });
+
+    test('resetRemote on WebDAV deletes conflict duplicates before identity.age', () async {
+      final deleted = <String>[];
+      final davServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => davServer.close(force: true));
+      davServer.listen((request) async {
+        await request.drain<void>();
+        if (request.method == 'PROPFIND') {
+          request.response.statusCode = HttpStatus.multiStatus;
+          request.response.headers.contentType = ContentType('application', 'xml', charset: 'utf-8');
+          request.response.write('''<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/identity.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/identity%202.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/snap-0123456789abcdef.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/snap-0123456789abcdef%202.age</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/lpkt-apps/srvbox_sync/unrelated.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>''');
+          await request.response.close();
+          return;
+        }
+        if (request.method == 'DELETE') {
+          deleted.add(Uri.decodeFull(request.uri.path).split('/').last);
+          request.response.statusCode = HttpStatus.noContent;
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = HttpStatus.ok;
+        await request.response.close();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await PrefStore.shared.init();
+      FlutterSecureStorage.setMockInitialValues({SecureStoreProps.bakPwd.key: 'pwd'});
+      SecureProp.resetRateLimits();
+      SyncKeyring.resetForTest();
+      SyncKeyring.init(label: 'test sync key');
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${davServer.port}/dav/',
+          user: 'alice',
+          pwd: 'p1',
+        ),
+      );
+      final sync = FileLogSync(
+        remote: () => webdav,
+        folder: 'srvbox_sync',
+        on: () => true,
+        webdavAccount: () => 'alice',
+      );
+
+      await sync.resetRemote(webdav);
+
+      expect(
+        deleted,
+        containsAll([
+          'identity 2.age',
+          'snap-0123456789abcdef.age',
+          'snap-0123456789abcdef 2.age',
+          'identity.age',
+        ]),
+      );
+      expect(deleted, isNot(contains('unrelated.txt')));
+      expect(deleted.last, 'identity.age');
+    });
+  });
+
+  test('FileLogSync.resetRemote on iCloud lets keyOf recreate key immediately despite stale gather', () async {
+    SharedPreferences.setMockInitialValues({});
+    await PrefStore.shared.init();
+    FlutterSecureStorage.setMockInitialValues({SecureStoreProps.bakPwd.key: 'pwd'});
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'test sync key');
+
+    final original = ICloudStoragePlatform.instance;
+    final fake = FakeICloudPlatform();
+    ICloudStoragePlatform.instance = fake;
+    addTearDown(() {
+      ICloudStoragePlatform.instance = original;
+      SyncKeyring.resetForTest();
+    });
+
+    final icloud = ICloud(containerId: 'iCloud.test.reset.e2e');
+    final sync = FileLogSync(
+      remote: () => icloud,
+      folder: 'srvbox_sync',
+      on: () => false,
+    );
+
+    // Seed initial key, evicted segment, snapshot, and conflict duplicate.
+    await sync.keyOf(icloud);
+    fake.putDisk('srvbox_sync/seg-0123456789abcdef-1.age', utf8.encode('seg'), evicted: true);
+    fake.putDisk('srvbox_sync/snap-0123456789abcdef.age', utf8.encode('snap'));
+    fake.putDisk('srvbox_sync/snap-0123456789abcdef 2.age', utf8.encode('dup'));
+    fake.freezeGatherSnapshot();
+    final oldIdentity = List<int>.from(fake.disk['srvbox_sync/identity.age']!.bytes);
+
+    await sync.resetRemote(icloud);
+    expect(fake.deletedPaths.where((p) => p.startsWith('srvbox_sync/')).last, 'srvbox_sync/identity.age');
+
+    final recreated = await sync.keyOf(icloud);
+    expect(recreated, isNotNull);
+    expect(fake.disk.keys, ['srvbox_sync/identity.age']);
+    expect(fake.disk['srvbox_sync/identity.age']!.bytes, isNot(oldIdentity));
+  });
+
+  test('FileLogSync.resetRemote on iCloud preserves identity.age and keyring when delete fails', () async {
+    SharedPreferences.setMockInitialValues({});
+    await PrefStore.shared.init();
+    FlutterSecureStorage.setMockInitialValues({SecureStoreProps.bakPwd.key: 'pwd'});
+    SecureProp.resetRateLimits();
+    SyncKeyring.resetForTest();
+    SyncKeyring.init(label: 'test sync key');
+
+    final original = ICloudStoragePlatform.instance;
+    final fake = FakeICloudPlatform();
+    ICloudStoragePlatform.instance = fake;
+    addTearDown(() {
+      ICloudStoragePlatform.instance = original;
+      SyncKeyring.resetForTest();
+    });
+
+    final icloud = ICloud(containerId: 'iCloud.test.reset.err');
+    final sync = FileLogSync(
+      remote: () => icloud,
+      folder: 'srvbox_sync',
+      on: () => false,
+    );
+
+    await sync.keyOf(icloud);
+    fake.putDisk('srvbox_sync/seg-0123456789abcdef-1.age', utf8.encode('seg'));
+    fake.deleteError = const ICloudContainerAccessException(
+      operation: 'delete',
+      retryable: false,
+      message: 'Signed out',
+    );
+
+    await expectLater(
+      sync.resetRemote(icloud),
+      throwsA(isA<ICloudContainerAccessException>()),
+    );
+    expect(fake.disk.containsKey('srvbox_sync/identity.age'), isTrue);
   });
 }
