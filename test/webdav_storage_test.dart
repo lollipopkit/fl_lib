@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart' show RequestOptions, Response;
 import 'package:fl_lib/fl_lib.dart';
@@ -407,6 +408,196 @@ void main() {
         await expectLater(syncFiles.delete(bad), throwsArgumentError);
         await expectLater(syncFiles.read(bad), throwsArgumentError);
       }
+    });
+  });
+
+  group('WebDAV missing-ancestor 409/410 handling (SERVERBOX-29O / SERVERBOX-29J)', () {
+    test('Webdav.isMissingStatus recognizes 404, 409, and 410 only', () {
+      for (final s in [HttpStatus.notFound, HttpStatus.conflict, HttpStatus.gone]) {
+        expect(Webdav.isMissingStatus(s), isTrue, reason: '$s');
+      }
+      for (final s in [
+        null,
+        HttpStatus.ok,
+        HttpStatus.unauthorized,
+        HttpStatus.forbidden,
+        HttpStatus.methodNotAllowed,
+        HttpStatus.internalServerError,
+      ]) {
+        expect(Webdav.isMissingStatus(s), isFalse, reason: '$s');
+      }
+    });
+
+    test('Webdav.test falls back to base collection when prefix returns 409 or 410', () async {
+      for (final prefixStatus in [HttpStatus.conflict, HttpStatus.gone]) {
+        final seen = <String>[];
+        final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => srv.close(force: true));
+        srv.listen((request) async {
+          seen.add('${request.method} ${request.uri.path}');
+          await request.drain<void>();
+          final res = request.response;
+          if (request.uri.path == '/dav/lpkt-apps/') {
+            res.statusCode = prefixStatus;
+          } else if (request.method == 'PROPFIND' && request.uri.path == '/dav/') {
+            res.statusCode = 207;
+            res.headers.contentType = ContentType('application', 'xml');
+            res.write(_rootProp);
+          } else {
+            res.statusCode = HttpStatus.methodNotAllowed;
+          }
+          await res.close();
+        });
+
+        await Webdav.test('http://127.0.0.1:${srv.port}/dav/', 'user', 'pwd');
+        expect(seen, ['PROPFIND /dav/lpkt-apps/', 'PROPFIND /dav/'], reason: '$prefixStatus');
+      }
+    });
+
+    test('Webdav.list and WebdavSyncFiles treat 404/409/410 as absent and rethrow 401/500', () async {
+      var status = HttpStatus.conflict;
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      srv.listen((request) async {
+        await request.drain<void>();
+        request.response.statusCode = status;
+        await request.response.close();
+      });
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      final syncFiles = WebdavSyncFiles(() => webdav, 'srvbox_sync');
+
+      for (status in [HttpStatus.notFound, HttpStatus.conflict, HttpStatus.gone]) {
+        expect(await webdav.list(), isEmpty, reason: 'list $status');
+        expect(await syncFiles.read('identity.age'), isNull, reason: 'read $status');
+        expect(await syncFiles.list(''), isEmpty, reason: 'sync list $status');
+        await syncFiles.delete('identity.age');
+      }
+
+      for (status in [HttpStatus.unauthorized, HttpStatus.internalServerError]) {
+        await expectLater(webdav.list(), throwsA(isA<WebdavException<Object?>>()));
+        await expectLater(syncFiles.read('identity.age'), throwsA(isA<WebdavException<Object?>>()));
+        await expectLater(syncFiles.list(''), throwsA(isA<WebdavException<Object?>>()));
+        await expectLater(syncFiles.delete('identity.age'), throwsA(isA<WebdavException<Object?>>()));
+      }
+    });
+
+    test('WebdavSyncFiles.write recreates folder and retries once when PUT returns 409', () async {
+      var folderExists = false;
+      var mkcolCount = 0;
+      var putCount = 0;
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      srv.listen((request) async {
+        await request.drain<void>();
+        final res = request.response;
+        if (request.method == 'MKCOL') {
+          mkcolCount++;
+          folderExists = true;
+          res.statusCode = HttpStatus.created;
+        } else if (request.method == 'PUT') {
+          putCount++;
+          if (putCount == 2) {
+            // Simulate remote folder disappearing between `_createParent` and `PUT`.
+            folderExists = false;
+          }
+          res.statusCode = folderExists ? HttpStatus.created : HttpStatus.conflict;
+        } else {
+          res.statusCode = HttpStatus.ok;
+        }
+        await res.close();
+      });
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      final syncFiles = WebdavSyncFiles(() => webdav, 'srvbox_sync');
+
+      await syncFiles.write('identity.age', Uint8List.fromList([1]));
+      final mkcolBefore = mkcolCount;
+      await syncFiles.write('seg-1.age', Uint8List.fromList([2]));
+
+      expect(putCount, 3);
+      expect(mkcolCount, greaterThan(mkcolBefore));
+    });
+
+    test('WebdavSyncFiles.write rethrows when retry PUT still returns 409 or retry MKCOL fails', () async {
+      var putCount = 0;
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv.close(force: true));
+      srv.listen((request) async {
+        await request.drain<void>();
+        final res = request.response;
+        if (request.method == 'MKCOL') {
+          res.statusCode = HttpStatus.created;
+        } else if (request.method == 'PUT') {
+          putCount++;
+          res.statusCode = HttpStatus.conflict;
+        } else {
+          res.statusCode = HttpStatus.ok;
+        }
+        await res.close();
+      });
+
+      final webdav = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      final syncFiles = WebdavSyncFiles(() => webdav, 'srvbox_sync');
+
+      // Case 1: retry PUT still gets 409 -> rethrows after single retry (2 PUTs total).
+      await expectLater(
+        syncFiles.write('identity.age', Uint8List.fromList([1])),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 409)),
+      );
+      expect(putCount, 2);
+
+      // Case 2: first PUT returns 409, then retry MKCOL returns 403 ->
+      // rethrows 403 immediately without issuing a second PUT.
+      var failNextMkcol = false;
+      final srv2 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => srv2.close(force: true));
+      var putCount2 = 0;
+      srv2.listen((request) async {
+        await request.drain<void>();
+        final res = request.response;
+        if (request.method == 'MKCOL') {
+          res.statusCode = failNextMkcol ? HttpStatus.forbidden : HttpStatus.created;
+        } else if (request.method == 'PUT') {
+          putCount2++;
+          failNextMkcol = true;
+          res.statusCode = HttpStatus.conflict;
+        } else {
+          res.statusCode = HttpStatus.ok;
+        }
+        await res.close();
+      });
+      final webdav2 = Webdav(
+        client: WebdavClient.basicAuth(
+          url: 'http://127.0.0.1:${srv2.port}/dav/',
+          user: 'u',
+          pwd: 'p',
+        ),
+      );
+      final syncFiles2 = WebdavSyncFiles(() => webdav2, 'srvbox_sync');
+      await expectLater(
+        syncFiles2.write('seg-1.age', Uint8List.fromList([2])),
+        throwsA(isA<WebdavException<Object?>>().having((e) => e.statusCode, 'statusCode', 403)),
+      );
+      expect(putCount2, 1);
     });
   });
 }

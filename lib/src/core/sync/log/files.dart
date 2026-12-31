@@ -108,7 +108,16 @@ final class WebdavSyncFiles implements SyncFiles {
     final safe = _requireSafeSyncFileName(name);
     await _mkdir();
     final (client, dir) = _resolve();
-    await client.write('$dir$safe', body);
+    try {
+      await client.write('$dir$safe', body);
+    } catch (e) {
+      if (_status(e) != HttpStatus.conflict) rethrow;
+      // Parent collection may have been deleted remotely since `_made` ran.
+      _made = null;
+      await _mkdir();
+      final (retryClient, retryDir) = _resolve();
+      await retryClient.write('$retryDir$safe', body);
+    }
   }
 
   @override
@@ -118,7 +127,7 @@ final class WebdavSyncFiles implements SyncFiles {
       final (client, dir) = _resolve();
       return await client.read('$dir$safe');
     } catch (e) {
-      if (_status(e) == 404) return null;
+      if (Webdav.isMissingStatus(_status(e))) return null;
       rethrow;
     }
   }
@@ -130,7 +139,7 @@ final class WebdavSyncFiles implements SyncFiles {
       final (client, dir) = _resolve();
       files = await client.readDir(dir);
     } catch (e) {
-      if (_status(e) == 404) return const [];
+      if (Webdav.isMissingStatus(_status(e))) return const [];
       rethrow;
     }
     return [
@@ -147,7 +156,7 @@ final class WebdavSyncFiles implements SyncFiles {
       final (client, dir) = _resolve();
       await client.remove('$dir$safe');
     } catch (e) {
-      if (_status(e) != 404) rethrow;
+      if (!Webdav.isMissingStatus(_status(e))) rethrow;
     }
   }
 }
