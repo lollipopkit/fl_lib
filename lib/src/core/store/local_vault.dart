@@ -1727,11 +1727,12 @@ abstract final class LocalVault {
       );
     }
     final type = FileSystemEntity.typeSync(resolved, followLinks: false);
-    if (type == FileSystemEntityType.directory) {
+    if (type != FileSystemEntityType.notFound &&
+        type != FileSystemEntityType.file) {
       throw ArgumentError.value(
         raw,
         'extraPaths',
-        'Directories are not supported in extraPaths',
+        'Only regular files are supported in extraPaths',
       );
     }
     return resolved;
