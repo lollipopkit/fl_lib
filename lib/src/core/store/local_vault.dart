@@ -1711,13 +1711,14 @@ abstract final class LocalVault {
       throw ArgumentError.value(raw, 'extraPaths', 'Path must name a file');
     }
     final resolved = parent.joinPath(name);
+    final prefix = canonicalDir.endsWith(sep)
+        ? canonicalDir
+        : '$canonicalDir$sep';
     final withinDir =
         _pathsEqual(parent, canonicalDir) ||
         (Platform.isWindows
-            ? parent.toLowerCase().startsWith(
-                '${canonicalDir.toLowerCase()}$sep',
-              )
-            : parent.startsWith('$canonicalDir$sep'));
+            ? parent.toLowerCase().startsWith(prefix.toLowerCase())
+            : parent.startsWith(prefix));
     if (!withinDir) {
       throw ArgumentError.value(
         raw,

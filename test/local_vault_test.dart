@@ -1326,6 +1326,20 @@ void main() {
       throwsArgumentError,
     );
     expect(outsideFile.existsSync(), isTrue);
+
+    // Sibling directory sharing the same path prefix (e.g. `<dir>-other`) is
+    // also rejected.
+    final siblingDir = Directory('${dir.path}-other')..createSync();
+    addTearDown(() {
+      if (siblingDir.existsSync()) siblingDir.deleteSync(recursive: true);
+    });
+    final siblingFile = File('${siblingDir.path}/sibling.hive')
+      ..writeAsStringSync('sibling');
+    await expectLater(
+      LocalVault.archiveAndReset(dir.path, extraPaths: [siblingFile.path]),
+      throwsArgumentError,
+    );
+    expect(siblingFile.existsSync(), isTrue);
     subDir.deleteSync();
 
     final dbFile = File('${dir.path}/${SqliteDb.fileName}')
