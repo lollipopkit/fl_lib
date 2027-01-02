@@ -1340,6 +1340,49 @@ void main() {
       throwsArgumentError,
     );
     expect(siblingFile.existsSync(), isTrue);
+
+    // Symlinks inside dir (in-dir, escaping, and dangling) are rejected without
+    // touching the link or its target.
+    if (!Platform.isWindows) {
+      final symTarget = File('${dir.path}/sym_target.hive')
+        ..writeAsStringSync('target');
+      final symLink = Link('${dir.path}/sym_link.hive')
+        ..createSync(symTarget.path);
+      final outsideLink = Link('${dir.path}/outside_link.hive')
+        ..createSync(outsideFile.path);
+      final danglingLink = Link('${dir.path}/dangling_link.hive')
+        ..createSync('${dir.path}/nonexistent_target.hive');
+      await expectLater(
+        LocalVault.archiveAndReset(dir.path, extraPaths: [symLink.path]),
+        throwsArgumentError,
+      );
+      await expectLater(
+        LocalVault.archiveAndReset(dir.path, extraPaths: [outsideLink.path]),
+        throwsArgumentError,
+      );
+      await expectLater(
+        LocalVault.archiveAndReset(dir.path, extraPaths: [danglingLink.path]),
+        throwsArgumentError,
+      );
+      expect(
+        FileSystemEntity.typeSync(symLink.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
+      expect(
+        FileSystemEntity.typeSync(outsideLink.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
+      expect(
+        FileSystemEntity.typeSync(danglingLink.path, followLinks: false),
+        FileSystemEntityType.link,
+      );
+      expect(symTarget.readAsStringSync(), 'target');
+      expect(outsideFile.readAsStringSync(), 'outside');
+      symLink.deleteSync();
+      outsideLink.deleteSync();
+      danglingLink.deleteSync();
+      symTarget.deleteSync();
+    }
     subDir.deleteSync();
 
     final dbFile = File('${dir.path}/${SqliteDb.fileName}')
