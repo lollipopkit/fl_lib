@@ -267,7 +267,15 @@ abstract final class LocalVault {
   /// Local vault files (`vault.id.age` / `vault.key`) are checked before
   /// touching the OS keystore so Mode 1A/1B startups never trigger an
   /// unsolicited system unlock dialog.
-  static Future<LocalVaultProbe> probe(String dir) => _runSerialized(() async {
+  ///
+  /// Pass [hasExistingData] when the caller knows legacy data (such as unmigrated
+  /// Hive boxes) already lives in [dir] without a `store.db` yet, so an
+  /// unavailable keystore returns [LocalVaultProbe.existingDbKeystoreUnavailable]
+  /// without switching into ephemeral mode or deleting an orphaned `vault.enc`.
+  static Future<LocalVaultProbe> probe(
+    String dir, {
+    bool hasExistingData = false,
+  }) => _runSerialized(() async {
     if (kIsWeb) {
       _dir = dir;
       _clearMemory();
@@ -299,10 +307,10 @@ abstract final class LocalVault {
     if (passExists) {
       _requireRegularFile(passPath);
       if (encExists) _requireRegularFile(encPath);
-      if (!encExists && dbExists) {
+      if (!encExists && (dbExists || hasExistingData)) {
         throw const LocalVaultException(
           LocalVaultErrorKind.corruptedVault,
-          'vault.id.age is present alongside store.db, but vault.enc is missing',
+          'vault.id.age is present alongside existing data, but vault.enc is missing',
         );
       }
       var tightened = _ensureFile0600(passPath);
@@ -325,10 +333,10 @@ abstract final class LocalVault {
     if (keyExists) {
       _requireRegularFile(keyPath);
       if (encExists) _requireRegularFile(encPath);
-      if (!encExists && dbExists) {
+      if (!encExists && (dbExists || hasExistingData)) {
         throw const LocalVaultException(
           LocalVaultErrorKind.corruptedVault,
-          'vault.key is present alongside store.db, but vault.enc is missing',
+          'vault.key is present alongside existing data, but vault.enc is missing',
         );
       }
       var tightened = _ensureFile0600(keyPath);
@@ -399,7 +407,7 @@ abstract final class LocalVault {
       // keystore holds the database key (or no DB exists yet).
       if (keystoreProbe.state == SystemKeystoreState.available) {
         final sys = systemPlatformOverride ?? _systemPlatform;
-        final hasDbKey = !dbExists ||
+        final hasDbKey = (!dbExists && !hasExistingData) ||
             (sys != null &&
                 await sys.read(
                       key: SecureStoreProps.hivePwd.key,
@@ -425,12 +433,13 @@ abstract final class LocalVault {
         );
       }
       // System keystore is unavailable or locked:
-      // - Without an existing store.db, the unreadable orphaned `vault.enc`
-      //   (e.g. crash before writing `vault.id.age` / `vault.key`) protects
-      //   nothing; delete it so a fresh session starts cleanly in ephemeral.
-      // - With an existing store.db, keep it untouched and fall through to
+      // - Without an existing store.db or caller-reported legacy data, the
+      //   unreadable orphaned `vault.enc` (e.g. crash before writing
+      //   `vault.id.age` / `vault.key`) protects nothing; delete it so a fresh
+      //   session starts cleanly in ephemeral.
+      // - With existing data, keep it untouched and fall through to
       //   `existingDbKeystoreUnavailable` so the user can unlock the keystore.
-      if (!dbExists) _deleteStrictly(File(encPath));
+      if (!dbExists && !hasExistingData) _deleteStrictly(File(encPath));
     }
 
     if (keystoreProbe.state == SystemKeystoreState.available) {
@@ -446,7 +455,7 @@ abstract final class LocalVault {
       return LocalVaultProbe.useSystem;
     }
 
-    if (dbExists) {
+    if (dbExists || hasExistingData) {
       _dir = canonicalDir;
       _clearMemory();
       _restoreSystemPlatformIfNeeded();
@@ -1324,13 +1333,17 @@ abstract final class LocalVault {
     status.value = status.value.copyWith(locked: true);
   });
 
-  /// Moves any existing `store.db` (plus `-wal`/`-shm`/`-journal`) and local
-  /// vault files aside under a single collision-free timestamped suffix and
-  /// resets to an empty state so the user can choose a fresh backend without
-  /// deleting old data.
+  /// Moves any existing `store.db` (plus `-wal`/`-shm`/`-journal`), local
+  /// vault files, and caller-supplied [extraPaths] (such as legacy Hive box
+  /// files) aside under a single collision-free timestamped suffix and resets
+  /// to an empty state so the user can choose a fresh backend without deleting
+  /// old data.
   ///
   /// Throws [StateError] if [SqliteDb] is still open or opening.
-  static Future<String> archiveAndReset(String dir) => _runSerialized(() async {
+  static Future<String> archiveAndReset(
+    String dir, {
+    Iterable<String> extraPaths = const [],
+  }) => _runSerialized(() async {
     if (SqliteDb.isOpen || SqliteDb.isOpening) {
       throw StateError(
         'Close SqliteDb before calling LocalVault.archiveAndReset',
@@ -1345,6 +1358,13 @@ abstract final class LocalVault {
       _file(canonicalDir, passphraseKeyFileName).path,
       _file(canonicalDir, keyfileName).path,
     ];
+    for (final extra in extraPaths) {
+      if (extra.isEmpty) continue;
+      final resolved = _resolveExtraArchivePath(canonicalDir, extra);
+      if (!candidates.any((existing) => _pathsEqual(existing, resolved))) {
+        candidates.add(resolved);
+      }
+    }
 
     // Pick a collision-free archive suffix across all candidate files.
     var attempt = 0;
@@ -1668,6 +1688,53 @@ abstract final class LocalVault {
     final na = _stripTrailingSep(a);
     final nb = _stripTrailingSep(b);
     return Platform.isWindows ? na.toLowerCase() == nb.toLowerCase() : na == nb;
+  }
+
+  static String _resolveExtraArchivePath(String canonicalDir, String raw) {
+    final trimmed = _stripTrailingSep(
+      Platform.isWindows ? raw.replaceAll('/', r'\') : raw,
+    );
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(raw, 'extraPaths', 'Path must not be empty');
+    }
+    final file = File(trimmed).absolute;
+    final parent = _canonicalDir(file.parent.path);
+    final cleanPath = _stripTrailingSep(file.path);
+    final cleanParent = _stripTrailingSep(file.parent.path);
+    final sep = Platform.pathSeparator;
+    final name = cleanPath.length > cleanParent.length
+        ? cleanPath
+              .substring(cleanParent.length)
+              .replaceFirst(RegExp('^${RegExp.escape(sep)}+'), '')
+        : '';
+    if (name.isEmpty || name == '.' || name == '..') {
+      throw ArgumentError.value(raw, 'extraPaths', 'Path must name a file');
+    }
+    final resolved = parent.joinPath(name);
+    final prefix = canonicalDir.endsWith(sep)
+        ? canonicalDir
+        : '$canonicalDir$sep';
+    final withinDir =
+        _pathsEqual(parent, canonicalDir) ||
+        (Platform.isWindows
+            ? parent.toLowerCase().startsWith(prefix.toLowerCase())
+            : parent.startsWith(prefix));
+    if (!withinDir) {
+      throw ArgumentError.value(
+        raw,
+        'extraPaths',
+        'Path must reside within the archive directory',
+      );
+    }
+    final type = FileSystemEntity.typeSync(resolved, followLinks: false);
+    if (type == FileSystemEntityType.directory) {
+      throw ArgumentError.value(
+        raw,
+        'extraPaths',
+        'Directories are not supported in extraPaths',
+      );
+    }
+    return resolved;
   }
 
   static String _canonicalizeExistingDir(String dir) =>

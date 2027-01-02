@@ -1233,4 +1233,174 @@ void main() {
     expect(LocalVault.mode, LocalVaultMode.passphrase);
     expect(sysKeystore.syncedData[SecureStoreProps.bakPwd.key], 'remote-v2');
   });
+
+  test('probe(hasExistingData: true) keeps system mode/platform and preserves orphaned vault.enc when keystore is unavailable', () async {
+    sysKeystore.available = false;
+    final encFile = File('${dir.path}/${LocalVault.encFileName}')
+      ..writeAsStringSync('orphaned-enc');
+
+    expect(
+      await LocalVault.probe(dir.path, hasExistingData: true),
+      LocalVaultProbe.existingDbKeystoreUnavailable,
+    );
+    expect(LocalVault.mode, LocalVaultMode.system);
+    expect(LocalVault.isEphemeral, isFalse);
+    expect(identical(FlutterSecureStoragePlatform.instance, sysKeystore), isTrue);
+    expect(encFile.existsSync(), isTrue);
+
+    // Available keystore with orphaned vault.enc but missing hivePwd must fail
+    // closed when hasExistingData is true.
+    sysKeystore.available = true;
+    await expectLater(
+      LocalVault.probe(dir.path, hasExistingData: true),
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.corruptedVault,
+        ),
+      ),
+    );
+    expect(encFile.existsSync(), isTrue);
+
+    // Once system keystore holds hivePwd, probe auto-recovers and cleans orphan.
+    sysKeystore.data[SecureStoreProps.hivePwd.key] = 'A' * 43 + '=';
+    expect(
+      await LocalVault.probe(dir.path, hasExistingData: true),
+      LocalVaultProbe.useSystem,
+    );
+    expect(encFile.existsSync(), isFalse);
+
+    // A valid local keyfile without vault.enc alongside hasExistingData fails
+    // closed (while probing the same directory with hasExistingData: false
+    // succeeds with an empty payload).
+    await LocalVault.enableKeyfile(dir: dir.path);
+    final keyEnc = File('${dir.path}/${LocalVault.encFileName}');
+    if (keyEnc.existsSync()) keyEnc.deleteSync();
+    await LocalVault.resetForTest();
+    LocalVault.systemPlatformOverride = sysKeystore;
+    FlutterSecureStoragePlatform.instance = sysKeystore;
+    expect(
+      await LocalVault.probe(dir.path),
+      LocalVaultProbe.readyKeyfile,
+    );
+    await expectLater(
+      LocalVault.probe(dir.path, hasExistingData: true),
+      throwsA(
+        isA<LocalVaultException>().having(
+          (e) => e.kind,
+          'kind',
+          LocalVaultErrorKind.corruptedVault,
+        ),
+      ),
+    );
+    File('${dir.path}/${LocalVault.keyfileName}').deleteSync();
+  });
+
+  test('archiveAndReset archives extraPaths under a collision-free suffix and rolls back atomically on failure', () async {
+    // Hive-only install (no store.db yet): extraPaths still archive cleanly.
+    final hiveOnly = File('${dir.path}/only_hive.hive')
+      ..writeAsStringSync('hive-only');
+    final archivedOnly = await LocalVault.archiveAndReset(
+      dir.path,
+      extraPaths: [hiveOnly.path],
+    );
+    final suffixOnly = archivedOnly.substring(
+      archivedOnly.lastIndexOf(SqliteDb.fileName) + SqliteDb.fileName.length,
+    );
+    expect(hiveOnly.existsSync(), isFalse);
+    expect(File('${hiveOnly.path}$suffixOnly').readAsStringSync(), 'hive-only');
+
+    // Directories and paths outside dir are rejected before moving anything.
+    final subDir = Directory('${dir.path}/sub_dir')..createSync();
+    await expectLater(
+      LocalVault.archiveAndReset(dir.path, extraPaths: [subDir.path]),
+      throwsArgumentError,
+    );
+    final outsideDir = Directory.systemTemp.createTempSync('lv_outside_');
+    addTearDown(() => outsideDir.deleteSync(recursive: true));
+    final outsideFile = File('${outsideDir.path}/escape.hive')
+      ..writeAsStringSync('outside');
+    await expectLater(
+      LocalVault.archiveAndReset(dir.path, extraPaths: [outsideFile.path]),
+      throwsArgumentError,
+    );
+    expect(outsideFile.existsSync(), isTrue);
+
+    // Sibling directory sharing the same path prefix (e.g. `<dir>-other`) is
+    // also rejected.
+    final siblingDir = Directory('${dir.path}-other')..createSync();
+    addTearDown(() {
+      if (siblingDir.existsSync()) siblingDir.deleteSync(recursive: true);
+    });
+    final siblingFile = File('${siblingDir.path}/sibling.hive')
+      ..writeAsStringSync('sibling');
+    await expectLater(
+      LocalVault.archiveAndReset(dir.path, extraPaths: [siblingFile.path]),
+      throwsArgumentError,
+    );
+    expect(siblingFile.existsSync(), isTrue);
+    subDir.deleteSync();
+
+    final dbFile = File('${dir.path}/${SqliteDb.fileName}')
+      ..writeAsStringSync('db');
+    final extraA = File('${dir.path}/server_enc.hive')
+      ..writeAsStringSync('hive-a');
+    final extraB = File('${dir.path}/setting.hive')
+      ..writeAsStringSync('hive-b');
+
+    final archived1 = await LocalVault.archiveAndReset(
+      dir.path,
+      extraPaths: [extraA.path, extraB.path, extraA.path, ''],
+    );
+    final suffix1 = archived1.substring(
+      archived1.lastIndexOf(SqliteDb.fileName) + SqliteDb.fileName.length,
+    );
+    expect(dbFile.existsSync(), isFalse);
+    expect(extraA.existsSync(), isFalse);
+    expect(extraB.existsSync(), isFalse);
+    expect(File('${dbFile.path}$suffix1').readAsStringSync(), 'db');
+    expect(File('${extraA.path}$suffix1').readAsStringSync(), 'hive-a');
+    expect(File('${extraB.path}$suffix1').readAsStringSync(), 'hive-b');
+
+    // A second archive in the same/adjacent timestamp picks a fresh suffix
+    // without overwriting any archived extra path.
+    extraA.writeAsStringSync('hive-a-2');
+    final archived2 = await LocalVault.archiveAndReset(
+      dir.path,
+      extraPaths: [extraA.path],
+    );
+    final suffix2 = archived2.substring(
+      archived2.lastIndexOf(SqliteDb.fileName) + SqliteDb.fileName.length,
+    );
+    expect(File('${extraA.path}$suffix1').readAsStringSync(), 'hive-a');
+    expect(File('${extraA.path}$suffix2').readAsStringSync(), 'hive-a-2');
+
+    // If archiving an extra path fails, earlier moved files including store.db
+    // are rolled back atomically.
+    dbFile.writeAsStringSync('db-rollback');
+    extraA.writeAsStringSync('hive-rollback');
+    if (!Platform.isWindows && Platform.environment['USER'] != 'root') {
+      final lockedDir = Directory('${dir.path}/locked_extra')..createSync();
+      final lockedFile = File('${lockedDir.path}/box.hive')
+        ..writeAsStringSync('locked');
+      Process.runSync('chmod', ['0500', lockedDir.path]);
+      addTearDown(() {
+        if (lockedDir.existsSync()) {
+          Process.runSync('chmod', ['0700', lockedDir.path]);
+        }
+      });
+      await expectLater(
+        LocalVault.archiveAndReset(
+          dir.path,
+          extraPaths: [extraA.path, lockedFile.path],
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(dbFile.readAsStringSync(), 'db-rollback');
+      expect(extraA.readAsStringSync(), 'hive-rollback');
+      Process.runSync('chmod', ['0700', lockedDir.path]);
+      expect(lockedFile.readAsStringSync(), 'locked');
+    }
+  });
 }
